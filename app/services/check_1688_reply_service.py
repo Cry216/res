@@ -5,7 +5,7 @@ import json
 import logging
 import re
 import unicodedata
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol
@@ -251,6 +251,13 @@ class Check1688ReplyOutcome:
     browser_profile_busy: bool = False
     browser_started: bool = False
     force_reanalyze: bool = False
+    known_facts: dict[str, Any] = field(default_factory=dict)
+    analysis_facts: dict[str, Any] = field(default_factory=dict)
+    missing_fields: tuple[str, ...] = ()
+    risk_notes: tuple[str, ...] = ()
+    recommended_next_step_ru: str | None = None
+    reasoning_summary: str | None = None
+    draft_explanation_fields: tuple[str, ...] = ()
 
 
 class Check1688ReplyService:
@@ -730,6 +737,11 @@ class Check1688ReplyService:
                 suggested_reply_failed = False
             summary_ru = analysis.supplier_reply_summary_ru if analysis is not None else ""
             suggested_reply_zh = analysis.chinese_draft_reply if analysis is not None else ""
+            draft_explanation_fields = (
+                tuple(question.field for question in memory_plan.questions)
+                if memory_fallback_used
+                else tuple(analysis.missing_info if analysis is not None else ())
+            )
             audit.update(
                 {
                     "translation_status": translation_status,
@@ -804,6 +816,13 @@ class Check1688ReplyService:
                 suggested_reply_saved=suggested_reply_saved,
                 browser_started=bool(getattr(read_result, "browser_started", False)),
                 force_reanalyze=force_reanalyze,
+                known_facts=dict(memory_context.get("known_facts", {})),
+                analysis_facts=dict(analysis.extracted_facts) if analysis is not None else {},
+                missing_fields=tuple(analysis.missing_info) if analysis is not None else (),
+                risk_notes=tuple(analysis.risk_notes) if analysis is not None else (),
+                recommended_next_step_ru=(analysis.recommended_next_step_ru if analysis is not None else None),
+                reasoning_summary=analysis.reasoning_summary if analysis is not None else None,
+                draft_explanation_fields=draft_explanation_fields,
             )
         except Exception as exc:
             error = sanitize_error(exc) or exc.__class__.__name__

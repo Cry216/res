@@ -12,6 +12,7 @@ from aiogram.filters import Command
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from app.browser.controller_1688 import CONTACT_INFO_BLOCKER_ERROR, CONTACT_INFO_BLOCKER_MANUAL_MESSAGE
+from app.bot.deal_brief import format_1688_deal_brief
 from app.core.config import get_public_1688_auth_base_url
 from app.db.repositories import (
     get_pending_1688_reply_suggestion,
@@ -1215,31 +1216,7 @@ def format_check_1688_reply_result(outcome: Check1688ReplyOutcome) -> str:
         )
 
     if outcome.final_result == "reply_found":
-        heading = (
-            f"Re-analyzed latest supplier reply for task {outcome.task_id}."
-            if outcome.force_reanalyze
-            else f"Supplier replied for task {outcome.task_id}."
-        )
-        supplier_line = f"Supplier: {outcome.supplier_name}\n" if outcome.supplier_name else ""
-        offer_line = f"Offer ID: {outcome.offer_id}\n" if outcome.offer_id else ""
-        translation = outcome.translation_ru or "translation_failed=true"
-        summary = outcome.summary_ru or "summary_unavailable"
-        suggested_reply = outcome.suggested_reply_zh or "suggested_reply_failed=true"
-        return (
-            f"{heading}\n\n"
-            f"{supplier_line}"
-            f"{offer_line}"
-            "\n"
-            "Original:\n"
-            f"{outcome.original_text or ''}\n\n"
-            "Translation:\n"
-            f"{translation}\n\n"
-            "Summary:\n"
-            f"{summary}\n\n"
-            "Suggested reply:\n"
-            f"{suggested_reply}\n\n"
-            "This is only a draft. Nothing was sent."
-        )
+        return format_1688_deal_brief(outcome)
 
     return (
         f"Task ID: {outcome.task_id}\n"

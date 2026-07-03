@@ -2498,8 +2498,8 @@ def test_check_1688_reply_after_stop_remains_read_only_and_does_not_auto_send(mo
         assert owner_log.events[-1]["safe_guard_result"] == "read_only_no_send"
         assert owner_log.events[-1]["metadata"]["no_message_sent"] is True
         text = msg.answers[0][0]
-        assert "Supplier replied for task 72." in text
-        assert "This is only a draft. Nothing was sent." in text
+        assert "Поставщик ответил — заявка #72" in text
+        assert "/send_1688_reply 72" in text
         assert "auto_sent" not in text
 
     asyncio.run(run())
@@ -4695,8 +4695,8 @@ def test_check_1688_reply_force_reanalyzes_already_processed_supplier_reply(monk
         assert saved_payloads[-1]["check_result"]["force_reanalyze"] is True
         assert audit_payloads[-1]["force_reanalyze"] is True
         assert audit_payloads[-1]["is_new_reply"] is True
-        assert "Re-analyzed latest supplier reply for task 72." in text
-        assert "This is only a draft. Nothing was sent." in text
+        assert "Поставщик ответил — заявка #72" in text
+        assert "/send_1688_reply 72" in text
 
     asyncio.run(run())
 
@@ -4803,8 +4803,16 @@ def test_check_1688_reply_new_supplier_reply_detected(monkeypatch):
         assert outcome.translation_ru == translated_text
         assert outcome.suggested_reply_zh
         assert outcome.suggested_reply_saved is True
-        assert "Supplier replied for task 45." in text
-        assert "This is only a draft. Nothing was sent." in text
+        assert "Поставщик ответил — заявка #45" in text
+        assert "Ответ поставщика на русском:" in text
+        assert "Что изменилось:" in text
+        assert "Известно:" in text
+        assert "Неизвестно / нужно дожать:" in text
+        assert "Риски:" in text
+        assert "Рекомендуемое действие:" in text
+        assert "Черновик на русском:" in text
+        assert "Сообщение поставщику на китайском:" in text
+        assert "/send_1688_reply 45" in text
         assert browser.read_calls[0]["chat_url"] == task.supplier_chat_url
         assert len(analyzer.calls) == 1
         assert translation.calls == [supplier_reply.text]
@@ -5400,7 +5408,7 @@ def test_check_1688_reply_translation_failure_does_not_crash(monkeypatch):
         assert outcome.final_result == "reply_found"
         assert outcome.translation_failed is True
         assert outcome.original_text == supplier_reply.text
-        assert "translation_failed=true" in text
+        assert "Ответ поставщика на русском:\nПока нет данных" in text
 
     asyncio.run(run())
 
