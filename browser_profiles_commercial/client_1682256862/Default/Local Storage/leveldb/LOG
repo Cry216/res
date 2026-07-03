@@ -1,0 +1,14 @@
+2026/07/04-01:25:48.270 6848 Creating DB C:\Users\khami\ProjectResearch\Research-products-commercial\browser_profiles_commercial\client_1682256862\Default\Local Storage\leveldb since it was missing.
+2026/07/04-01:25:48.366 6848 Reusing MANIFEST C:\Users\khami\ProjectResearch\Research-products-commercial\browser_profiles_commercial\client_1682256862\Default\Local Storage\leveldb/MANIFEST-000001
+2026/07/04-01:26:05.169 3f30 Level-0 table #5: started
+2026/07/04-01:26:05.177 3f30 Level-0 table #5: 90018 bytes OK
+2026/07/04-01:26:05.180 3f30 Delete type=0 #3
+2026/07/04-01:26:13.551 3f30 Level-0 table #7: started
+2026/07/04-01:26:13.564 3f30 Level-0 table #7: 148477 bytes OK
+2026/07/04-01:26:13.567 3f30 Delete type=0 #4
+2026/07/04-01:26:14.332 3f30 Level-0 table #9: started
+2026/07/04-01:26:14.351 3f30 Level-0 table #9: 295600 bytes OK
+2026/07/04-01:26:14.356 3f30 Delete type=0 #6
+2026/07/04-01:26:48.414 3f30 Level-0 table #11: started
+2026/07/04-01:26:48.426 3f30 Level-0 table #11: 106446 bytes OK
+2026/07/04-01:26:48.430 3f30 Delete type=0 #8
