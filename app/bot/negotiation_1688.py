@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
-import os
 import re
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -13,6 +12,7 @@ from aiogram.filters import Command
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from app.browser.controller_1688 import CONTACT_INFO_BLOCKER_ERROR, CONTACT_INFO_BLOCKER_MANUAL_MESSAGE
+from app.core.config import get_public_1688_auth_base_url
 from app.db.repositories import (
     get_pending_1688_reply_suggestion,
     get_negotiation_task,
@@ -2149,7 +2149,7 @@ def _safe_auth_link_host(auth_link: str | None) -> str:
 
 
 def _current_1688_auth_base_is_local() -> bool:
-    return _is_local_auth_link(os.getenv("PUBLIC_1688_AUTH_BASE_URL") or "http://localhost:8000/auth/1688")
+    return _is_local_auth_link(get_public_1688_auth_base_url() or "http://localhost:8000/auth/1688")
 
 
 def _latest_auth_session_is_active(session: User1688SessionView) -> bool:

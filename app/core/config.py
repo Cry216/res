@@ -14,6 +14,7 @@ ENV_FILE = ROOT_DIR / ".env"
 
 TOKEN_PLACEHOLDERS = {
     "",
+    "<commercial_bot_token_from_botfather>",
     "paste_your_real_telegram_bot_token_here",
     "your_telegram_bot_token_here",
 }
@@ -25,9 +26,13 @@ WATCH_1688_REPLY_INTERVAL_SECONDS_ENV = "WATCH_1688_REPLY_INTERVAL_SECONDS"
 
 @dataclass(frozen=True, slots=True)
 class Settings:
+    bot_instance_name: str
     bot_token: str
     database_url: str
     redis_url: str
+    local_owner_log_db_path: Path
+    exports_dir: Path
+    public_1688_auth_base_url: str
     openai_api_key: str
     gemini_api_key: str
     env: str
@@ -103,9 +108,16 @@ def get_settings() -> Settings:
             pass
 
     return Settings(
+        bot_instance_name=getenv("BOT_INSTANCE_NAME", "default").strip() or "default",
         bot_token=getenv("BOT_TOKEN", "").strip(),
         database_url=getenv("DATABASE_URL", "sqlite+aiosqlite:///./app.db").strip(),
         redis_url=redis_url,
+        local_owner_log_db_path=_env_path(
+            "LOCAL_OWNER_LOG_DB_PATH",
+            ROOT_DIR / "data" / "local_owner_logs.db",
+        ),
+        exports_dir=_env_path("EXPORTS_DIR", ROOT_DIR / "exports"),
+        public_1688_auth_base_url=get_public_1688_auth_base_url(),
         openai_api_key=getenv("OPENAI_API_KEY", "").strip(),
         gemini_api_key=getenv("GEMINI_API_KEY", "").strip(),
         env=(getenv("ENVIRONMENT") or getenv("ENV", "local")).strip(),
@@ -179,6 +191,18 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+def _env_path(name: str, default: Path) -> Path:
+    raw_value = getenv(name, "").strip()
+    path = Path(raw_value).expanduser() if raw_value else default
+    if not path.is_absolute():
+        path = ROOT_DIR / path
+    return path
+
+
+def get_public_1688_auth_base_url() -> str:
+    return getenv("PUBLIC_1688_AUTH_BASE_URL", "").strip().rstrip("/")
+
+
 def get_max_active_1688_watch_per_user() -> int:
     return max(
         1,
@@ -221,9 +245,13 @@ def validate_bot_token(token: str | None = None) -> str:
 
 
 settings = get_settings()
+BOT_INSTANCE_NAME = settings.bot_instance_name
 BOT_TOKEN = settings.bot_token
 DATABASE_URL = settings.database_url
 REDIS_URL = settings.redis_url
+LOCAL_OWNER_LOG_DB_PATH = settings.local_owner_log_db_path
+EXPORTS_DIR = settings.exports_dir
+PUBLIC_1688_AUTH_BASE_URL = settings.public_1688_auth_base_url
 ENV = settings.env
 CHINA_SEARCH_PROVIDER = settings.china_search_provider
 USE_DIRECT_SCRAPING_FALLBACK = settings.use_direct_scraping_fallback

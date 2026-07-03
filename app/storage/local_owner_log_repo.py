@@ -7,11 +7,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from app.core.config import ROOT_DIR
+from app.core.config import settings
 from app.services.security.sanitizer import metadata_to_json, sanitize_error, sanitize_text
 
-LOCAL_LOG_DB_PATH = ROOT_DIR / "data" / "local_owner_logs.db"
-EXPORTS_DIR = ROOT_DIR / "exports"
+LOCAL_LOG_DB_PATH = settings.local_owner_log_db_path
+EXPORTS_DIR = settings.exports_dir
 
 
 @dataclass(frozen=True, slots=True)

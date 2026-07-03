@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextlib import suppress
+from os import getenv
+from urllib.parse import urlsplit, urlunsplit
 
 from aiogram import Bot, Dispatcher
 
@@ -12,22 +15,62 @@ from app.bot.hello_1688 import router as hello_1688_router
 from app.bot.label_sorter import router as label_sorter_router
 from app.bot.negotiation_1688 import router as negotiation_1688_router
 from app.bot.supplier_chat import router as supplier_chat_router
+from app.browser.browser_session import browser_profile_root
 from app.core.config import settings, validate_bot_token
 from app.core.logging import configure_logging
 from app.services.watch_1688_reply_service import watch_1688_reply_service
 from src.handlers.negotiator import router as negotiator_router
 
 
-def _mask_token(token: str) -> str:
-    if len(token) <= 12:
-        return "***"
-    return f"{token[:6]}...{token[-4:]}"
+logger = logging.getLogger(__name__)
+
+
+def _sanitize_url_for_logging(value: str) -> str:
+    raw_value = str(value or "").strip()
+    if not raw_value:
+        return "<missing>"
+
+    try:
+        parsed = urlsplit(raw_value)
+        if not parsed.scheme:
+            return raw_value
+
+        hostname = parsed.hostname or ""
+        if ":" in hostname and not hostname.startswith("["):
+            hostname = f"[{hostname}]"
+        try:
+            port = f":{parsed.port}" if parsed.port is not None else ""
+        except ValueError:
+            port = ""
+        credentials = "***@" if parsed.username is not None or parsed.password is not None else ""
+        netloc = f"{credentials}{hostname}{port}" if parsed.netloc else ""
+        return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+    except (TypeError, ValueError):
+        return "<configured>"
+
+
+def _log_instance_configuration() -> None:
+    public_auth_base_url = settings.public_1688_auth_base_url
+    taskiq_queue_name = getenv("TASKIQ_QUEUE_NAME", "supplier-negotiations").strip() or "supplier-negotiations"
+    logger.info("bot_instance_name=%s", settings.bot_instance_name)
+    logger.info("database_url=%s", _sanitize_url_for_logging(settings.database_url))
+    logger.info("supplier_1688_profile_root=%s", browser_profile_root())
+    logger.info("local_owner_log_db_path=%s", settings.local_owner_log_db_path)
+    logger.info("exports_dir=%s", settings.exports_dir)
+    logger.info("public_1688_auth_base_url=%s", public_auth_base_url or "<missing>")
+    logger.info("redis_url=%s", _sanitize_url_for_logging(settings.redis_url))
+    logger.info("taskiq_queue_name=%s", taskiq_queue_name)
+    if not public_auth_base_url:
+        logger.warning(
+            "PUBLIC_1688_AUTH_BASE_URL is missing; 1688 auth links may point to localhost "
+            "and may not work externally"
+        )
 
 
 async def main() -> None:
     configure_logging()
     bot_token = validate_bot_token(settings.bot_token)
-    print(f"[TELEGRAM] loaded_token_masked={_mask_token(bot_token)}", flush=True)
+    _log_instance_configuration()
     try:
         from app.db.session import init_db
 

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -10,6 +9,7 @@ from urllib.parse import quote
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_public_1688_auth_base_url
 from app.db.models import User1688AuthSession, User1688AuthSessionStatus, User1688AuthStatus, User1688Session
 from app.db.repositories import (
     cleanup_expired_user_1688_auth_session_records,
@@ -318,7 +318,7 @@ async def cleanup_expired_auth_sessions(
 
 
 def build_auth_link(raw_token: str) -> str:
-    base_url = (os.getenv("PUBLIC_1688_AUTH_BASE_URL") or _DEFAULT_AUTH_BASE_URL).strip()
+    base_url = get_public_1688_auth_base_url() or _DEFAULT_AUTH_BASE_URL
     base_url = base_url.rstrip("/") or _DEFAULT_AUTH_BASE_URL
     return f"{base_url}/{quote(str(raw_token), safe='')}"
 
