@@ -1,0 +1,70 @@
+services:
+  redis:
+    image: redis:7-alpine
+    restart: always
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  bot:
+    build: .
+    restart: always
+    depends_on:
+      redis:
+        condition: service_healthy
+    env_file:
+      - .env.local
+    environment:
+      DATABASE_URL: sqlite+aiosqlite:////app/data/app.db
+      REDIS_URL: redis://redis:6379/0
+      TASKIQ_BROKER: redis
+      NEGOTIATOR_BROWSER_HEADLESS: "true"
+      NEGOTIATOR_USER_PROFILE_ROOT: /app/user_profiles
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - app_data:/app/data
+      - user_profiles:/app/user_profiles
+    command: ["python", "src/main.py"]
+
+  worker:
+    build: .
+    restart: always
+    depends_on:
+      redis:
+        condition: service_healthy
+    env_file:
+      - .env.local
+    environment:
+      DATABASE_URL: sqlite+aiosqlite:////app/data/app.db
+      REDIS_URL: redis://redis:6379/0
+      TASKIQ_BROKER: redis
+      MAX_PLAYWRIGHT_CONTEXTS: "1"
+      NEGOTIATOR_BROWSER_HEADLESS: "true"
+      NEGOTIATOR_USER_PROFILE_ROOT: /app/user_profiles
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - app_data:/app/data
+      - user_profiles:/app/user_profiles
+    shm_size: "1gb"
+    command:
+      [
+        "python",
+        "-m",
+        "taskiq",
+        "worker",
+        "src.tasks.worker:broker",
+        "--workers",
+        "1",
+      ]
+
+volumes:
+  redis_data:
+  app_data:
+  user_profiles:

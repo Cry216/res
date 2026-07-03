@@ -1,0 +1,36 @@
+.env
+.env.local
+__pycache__/
+*.pyc
+.venv/
+venv/
+.idea/
+.vscode/
+.pytest_cache/
+app.db
+app.db-shm
+app.db-wal
+*.sqlite
+*.sqlite3
+
+# Temporary / local runtime files
+dump.rdb
+*.log
+browser_profiles/
+user_profiles/
+redis-bin/
+.tmp_pytest/
+.tmp_codex_live/
+_pytest_magic/
+pytest_temp/
+exports/
+
+# Runtime data / diagnostics
+data/local_owner_logs.db
+data/diagnostics/
+
+# Graphify generated output and local tool install
+graphify-out/
+.uv-cache/
+.uv-tools/
+.uv-tool-bin/

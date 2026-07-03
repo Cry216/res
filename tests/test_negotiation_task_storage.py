@@ -1,0 +1,877 @@
+from __future__ import annotations
+
+import asyncio
+import builtins
+from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
+
+import httpx
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.api.main import app as api_app
+from app.db.models import Base, NegotiationTaskStatus, User1688AuthSession, User1688AuthSessionStatus, User1688AuthStatus
+from app.db.repositories import (
+    create_negotiation_task,
+    find_sent_negotiation_task_for_product,
+    get_negotiation_memory,
+    get_negotiation_task,
+    get_or_create_user_1688_session,
+    get_user_1688_session,
+    mark_user_1688_connected,
+    mark_user_1688_disconnected,
+    mark_user_1688_failed,
+    resolve_user_1688_profile_dir,
+    save_negotiation_check_context,
+    save_negotiation_memory,
+    save_negotiation_message,
+    sent_followup_message_exists,
+    set_user_1688_auth_status,
+    update_negotiation_task,
+)
+import app.services.user_1688_session_service as user_1688_session_module
+from app.services.user_1688_session_service import (
+    User1688SessionService,
+    build_auth_link,
+    create_user_1688_auth_session,
+    get_valid_auth_session_by_token,
+    revoke_user_1688_auth_sessions,
+)
+
+
+async def _make_user_1688_auth_test_db(tmp_path, monkeypatch, filename: str):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/{filename}")
+    Session = async_sessionmaker(engine, expire_on_commit=False)
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    monkeypatch.setattr(user_1688_session_module, "AsyncSessionLocal", Session)
+    return engine, Session
+
+
+async def _open_auth_1688_page(raw_token: str) -> str:
+    transport = httpx.ASGITransport(app=api_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.get(f"/auth/1688/{quote(raw_token, safe='')}")
+    assert response.status_code == 200
+    assert "text/html; charset=utf-8" in response.headers["content-type"].lower()
+    assert '<meta charset="utf-8">' in response.text
+    return response.text
+
+
+def _assert_auth_1688_page_hides_secrets(
+    html: str,
+    *,
+    raw_token: str | None = None,
+    auth_session: User1688AuthSession | None = None,
+) -> None:
+    assert "token_hash" not in html
+    if raw_token is not None:
+        assert raw_token not in html
+    if auth_session is not None:
+        assert auth_session.token_hash not in html
+        assert str(auth_session.telegram_user_id) not in html
+        assert auth_session.profile_dir not in html
+        assert auth_session.public_id not in html
+
+
+def test_negotiation_task_stores_planned_message_and_chat_url(tmp_path) -> None:
+    async def run() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/tasks.db")
+        Session = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+
+        async with Session() as session:
+            task = await create_negotiation_task(
+                telegram_id=42,
+                product_url="https://detail.1688.com/offer/123.html",
+                supplier_url="https://detail.1688.com/offer/123.html",
+                conditions="спроси цену",
+                sent_message_ru="спроси цену",
+                sent_message_zh="您好，请问价格是多少？谢谢。",
+                status=NegotiationTaskStatus.QUEUED,
+                session=session,
+            )
+            await session.commit()
+
+        async with Session() as session:
+            await update_negotiation_task(
+                task_id=task.task_id,
+                status=NegotiationTaskStatus.SENT,
+                supplier_chat_url="https://air.1688.com/chat",
+                last_error=None,
+                session=session,
+            )
+            await session.commit()
+
+        async with Session() as session:
+            stored = await get_negotiation_task(task_id=task.task_id, session=session)
+
+        assert stored is not None
+        assert stored.status == NegotiationTaskStatus.SENT.value
+        assert stored.sent_message_zh == "您好，请问价格是多少？谢谢。"
+        assert stored.supplier_chat_url == "https://air.1688.com/chat"
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_negotiation_task_saves_latest_check_context(tmp_path) -> None:
+    async def run() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/tasks.db")
+        Session = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+
+        async with Session() as session:
+            task = await create_negotiation_task(
+                telegram_id=42,
+                product_url="https://detail.1688.com/offer/123.html",
+                conditions="100 pcs, ask price",
+                sent_message_zh="您好，请问100个价格是多少？",
+                status=NegotiationTaskStatus.SENT,
+                session=session,
+            )
+            await session.commit()
+
+        async with Session() as session:
+            saved = await save_negotiation_check_context(
+                task_id=task.task_id,
+                supplier_messages=[
+                    {"text": "50，60，70"},
+                    {"text": "装50"},
+                    {"text": "32公斤"},
+                ],
+                check_result={
+                    "extracted_facts": {"packaging": "装50", "weight": "32公斤"},
+                    "decision": "NEEDS_HUMAN_REVIEW",
+                    "supplier_reply_summary_ru": "Поставщик ответил числами.",
+                    "recommended_next_step_ru": "Уточнить числа.",
+                    "chinese_draft_reply": "您好，请问50、60、70分别是什么意思？",
+                },
+                session=session,
+            )
+            await session.commit()
+
+        async with Session() as session:
+            stored = await get_negotiation_task(task_id=task.task_id, session=session)
+
+        assert saved is True
+        assert stored is not None
+        assert stored.last_supplier_messages_json is not None
+        assert [item["text"] for item in stored.last_supplier_messages_json] == ["50，60，70", "装50", "32公斤"]
+        assert stored.last_check_result_json is not None
+        assert stored.last_check_result_json["extracted_facts"]["packaging"] == "装50"
+        assert stored.last_check_result_json["extracted_facts"]["weight"] == "32公斤"
+        assert stored.last_check_at is not None
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_negotiation_task_stores_merge_safe_structured_memory(tmp_path) -> None:
+    async def run() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/task_memory.db")
+        Session = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+
+        async with Session() as session:
+            task = await create_negotiation_task(
+                telegram_id=42,
+                product_url="https://detail.1688.com/offer/123.html",
+                conditions="100 pcs, ask price and shipping",
+                sent_message_zh="请问100个的价格和运费是多少？",
+                status=NegotiationTaskStatus.SENT,
+                session=session,
+            )
+            first = await save_negotiation_memory(
+                task_id=task.task_id,
+                memory={
+                    "unit_price": 5.2,
+                    "currency": "CNY",
+                    "lead_time": None,
+                    "unanswered_fields": ["lead_time", "international_shipping_cost"],
+                    "confidence": {"unit_price": 0.94, "currency": 0.94},
+                    "evidence": {
+                        "unit_price": [
+                            {
+                                "value": 5.2,
+                                "source": "supplier_message",
+                                "text": "100个单价5.2元",
+                                "confidence": 0.94,
+                            }
+                        ]
+                    },
+                },
+                updated_at=datetime(2026, 6, 27, 9, 0, tzinfo=timezone.utc),
+                session=session,
+            )
+            second = await save_negotiation_memory(
+                task_id=task.task_id,
+                memory={
+                    "unit_price": 5.8,
+                    "lead_time": "7 days",
+                    "confidence": {"unit_price": 0.97, "lead_time": 0.9},
+                    "evidence": {
+                        "unit_price": [
+                            {
+                                "value": 5.8,
+                                "source": "supplier_message",
+                                "text": "含包装单价5.8元",
+                                "confidence": 0.97,
+                            }
+                        ]
+                    },
+                },
+                updated_at=datetime(2026, 6, 27, 10, 0, tzinfo=timezone.utc),
+                session=session,
+            )
+            await session.commit()
+
+        assert first is not None
+        assert second is not None
+        assert second.unit_price == 5.2
+        assert second.lead_time == "7 days"
+        assert second.unanswered_fields == ["international_shipping_cost"]
+        assert len(second.conflicts["unit_price"]) == 1
+
+        async with Session() as session:
+            stored_task = await get_negotiation_task(task_id=task.task_id, session=session)
+            stored_memory = await get_negotiation_memory(task_id=task.task_id, session=session)
+
+        assert stored_task is not None
+        assert stored_task.negotiation_memory_json is not None
+        assert stored_task.negotiation_memory_json["unit_price"] == 5.2
+        assert stored_task.negotiation_memory_json["lead_time"] == "7 days"
+        assert stored_memory is not None
+        assert stored_memory.to_dict() == stored_task.negotiation_memory_json
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_negotiation_messages_support_followup_duplicate_guard(tmp_path) -> None:
+    async def run() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/tasks.db")
+        Session = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+
+        async with Session() as session:
+            task = await create_negotiation_task(
+                telegram_id=42,
+                product_url="https://detail.1688.com/offer/123.html",
+                conditions="100 pcs, ask price",
+                sent_message_zh="ж‚ЁеҐЅпјЊиЇ·й—®100дёЄд»·ж јжЇе¤ље°‘пјџ",
+                status=NegotiationTaskStatus.SENT,
+                session=session,
+            )
+            await session.commit()
+
+        async with Session() as session:
+            await save_negotiation_message(
+                task_id=task.task_id,
+                telegram_user_id=42,
+                direction="outgoing",
+                message_type="follow_up",
+                message_zh="ж‚ЁеҐЅ",
+                message_ru="test",
+                instruction="test",
+                instruction_normalized="test",
+                idempotency_key="follow_up:test",
+                context_hash="ctx:test",
+                check_context_at=datetime(2026, 5, 31, 4, 0, tzinfo=timezone.utc),
+                status="sent",
+                sent_at=datetime(2026, 5, 31, 4, 1, tzinfo=timezone.utc),
+                metadata={"source": "test"},
+                session=session,
+            )
+            await session.commit()
+
+        async with Session() as session:
+            duplicate = await sent_followup_message_exists(
+                task_id=task.task_id,
+                telegram_user_id=42,
+                message_zh="ж‚ЁеҐЅ",
+                session=session,
+            )
+            other_text = await sent_followup_message_exists(
+                task_id=task.task_id,
+                telegram_user_id=42,
+                message_zh="дёЌдёЂж ·",
+                session=session,
+            )
+            same_context = await sent_followup_message_exists(
+                task_id=task.task_id,
+                telegram_user_id=42,
+                context_hash="ctx:test",
+                check_context_at=datetime(2026, 5, 31, 4, 0, tzinfo=timezone.utc),
+                session=session,
+            )
+            same_idempotency = await sent_followup_message_exists(
+                task_id=task.task_id,
+                telegram_user_id=42,
+                idempotency_key="follow_up:test",
+                context_hash="ctx:other",
+                session=session,
+            )
+            new_context = await sent_followup_message_exists(
+                task_id=task.task_id,
+                telegram_user_id=42,
+                context_hash="ctx:new",
+                check_context_at=datetime(2026, 5, 31, 5, 0, tzinfo=timezone.utc),
+                session=session,
+            )
+
+        assert duplicate is True
+        assert other_text is False
+        assert same_context is True
+        assert same_idempotency is True
+        assert new_context is False
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_followup_duplicate_guard_without_check_context_blocks_any_sent_followup(tmp_path) -> None:
+    async def run() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/tasks.db")
+        Session = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+
+        async with Session() as session:
+            task = await create_negotiation_task(
+                telegram_id=42,
+                product_url="https://detail.1688.com/offer/123.html",
+                conditions="100 pcs, ask price",
+                sent_message_zh="first",
+                status=NegotiationTaskStatus.SENT,
+                session=session,
+            )
+            await save_negotiation_message(
+                task_id=task.task_id,
+                telegram_user_id=42,
+                direction="outgoing",
+                message_type="follow_up",
+                message_zh="first",
+                message_ru="test",
+                instruction="first",
+                status="sent",
+                session=session,
+            )
+            await session.commit()
+
+        async with Session() as session:
+            duplicate = await sent_followup_message_exists(
+                task_id=task.task_id,
+                telegram_user_id=42,
+                idempotency_key="follow_up:second",
+                context_hash="no_check_context",
+                has_check_context=False,
+                session=session,
+            )
+
+        assert duplicate is True
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_find_sent_negotiation_task_matches_normalized_offer_id(tmp_path) -> None:
+    async def run() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/tasks.db")
+        Session = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+
+        async with Session() as session:
+            sent_task = await create_negotiation_task(
+                telegram_id=42,
+                product_url="https://detail.1688.com/offer/123.html?spm=a",
+                supplier_url="https://detail.1688.com/offer/123.html?spm=a",
+                conditions="спроси цену",
+                sent_message_ru="спроси цену",
+                sent_message_zh="您好，请问价格是多少？谢谢。",
+                status=NegotiationTaskStatus.SENT,
+                session=session,
+            )
+            await create_negotiation_task(
+                telegram_id=7,
+                product_url="https://detail.1688.com/offer/123.html",
+                supplier_url="https://detail.1688.com/offer/123.html",
+                conditions="other user",
+                sent_message_ru="other user",
+                sent_message_zh="您好，请问价格是多少？谢谢。",
+                status=NegotiationTaskStatus.SENT,
+                session=session,
+            )
+            await session.commit()
+
+        async with Session() as session:
+            duplicate = await find_sent_negotiation_task_for_product(
+                telegram_id=42,
+                product_url="https://detail.1688.com/offer/123.html",
+                offer_id="123",
+                session=session,
+            )
+
+        assert duplicate is not None
+        assert duplicate.task_id == sent_task.task_id
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_user_1688_session_creates_personal_profile_for_telegram_user(tmp_path) -> None:
+    async def run() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/user_1688.db")
+        Session = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+
+        async with Session() as session:
+            user_session = await get_or_create_user_1688_session(1682256862, session=session)
+            await session.commit()
+
+        assert user_session.telegram_user_id == 1682256862
+        assert user_session.profile_dir == "browser_profiles/client_1682256862"
+        assert user_session.auth_status == User1688AuthStatus.NOT_CONNECTED.value
+
+        async with Session() as session:
+            stored = await get_user_1688_session(1682256862, session=session)
+
+        assert stored is not None
+        assert stored.profile_dir == "browser_profiles/client_1682256862"
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_user_1688_session_uses_distinct_personal_profile_per_telegram_user(tmp_path) -> None:
+    async def run() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/user_1688_distinct.db")
+        Session = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+
+        async with Session() as session:
+            first = await get_or_create_user_1688_session(42, session=session)
+            second = await get_or_create_user_1688_session(77, session=session)
+            await session.commit()
+
+        assert resolve_user_1688_profile_dir(42) == "browser_profiles/client_42"
+        assert resolve_user_1688_profile_dir(77) == "browser_profiles/client_77"
+        assert first.profile_dir == "browser_profiles/client_42"
+        assert second.profile_dir == "browser_profiles/client_77"
+        assert first.profile_dir != second.profile_dir
+        assert "shared" not in first.profile_dir.lower()
+        assert "service" not in first.profile_dir.lower()
+        assert "shared" not in second.profile_dir.lower()
+        assert "service" not in second.profile_dir.lower()
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_user_1688_session_status_helpers_update_auth_state(tmp_path) -> None:
+    async def run() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/user_1688_status.db")
+        Session = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+
+        auth_started_at = datetime(2026, 6, 21, 10, 0, tzinfo=timezone.utc)
+        connected_at = datetime(2026, 6, 21, 10, 5, tzinfo=timezone.utc)
+        failed_at = datetime(2026, 6, 21, 10, 10, tzinfo=timezone.utc)
+        disconnected_at = datetime(2026, 6, 21, 10, 15, tzinfo=timezone.utc)
+
+        async with Session() as session:
+            prepared = await set_user_1688_auth_status(
+                telegram_user_id=42,
+                auth_status=User1688AuthStatus.AUTH_LINK_PENDING,
+                auth_started_at=auth_started_at,
+                last_auth_error=None,
+                session=session,
+            )
+            connected = await mark_user_1688_connected(
+                telegram_user_id=42,
+                connected_at=connected_at,
+                session=session,
+            )
+            connected_auth_completed_at = connected.auth_completed_at
+            failed = await mark_user_1688_failed(
+                telegram_user_id=42,
+                error="login_expired",
+                failed_at=failed_at,
+                session=session,
+            )
+            failed_last_auth_error = failed.last_auth_error
+            disconnected = await mark_user_1688_disconnected(
+                telegram_user_id=42,
+                disconnected_at=disconnected_at,
+                session=session,
+            )
+            await session.commit()
+
+        assert prepared.profile_dir == "browser_profiles/client_42"
+        assert connected_auth_completed_at == connected_at
+        assert failed_last_auth_error == "login_expired"
+        assert disconnected.auth_status == User1688AuthStatus.DISCONNECTED.value
+        assert disconnected.last_check_at == disconnected_at
+        assert disconnected.last_auth_error is None
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_mark_user_1688_disconnected_does_not_delete_profile_files(tmp_path) -> None:
+    async def run() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/user_1688_disconnect.db")
+        Session = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+
+        profile_path = tmp_path / "browser_profiles" / "client_42"
+        profile_path.mkdir(parents=True)
+        preferences = profile_path / "Preferences"
+        preferences.write_text("{}", encoding="utf-8")
+
+        async with Session() as session:
+            await get_or_create_user_1688_session(42, session=session)
+            disconnected = await mark_user_1688_disconnected(telegram_user_id=42, session=session)
+            await session.commit()
+
+        assert disconnected.auth_status == User1688AuthStatus.DISCONNECTED.value
+        assert preferences.exists()
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_user_1688_auth_session_creates_hashed_personal_token_and_link(tmp_path, monkeypatch) -> None:
+    async def run() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/user_1688_auth.db")
+        Session = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+
+        monkeypatch.setenv("PUBLIC_1688_AUTH_BASE_URL", "https://auth.example.test/1688")
+        now = datetime(2026, 6, 21, 10, 0, tzinfo=timezone.utc)
+        async with Session() as session:
+            created = await create_user_1688_auth_session(1682256862, now=now, session=session)
+            await session.commit()
+
+        assert created.raw_token
+        assert created.raw_token in created.auth_link
+        assert created.auth_link == build_auth_link(created.raw_token)
+        assert created.session.telegram_user_id == 1682256862
+        assert created.session.profile_dir == "browser_profiles/client_1682256862"
+        assert created.session.expires_at == now + timedelta(minutes=15)
+
+        async with Session() as session:
+            result = await session.execute(select(User1688AuthSession))
+            stored = result.scalar_one()
+            valid = await get_valid_auth_session_by_token(created.raw_token, now=now, session=session)
+            invalid = await get_valid_auth_session_by_token("wrong-token", now=now, session=session)
+
+        assert stored.token_hash != created.raw_token
+        assert created.raw_token not in stored.token_hash
+        assert not hasattr(stored, "raw_token")
+        assert len(stored.token_hash) == 64
+        assert stored.status == User1688AuthSessionStatus.CREATED.value
+        assert stored.profile_dir == "browser_profiles/client_1682256862"
+        assert valid is not None
+        assert valid.telegram_user_id == 1682256862
+        assert valid.profile_dir == "browser_profiles/client_1682256862"
+        assert invalid is None
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_user_1688_auth_session_rejects_expired_and_revoked_tokens(tmp_path) -> None:
+    async def run() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/user_1688_auth_reject.db")
+        Session = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+
+        now = datetime(2026, 6, 21, 10, 0, tzinfo=timezone.utc)
+        async with Session() as session:
+            expired = await create_user_1688_auth_session(
+                42,
+                now=now - timedelta(minutes=20),
+                expires_in=timedelta(minutes=15),
+                session=session,
+            )
+            active = await create_user_1688_auth_session(42, now=now, session=session)
+            await session.commit()
+
+        async with Session() as session:
+            expired_result = await get_valid_auth_session_by_token(expired.raw_token, now=now, session=session)
+            revoked_count = await revoke_user_1688_auth_sessions(42, revoked_at=now, now=now, session=session)
+            revoked_result = await get_valid_auth_session_by_token(active.raw_token, now=now, session=session)
+            await session.commit()
+
+        async with Session() as session:
+            result = await session.execute(select(User1688AuthSession).order_by(User1688AuthSession.id))
+            records = list(result.scalars().all())
+
+        assert expired_result is None
+        assert revoked_result is None
+        assert revoked_count == 1
+        assert records[0].status == User1688AuthSessionStatus.EXPIRED.value
+        assert records[1].status == User1688AuthSessionStatus.REVOKED.value
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_user_1688_auth_sessions_bind_to_distinct_users_and_profiles(tmp_path) -> None:
+    async def run() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/user_1688_auth_distinct.db")
+        Session = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+
+        async with Session() as session:
+            first = await create_user_1688_auth_session(42, session=session)
+            second = await create_user_1688_auth_session(77, session=session)
+            first_valid = await get_valid_auth_session_by_token(first.raw_token, session=session)
+            second_valid = await get_valid_auth_session_by_token(second.raw_token, session=session)
+            await session.commit()
+
+        assert first.raw_token != second.raw_token
+        assert first_valid is not None
+        assert second_valid is not None
+        assert first_valid.telegram_user_id == 42
+        assert second_valid.telegram_user_id == 77
+        assert first_valid.profile_dir == "browser_profiles/client_42"
+        assert second_valid.profile_dir == "browser_profiles/client_77"
+        assert first_valid.profile_dir != second_valid.profile_dir
+        assert "shared" not in first_valid.profile_dir.lower()
+        assert "service" not in first_valid.profile_dir.lower()
+        assert first_valid.telegram_user_id != second_valid.telegram_user_id
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_user_1688_session_service_prepare_and_disconnect_manage_auth_sessions(tmp_path, monkeypatch) -> None:
+    async def run() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/user_1688_service_auth.db")
+        Session = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+
+        monkeypatch.setattr(user_1688_session_module, "AsyncSessionLocal", Session)
+        service = User1688SessionService()
+
+        first = await service.prepare_connection(42)
+        second = await service.prepare_connection(42)
+        disconnected = await service.disconnect(42)
+
+        async with Session() as session:
+            stored_session = await get_user_1688_session(42, session=session)
+            result = await session.execute(select(User1688AuthSession).order_by(User1688AuthSession.id))
+            auth_sessions = list(result.scalars().all())
+
+        assert first.latest_auth_link is not None
+        assert second.latest_auth_link is not None
+        assert first.latest_auth_link != second.latest_auth_link
+        assert second.auth_status == User1688AuthStatus.WAITING_FOR_LOGIN.value
+        assert first.profile_dir == "browser_profiles/client_42"
+        assert second.profile_dir == "browser_profiles/client_42"
+        assert stored_session is not None
+        assert stored_session.profile_dir == "browser_profiles/client_42"
+        assert stored_session.auth_status == User1688AuthStatus.DISCONNECTED.value
+        assert disconnected.auth_status == User1688AuthStatus.DISCONNECTED.value
+        assert [auth.status for auth in auth_sessions] == [
+            User1688AuthSessionStatus.REVOKED.value,
+            User1688AuthSessionStatus.REVOKED.value,
+        ]
+        assert all(auth.profile_dir == "browser_profiles/client_42" for auth in auth_sessions)
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_auth_1688_endpoint_consumes_valid_token_once(tmp_path, monkeypatch) -> None:
+    async def run() -> None:
+        engine, Session = await _make_user_1688_auth_test_db(
+            tmp_path,
+            monkeypatch,
+            "auth_1688_endpoint_valid.db",
+        )
+
+        async with Session() as session:
+            created = await create_user_1688_auth_session(1682256862, session=session)
+            await session.commit()
+
+        success_html = await _open_auth_1688_page(created.raw_token)
+        used_html = await _open_auth_1688_page(created.raw_token)
+
+        async with Session() as session:
+            result = await session.execute(select(User1688AuthSession))
+            stored = result.scalar_one()
+            user_session = await get_user_1688_session(1682256862, session=session)
+
+        for text in (
+            "Подключение 1688",
+            "Ссылка активна.",
+            "Ваш личный профиль 1688 подготовлен.",
+        ):
+            assert text in success_html
+        assert "Ссылка уже была открыта." in used_html
+        assert stored.status == User1688AuthSessionStatus.WAITING_FOR_LOGIN.value
+        assert stored.used_at is not None
+        assert stored.profile_dir == "browser_profiles/client_1682256862"
+        assert user_session is not None
+        assert user_session.auth_status == User1688AuthStatus.WAITING_FOR_LOGIN.value
+        assert user_session.profile_dir == "browser_profiles/client_1682256862"
+        assert stored.token_hash != created.raw_token
+        assert created.raw_token not in stored.token_hash
+        for html in (success_html, used_html):
+            _assert_auth_1688_page_hides_secrets(html, raw_token=created.raw_token, auth_session=stored)
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_auth_1688_endpoint_returns_failure_pages_and_hides_secrets(tmp_path, monkeypatch) -> None:
+    async def run() -> None:
+        engine, Session = await _make_user_1688_auth_test_db(
+            tmp_path,
+            monkeypatch,
+            "auth_1688_endpoint_failures.db",
+        )
+
+        now = datetime.now(timezone.utc)
+        async with Session() as session:
+            expired = await create_user_1688_auth_session(
+                42,
+                now=now - timedelta(minutes=20),
+                expires_in=timedelta(minutes=15),
+                session=session,
+            )
+            revoked = await create_user_1688_auth_session(77, now=now, session=session)
+            await session.commit()
+
+        async with Session() as session:
+            revoked_count = await revoke_user_1688_auth_sessions(77, revoked_at=now, now=now, session=session)
+            await session.commit()
+
+        expired_html = await _open_auth_1688_page(expired.raw_token)
+        revoked_html = await _open_auth_1688_page(revoked.raw_token)
+        invalid_html = await _open_auth_1688_page("wrong-token")
+
+        async with Session() as session:
+            result = await session.execute(select(User1688AuthSession).order_by(User1688AuthSession.id))
+            expired_record, revoked_record = list(result.scalars().all())
+
+        assert revoked_count == 1
+        assert expired_record.status == User1688AuthSessionStatus.EXPIRED.value
+        assert revoked_record.status == User1688AuthSessionStatus.REVOKED.value
+        assert "Ссылка истекла." in expired_html
+        assert "Ссылка отозвана." in revoked_html
+        assert "Ссылка недействительна." in invalid_html
+        assert "Вернитесь в Telegram" in expired_html
+        assert "Вернитесь в Telegram" in revoked_html
+        assert "Вернитесь в Telegram" in invalid_html
+        for html, raw_token, record in (
+            (expired_html, expired.raw_token, expired_record),
+            (revoked_html, revoked.raw_token, revoked_record),
+        ):
+            _assert_auth_1688_page_hides_secrets(html, raw_token=raw_token, auth_session=record)
+        _assert_auth_1688_page_hides_secrets(invalid_html, raw_token="wrong-token")
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_auth_1688_endpoint_keeps_distinct_personal_sessions(tmp_path, monkeypatch) -> None:
+    async def run() -> None:
+        engine, Session = await _make_user_1688_auth_test_db(
+            tmp_path,
+            monkeypatch,
+            "auth_1688_endpoint_distinct.db",
+        )
+
+        async with Session() as session:
+            first = await create_user_1688_auth_session(42, session=session)
+            second = await create_user_1688_auth_session(77, session=session)
+            await session.commit()
+
+        first_html = await _open_auth_1688_page(first.raw_token)
+        second_html = await _open_auth_1688_page(second.raw_token)
+
+        async with Session() as session:
+            result = await session.execute(select(User1688AuthSession).order_by(User1688AuthSession.telegram_user_id))
+            records = list(result.scalars().all())
+            first_session = await get_user_1688_session(42, session=session)
+            second_session = await get_user_1688_session(77, session=session)
+
+        assert "Подключение 1688" in first_html
+        assert "Подключение 1688" in second_html
+        assert [record.telegram_user_id for record in records] == [42, 77]
+        assert [record.profile_dir for record in records] == [
+            "browser_profiles/client_42",
+            "browser_profiles/client_77",
+        ]
+        assert all(record.status == User1688AuthSessionStatus.WAITING_FOR_LOGIN.value for record in records)
+        assert first_session is not None
+        assert second_session is not None
+        assert first_session.auth_status == User1688AuthStatus.WAITING_FOR_LOGIN.value
+        assert second_session.auth_status == User1688AuthStatus.WAITING_FOR_LOGIN.value
+        assert first_session.profile_dir == "browser_profiles/client_42"
+        assert second_session.profile_dir == "browser_profiles/client_77"
+        assert first.raw_token != second.raw_token
+        assert records[0].token_hash != records[1].token_hash
+        for html, raw_token, record in (
+            (first_html, first.raw_token, records[0]),
+            (second_html, second.raw_token, records[1]),
+        ):
+            _assert_auth_1688_page_hides_secrets(html, raw_token=raw_token, auth_session=record)
+        assert "shared" not in records[0].profile_dir.lower()
+        assert "service" not in records[1].profile_dir.lower()
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_auth_1688_endpoint_does_not_import_browser_automation(tmp_path, monkeypatch) -> None:
+    async def run() -> None:
+        engine, Session = await _make_user_1688_auth_test_db(
+            tmp_path,
+            monkeypatch,
+            "auth_1688_endpoint_no_browser.db",
+        )
+
+        async with Session() as session:
+            created = await create_user_1688_auth_session(42, session=session)
+            await session.commit()
+
+        blocked_imports: list[str] = []
+        real_import = builtins.__import__
+
+        def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if name.startswith("app.browser") or name.startswith("selenium") or name == "undetected_chromedriver":
+                blocked_imports.append(name)
+                raise AssertionError(f"browser automation import blocked: {name}")
+            return real_import(name, globals, locals, fromlist, level)
+
+        monkeypatch.setattr(builtins, "__import__", guarded_import)
+        html = await _open_auth_1688_page(created.raw_token)
+
+        async with Session() as session:
+            result = await session.execute(select(User1688AuthSession))
+            stored = result.scalar_one()
+
+        assert "Подключение 1688" in html
+        _assert_auth_1688_page_hides_secrets(html, raw_token=created.raw_token, auth_session=stored)
+        assert blocked_imports == []
+        await engine.dispose()
+
+    asyncio.run(run())

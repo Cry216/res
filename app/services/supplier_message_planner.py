@@ -1,0 +1,489 @@
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Literal
+from urllib.parse import parse_qs, urlparse
+
+from app.services.supplier_chat.browser_diagnostics_service import normalize_1688_url
+
+MessageStrategy = Literal[
+    "single_message",
+    "two_step_message",
+    "draft_only",
+    "block_duplicate",
+    "needs_human_review",
+]
+SpamRisk = Literal["low", "medium", "high"]
+
+MAX_FIRST_CONTACT_CHARS = 280
+
+
+@dataclass(frozen=True, slots=True)
+class ProductMessageIdentity:
+    normalized_url: str
+    offer_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class SupplierMessagePlan:
+    send_allowed: bool
+    message_strategy: MessageStrategy
+    split_count: int
+    spam_risk: SpamRisk
+    duplicate_risk: bool
+    reasoning_summary: str
+    messages_to_send: list[str]
+    warnings: list[str]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "send_allowed": self.send_allowed,
+            "message_strategy": self.message_strategy,
+            "split_count": self.split_count,
+            "spam_risk": self.spam_risk,
+            "duplicate_risk": self.duplicate_risk,
+            "reasoning_summary": self.reasoning_summary,
+            "messages_to_send": list(self.messages_to_send),
+            "warnings": list(self.warnings),
+        }
+
+
+class SupplierMessagePlanner:
+    """Plans the first 1688 supplier message before browser sending starts."""
+
+    def plan_first_contact(
+        self,
+        *,
+        instruction: str,
+        product_url: str | None = None,
+        duplicate_risk: bool = False,
+        force: bool = False,
+        allow_two_step: bool = False,
+    ) -> SupplierMessagePlan:
+        clean_instruction = _clean_instruction(instruction)
+        warnings: list[str] = []
+
+        if duplicate_risk and not force:
+            return SupplierMessagePlan(
+                send_allowed=False,
+                message_strategy="block_duplicate",
+                split_count=0,
+                spam_risk="high",
+                duplicate_risk=True,
+                reasoning_summary=(
+                    "A first supplier message was already sent for this product; sending again "
+                    "would look like a duplicate test message."
+                ),
+                messages_to_send=[],
+                warnings=["Duplicate first contact blocked. Use --force only when you intentionally want to resend."],
+            )
+
+        if duplicate_risk and force:
+            warnings.append("Duplicate risk exists, but --force was used.")
+
+        if _needs_human_review(clean_instruction):
+            draft = _generic_product_availability_message()
+            return SupplierMessagePlan(
+                send_allowed=False,
+                message_strategy="needs_human_review",
+                split_count=1,
+                spam_risk="high",
+                duplicate_risk=duplicate_risk,
+                reasoning_summary="The instruction asks for a risky action or uses aggressive wording.",
+                messages_to_send=[draft],
+                warnings=warnings + ["Planner requires human review before contacting the supplier."],
+            )
+
+        if not clean_instruction or _is_unclear_instruction(clean_instruction):
+            draft = _generic_product_availability_message()
+            return SupplierMessagePlan(
+                send_allowed=False,
+                message_strategy="draft_only",
+                split_count=1,
+                spam_risk="low",
+                duplicate_risk=duplicate_risk,
+                reasoning_summary="The instruction is unclear, so the planner prepared a safe draft only.",
+                messages_to_send=[draft],
+                warnings=warnings + ["Instruction is unclear; browser sending was not started."],
+            )
+
+        if _is_greeting_only(clean_instruction):
+            message = _generic_product_availability_message()
+            return SupplierMessagePlan(
+                send_allowed=True,
+                message_strategy="single_message",
+                split_count=1,
+                spam_risk="low",
+                duplicate_risk=duplicate_risk,
+                reasoning_summary="Greeting-only first contact should still ask one useful availability question.",
+                messages_to_send=[message],
+                warnings=warnings,
+            )
+
+        topics = _extract_topics(clean_instruction)
+        quantity = _extract_quantity(clean_instruction)
+        if _has_pushy_tone(clean_instruction):
+            warnings.append("Aggressive wording was softened into a polite business inquiry.")
+
+        if not topics:
+            message = _generic_product_availability_message()
+            return SupplierMessagePlan(
+                send_allowed=False,
+                message_strategy="draft_only",
+                split_count=1,
+                spam_risk="low",
+                duplicate_risk=duplicate_risk,
+                reasoning_summary="No clear supplier questions were detected, so this is a draft only.",
+                messages_to_send=[message],
+                warnings=warnings + ["No clear business question detected."],
+            )
+
+        message = _build_single_message(topics, quantity)
+        long_instruction = len(clean_instruction) > 500 or len(topics) >= 8
+        if long_instruction or len(message) > MAX_FIRST_CONTACT_CHARS:
+            message = _build_compressed_message(topics, quantity)
+            warnings.append("Long instruction was compressed into one concise first-contact message.")
+
+        spam_risk: SpamRisk = "low"
+        if len(topics) >= 7 or _has_pushy_tone(clean_instruction):
+            spam_risk = "medium"
+        if len(clean_instruction) > 1200:
+            spam_risk = "high"
+
+        if allow_two_step and len(message) > MAX_FIRST_CONTACT_CHARS:
+            messages = _split_into_two_messages(topics, quantity)
+            strategy: MessageStrategy = "two_step_message"
+            reasoning = "The request is complex and two messages were explicitly allowed."
+        else:
+            messages = [message]
+            strategy = "single_message"
+            reasoning = "First supplier contact; related questions are combined into one concise Chinese message."
+
+        messages = _limit_messages(messages)
+        return SupplierMessagePlan(
+            send_allowed=True,
+            message_strategy=strategy,
+            split_count=len(messages),
+            spam_risk=spam_risk,
+            duplicate_risk=duplicate_risk,
+            reasoning_summary=reasoning,
+            messages_to_send=messages,
+            warnings=warnings,
+        )
+
+
+def normalize_product_identity(raw_url: str) -> ProductMessageIdentity | None:
+    normalized = normalize_1688_url(raw_url)
+    if not normalized:
+        return None
+
+    offer_id = extract_1688_offer_id(normalized)
+    if offer_id:
+        normalized = f"https://detail.1688.com/offer/{offer_id}.html"
+
+    return ProductMessageIdentity(normalized_url=normalized, offer_id=offer_id)
+
+
+def extract_1688_offer_id(raw_url: str | None) -> str | None:
+    if not raw_url:
+        return None
+
+    parsed = urlparse(raw_url)
+    path_match = re.search(r"/offer/(\d+)(?:\.html)?", parsed.path)
+    if path_match:
+        return path_match.group(1)
+
+    params = parse_qs(parsed.query)
+    for key in ("offerId", "offer_id", "itemId", "item_id"):
+        values = params.get(key)
+        if values and values[0].isdigit():
+            return values[0]
+
+    return None
+
+
+def _clean_instruction(instruction: str) -> str:
+    return re.sub(r"\s+", " ", (instruction or "").strip())
+
+
+def _generic_product_availability_message() -> str:
+    return "您好，请问这个产品还可以订购吗？"
+
+
+def _needs_human_review(text: str) -> bool:
+    lowered = text.lower()
+    review_markers = (
+        "payment sent",
+        "pay now",
+        "confirm order",
+        "place order",
+        "оплат",
+        "предоплат",
+        "подтверждаю заказ",
+        "заказ подтверждаю",
+        "付款",
+        "支付",
+        "下单",
+        "确认订单",
+        "идиот",
+        "дурак",
+        "threat",
+        "abuse",
+        "威胁",
+        "辱骂",
+    )
+    return any(marker in lowered for marker in review_markers)
+
+
+def _has_pushy_tone(text: str) -> bool:
+    lowered = text.lower()
+    pushy_markers = (
+        "срочно",
+        "обязательно",
+        "немедленно",
+        "ультиматум",
+        "must",
+        "immediately",
+        "asap",
+        "or else",
+        "必须",
+        "马上",
+        "立刻",
+    )
+    return any(marker in lowered for marker in pushy_markers)
+
+
+def _is_unclear_instruction(text: str) -> bool:
+    lowered = text.lower().strip()
+    if len(re.sub(r"[\W_]+", "", lowered, flags=re.UNICODE)) < 3:
+        return True
+    unclear_markers = (
+        "что-нибудь",
+        "как-нибудь",
+        "напиши им",
+        "сделай красиво",
+        "negotiate",
+        "ask them",
+        "message supplier",
+    )
+    return lowered in unclear_markers
+
+
+def _is_greeting_only(text: str) -> bool:
+    lowered = text.lower()
+    stripped = re.sub(
+        r"\b(просто|напиши|скажи|им|поставщику|say|write|send|message|supplier|only|just)\b",
+        " ",
+        lowered,
+        flags=re.IGNORECASE,
+    )
+    stripped = re.sub(r"[^\w\u0400-\u04ff\u4e00-\u9fff]+", " ", stripped).strip()
+    greeting_words = {"привет", "здравствуйте", "hello", "hi", "您好", "你好"}
+    return bool(stripped) and all(word in greeting_words for word in stripped.split())
+
+
+Topic = Literal[
+    "price",
+    "moq",
+    "discount",
+    "photos_video",
+    "packaging",
+    "carton",
+    "sample",
+    "material",
+    "colors_sizes",
+    "weight",
+    "custom_logo",
+    "certificates",
+    "warranty",
+    "production_time",
+    "shipping",
+    "neutral_packaging",
+]
+
+
+_TOPIC_MARKERS: tuple[tuple[Topic, tuple[str, ...]], ...] = (
+    ("price", ("price", "cost", "цена", "цену", "прайс", "стоимость", "价格", "报价")),
+    ("moq", ("moq", "minimum", "миним", "минимал", "起订", "起批")),
+    ("discount", ("discount", "скид", "дешев", "long-term", "cooperation", "优惠", "合作")),
+    ("photos_video", ("photo", "photos", "picture", "video", "фото", "видео", "сним", "实拍", "图片", "视频")),
+    ("packaging", ("pack", "package", "упаков", "包装")),
+    ("carton", ("carton", "box", "короб", "ящик", "gross", "коробк", "外箱", "毛重", "每箱")),
+    ("sample", ("sample", "образец", "пробник", "样品")),
+    ("material", ("material", "материал", "材质", "材料")),
+    ("colors_sizes", ("color", "size", "цвет", "размер", "颜色", "尺寸")),
+    ("weight", ("weight", "вес", "单重", "重量")),
+    ("custom_logo", ("logo", "логотип", "custom", "кастом", "定制", "logo")),
+    ("certificates", ("certificate", "cert", "сертифик", "деклара", "证书", "质检")),
+    ("warranty", ("warranty", "guarantee", "гарант", "брак", "дефект", "质量问题", "售后")),
+    ("production_time", ("production", "lead time", "срок", "производств", "交期", "生产周期")),
+    ("shipping", ("shipping", "delivery", "freight", "достав", "доставка", "物流", "运费", "发货")),
+    ("neutral_packaging", ("neutral", "no-brand", "без бренда", "безбренд", "中性包装", "无品牌")),
+)
+
+
+def _extract_topics(text: str) -> list[Topic]:
+    lowered = text.lower()
+    topics: list[Topic] = []
+    for topic, markers in _TOPIC_MARKERS:
+        if any(marker.lower() in lowered for marker in markers):
+            topics.append(topic)
+
+    if _extract_quantity(text) and "price" not in topics:
+        topics.insert(0, "price")
+
+    return _unique_topics(topics)
+
+
+def _extract_quantity(text: str) -> str | None:
+    patterns = (
+        r"(\d{1,7})\s*(?:pcs|pieces|piece|шт|штук|штуки|个|件)",
+        r"(?:за|на|for|订购)\s*(\d{1,7})",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, text, flags=re.IGNORECASE)
+        if match:
+            return match.group(1)
+    return None
+
+
+def _build_single_message(topics: list[Topic], quantity: str | None) -> str:
+    clauses: list[str] = ["您好，我对这个产品感兴趣，"]
+
+    pricing_questions: list[str] = []
+    if "price" in topics:
+        if quantity:
+            pricing_questions.append(f"如果订购{quantity}个，价格是多少")
+        else:
+            pricing_questions.append("价格是多少")
+    if "moq" in topics:
+        pricing_questions.append("最小起订量是多少")
+    if "discount" in topics:
+        pricing_questions.append("长期合作是否可以优惠")
+    if pricing_questions:
+        clauses.append("请问" + "，".join(pricing_questions) + "？")
+
+    info_items: list[str] = []
+    if "photos_video" in topics:
+        info_items.append("实拍图片/视频")
+    if "packaging" in topics or "carton" in topics:
+        info_items.append("包装尺寸、毛重和每箱数量")
+    if "material" in topics:
+        info_items.append("材质")
+    if "weight" in topics and "carton" not in topics:
+        info_items.append("单个重量")
+    if "colors_sizes" in topics:
+        info_items.append("可选颜色/尺寸")
+    if "certificates" in topics:
+        info_items.append("相关证书/质检资料")
+    if info_items:
+        clauses.append(f"可以提供{_join_cn_items(info_items)}吗？")
+
+    final_questions: list[str] = []
+    if "sample" in topics:
+        final_questions.append("可以先购买样品吗")
+    if "custom_logo" in topics:
+        final_questions.append("是否支持定制Logo")
+    if "neutral_packaging" in topics:
+        final_questions.append("是否可以做中性包装")
+    if "production_time" in topics:
+        final_questions.append("生产周期多久")
+    if "shipping" in topics:
+        final_questions.append("发货时间和运费如何计算")
+    if "warranty" in topics:
+        final_questions.append("质量问题如何处理")
+    if final_questions:
+        clauses.append("另外" + "，".join(final_questions) + "？")
+
+    return _finalize_message("".join(clauses))
+
+
+def _build_compressed_message(topics: list[Topic], quantity: str | None) -> str:
+    price_part = f"订购{quantity}个的价格" if quantity else "价格"
+    core_items: list[str] = []
+    if "price" in topics:
+        core_items.append(price_part)
+    if "moq" in topics:
+        core_items.append("MOQ")
+    if "discount" in topics:
+        core_items.append("长期合作优惠")
+    if "production_time" in topics:
+        core_items.append("交期")
+    if "shipping" in topics:
+        core_items.append("发货/运费")
+
+    provide_items: list[str] = []
+    if "photos_video" in topics:
+        provide_items.append("实拍图片/视频")
+    if "packaging" in topics or "carton" in topics:
+        provide_items.append("包装尺寸、毛重、每箱数量")
+    if "material" in topics:
+        provide_items.append("材质")
+    if "weight" in topics:
+        provide_items.append("单重")
+    if "colors_sizes" in topics:
+        provide_items.append("颜色/尺寸")
+    if "sample" in topics:
+        provide_items.append("样品")
+    if "custom_logo" in topics:
+        provide_items.append("定制Logo")
+    if "neutral_packaging" in topics:
+        provide_items.append("中性包装")
+    if "certificates" in topics:
+        provide_items.append("证书/质检资料")
+    if "warranty" in topics:
+        provide_items.append("售后质量处理方式")
+
+    message = "您好，我对这个产品感兴趣。"
+    if core_items:
+        message += f"请问{_join_cn_items(core_items)}是多少？"
+    if provide_items:
+        message += f"能否确认或提供{_join_cn_items(provide_items)}？"
+    return _finalize_message(message)
+
+
+def _split_into_two_messages(topics: list[Topic], quantity: str | None) -> list[str]:
+    first_topics = [topic for topic in topics if topic in {"price", "moq", "discount", "photos_video", "packaging", "carton", "sample"}]
+    second_topics = [topic for topic in topics if topic not in first_topics]
+    if not second_topics:
+        return [_build_compressed_message(topics, quantity)]
+    return [
+        _build_compressed_message(first_topics, quantity),
+        _build_compressed_message(second_topics, None),
+    ]
+
+
+def _finalize_message(message: str) -> str:
+    cleaned = re.sub(r"\s+", "", message)
+    cleaned = cleaned.replace("？？", "？").replace("。。", "。")
+    if not cleaned.endswith("谢谢。"):
+        cleaned = cleaned.rstrip("。") + "谢谢。"
+    return cleaned
+
+
+def _join_cn_items(items: list[str]) -> str:
+    unique = _unique_texts(items)
+    if len(unique) <= 1:
+        return unique[0] if unique else ""
+    return "、".join(unique[:-1]) + "和" + unique[-1]
+
+
+def _unique_topics(values: list[Topic]) -> list[Topic]:
+    result: list[Topic] = []
+    for value in values:
+        if value not in result:
+            result.append(value)
+    return result
+
+
+def _unique_texts(values: list[str]) -> list[str]:
+    result: list[str] = []
+    for value in values:
+        if value and value not in result:
+            result.append(value)
+    return result
+
+
+def _limit_messages(messages: list[str]) -> list[str]:
+    return [message for message in messages if message][:2]
