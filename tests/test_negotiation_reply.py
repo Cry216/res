@@ -4139,10 +4139,12 @@ def test_check_1688_reply_valid_shell_without_contact_is_chat_not_loaded(monkeyp
         read_result = _chat_read_result(
             messages=[],
             latest=[],
+            raw_url_loaded=True,
             strict_chat_url_valid=True,
             chat_iframe_found=True,
             chat_ui_ready=True,
             no_contact_visible=True,
+            reconnect_visible=True,
             conversation_present=False,
             current_contact_selected=False,
             active_contact_text="",
@@ -4183,7 +4185,7 @@ def test_check_1688_reply_valid_shell_without_contact_is_chat_not_loaded(monkeyp
         assert audit_payloads[-1]["current_contact_selected"] is False
         assert audit_payloads[-1]["central_message_area_found"] is False
         assert audit_payloads[-1]["chat_history_loaded"] is False
-        assert audit_payloads[-1]["final_readiness_reason"] == "no_contact_visible"
+        assert audit_payloads[-1]["final_readiness_reason"] == "reconnect_visible"
         assert audit_payloads[-1]["read_only_loaded_by_central_history"] is False
         assert audit_payloads[-1]["read_only_loaded_override_no_contact"] is False
         assert saved_payloads == []
@@ -5311,15 +5313,17 @@ def test_check_1688_reply_ignores_hidden_no_contact_placeholder_when_history_loa
         read_result = _chat_read_result(
             messages=[stale_placeholder, outgoing],
             latest=[stale_placeholder],
+            raw_url_loaded=True,
             strict_chat_url_valid=True,
             chat_iframe_found=True,
-            chat_ui_ready=True,
+            chat_ui_ready=False,
             no_contact_visible=True,
+            reconnect_visible=True,
             conversation_present=True,
             current_contact_selected=False,
             chat_history_loaded=True,
             central_message_area_found=True,
-            final_readiness_reason="ready",
+            final_readiness_reason="reconnect_visible",
         )
         audit_payloads: list[dict[str, Any]] = []
         saved_payloads: list[dict[str, Any]] = []
@@ -5350,6 +5354,7 @@ def test_check_1688_reply_ignores_hidden_no_contact_placeholder_when_history_loa
         assert audit_payloads[-1]["final_result"] == "no_new_reply"
         assert audit_payloads[-1]["read_only_result"] == "no_new_reply"
         assert audit_payloads[-1]["final_readiness_reason"] == "ready"
+        assert audit_payloads[-1]["read_only_loaded_by_central_history"] is True
         assert audit_payloads[-1]["read_only_loaded_override_no_contact"] is True
 
     asyncio.run(run())

@@ -643,7 +643,14 @@ class SupplierNegotiationService:
         startup_failure = failure_reason == "browser_start_failed"
         selector_blocked = (
             None
-            if manual_required or failure_reason in {"browser_start_failed", "browser_version_mismatch", "browser_profile_busy"}
+            if manual_required
+            or failure_reason
+            in {
+                "browser_start_failed",
+                "browser_version_mismatch",
+                "browser_profile_busy",
+                "browser_session_died_before_product_open",
+            }
             else UNVERIFIED_CHAT_SEND_DISABLED_REASON
         )
         result = PreparedSupplierMessageResult(
@@ -901,6 +908,8 @@ def _first_contact_failure_reason(browser_result: object) -> str:
         return "browser_start_failed"
     if error == "automation_timeout":
         return "automation_timeout"
+    if error == "browser_session_died_before_product_open":
+        return "browser_session_died_before_product_open"
     if error == "product_not_usable":
         return "product_not_usable"
     if (

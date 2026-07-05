@@ -34,3 +34,9 @@ graphify-out/
 .uv-cache/
 .uv-tools/
 .uv-tool-bin/
+browser_profiles_commercial/
+commercial_app.db
+commercial_app.db-*
+data_commercial/*.db
+data_commercial/*.db-*
+exports_commercial/

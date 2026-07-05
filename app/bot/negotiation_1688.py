@@ -48,6 +48,7 @@ from app.services.negotiation_check_service import (
     NegotiationCheckOutcome,
     negotiation_check_service,
 )
+from app.services.negotiation_deal_brief_service import build_saved_deal_brief_view
 from app.services.negotiation_reply_service import negotiation_reply_service
 from app.services.negotiation_summary_service import negotiation_summary_service
 from app.services.security.sanitizer import sanitize_text
@@ -523,6 +524,54 @@ async def new_1688_request_handler(message: Message) -> None:
             auto_task=auto_task,
             setup_errors=setup_errors,
         ),
+        disable_web_page_preview=True,
+    )
+
+
+@router.message(Command("send_1688_initial"))
+async def send_1688_initial_handler(message: Message) -> None:
+    task_id = _parse_task_id(_command_payload(message.text))
+    if task_id is None:
+        await message.answer(
+            "Формат: /send_1688_initial <task_id>\n"
+            "Пример: /send_1688_initial 1"
+        )
+        return
+
+    if _NEGOTIATE_1688_BROWSER_LOCK.locked():
+        await message.answer("Сейчас уже выполняется другая отправка в 1688. Попробуйте чуть позже.")
+        return
+
+    telegram_id = _telegram_id(message)
+    await _NEGOTIATE_1688_BROWSER_LOCK.acquire()
+    try:
+        outcome = await negotiation_first_message_service.retry_first_message(
+            task_id=task_id,
+            telegram_id=telegram_id,
+            username=_username(message),
+        )
+    finally:
+        _NEGOTIATE_1688_BROWSER_LOCK.release()
+
+    await local_owner_log_service.log_audit_from_message(
+        message,
+        event_type="1688_initial_message_retry_completed",
+        feature="automated_1688_negotiation",
+        command="/send_1688_initial",
+        status=outcome.status,
+        mode="browser_send_after_user_retry",
+        supplier_url=outcome.product_url or None,
+        safe_guard_result="sent" if outcome.status == "sent" else "not_sent",
+        sanitized_error=outcome.last_error,
+        metadata={
+            "task_id": task_id,
+            "message_strategy": outcome.message_strategy,
+            "supplier_chat_url_saved": bool(outcome.supplier_chat_url),
+            "browser_profile_busy": outcome.browser_profile_busy,
+        },
+    )
+    await message.answer(
+        format_send_1688_initial_result(outcome),
         disable_web_page_preview=True,
     )
 
@@ -1183,6 +1232,25 @@ def format_check_1688_reply_result(outcome: Check1688ReplyOutcome) -> str:
         )
 
     if outcome.final_result == "no_new_reply":
+        task = outcome.task
+        pending_value = getattr(task, "pending_suggested_reply_json", None) if task is not None else None
+        pending = pending_value if isinstance(pending_value, dict) else {}
+        saved_brief = (
+            build_saved_deal_brief_view(
+                task_id=outcome.task_id,
+                task=task,
+                pending=pending,
+                read_only_note="Сообщение поставщику не отправлялось.",
+            )
+            if task is not None
+            else None
+        )
+        if saved_brief is not None:
+            return (
+                "Новых ответов после последней проверки нет. "
+                "Показываю последний сохранённый разбор.\n\n"
+                + format_1688_deal_brief(saved_brief)
+            )
         message = (
             "Chat opened successfully. No new supplier reply since the last check. "
             "Previously processed supplier replies may already exist."
@@ -1294,11 +1362,21 @@ def format_pending_1688_reply_result(
         return (
             f"Task ID: {task_id}\n"
             "Status: no_suggested_reply\n\n"
-            f"No saved suggested reply exists. Run /check_1688_reply {task_id} first.\n\n"
+            "Эта команда показывает только черновики ответов после проверки сообщения поставщика.\n"
+            f"Сначала выполните /check_1688_reply {task_id}.\n"
+            f"Для первого сообщения поставщику используйте /send_1688_initial {task_id}.\n\n"
             "No browser was opened. No message was sent."
         )
 
     sent = bool((pending or {}).get("sent"))
+    saved_brief = build_saved_deal_brief_view(
+        task_id=task_id,
+        task=task,
+        pending=pending or {},
+    )
+    if saved_brief is not None:
+        return format_1688_deal_brief(saved_brief)
+
     return (
         f"Task ID: {task_id}\n"
         f"Supplier: {_supplier_text(task)}\n"
@@ -1484,10 +1562,25 @@ def format_buyer_new_request_result(
 
     if not _buyer_defaults_allowed_for_new_request(outcome):
         status = _one_line_text(getattr(outcome, "status", None), max_length=100) or "не запущена"
+        last_error = _one_line_text(getattr(outcome, "last_error", None), max_length=200)
+        if last_error == "login_required":
+            return (
+                f"Заявка #{task_id} создана, но сообщение поставщику пока не отправлено.\n"
+                f"Статус: {status}.\n\n"
+                "Сначала авторизуйтесь в открытом окне 1688, затем повторите отправку:\n"
+                f"/send_1688_initial {task_id}"
+            )
+        if not last_error.startswith("planner_"):
+            return (
+                f"Заявка #{task_id} создана, но сообщение поставщику пока не отправлено.\n"
+                f"Статус: {status}.\n\n"
+                "После устранения причины повторите отправку:\n"
+                f"/send_1688_initial {task_id}"
+            )
         return (
             f"Заявка #{task_id} создана, но сообщение поставщику пока не отправлено.\n"
             f"Статус: {status}.\n\n"
-            f"Проверьте заявку: /status"
+            f"Заявка требует ручной проверки: /negotiation_status {task_id}"
         )
 
     watch_status = getattr(watch_result, "status", None)
@@ -1799,6 +1892,63 @@ def format_repair_1688_chat_url_result(outcome: Repair1688ChatUrlOutcome) -> str
         f"Result: {outcome.final_result or 'unknown'}\n"
         f"Reason: {outcome.error or outcome.final_result or 'unknown'}\n"
         "No message was sent."
+    )
+
+
+def format_send_1688_initial_result(outcome: NegotiationFirstMessageOutcome) -> str:
+    task_id = int(getattr(outcome, "task_id", 0) or 0)
+    status = _one_line_text(getattr(outcome, "status", None), max_length=100) or "unknown"
+    error = _one_line_text(getattr(outcome, "last_error", None), max_length=300)
+
+    if error == "task_not_found":
+        return f"Заявка #{task_id} не найдена. Первое сообщение не отправлено."
+    if error == "initial_message_already_sent":
+        return f"Заявка #{task_id}: первое сообщение уже было отправлено. Повторную отправку не выполнял."
+    if error == "initial_retry_not_allowed":
+        return (
+            f"Заявка #{task_id}: повторная отправка сейчас недоступна.\n"
+            f"Текущий статус: {status}."
+        )
+    if error == "initial_retry_requires_manual_review":
+        return (
+            f"Заявка #{task_id} заблокирована планировщиком и требует ручной проверки.\n"
+            "Автоматическая отправка сохранённого сообщения не выполнена."
+        )
+    if error in {"initial_message_missing", "initial_product_url_missing"}:
+        return (
+            f"Заявка #{task_id}: недостаточно сохранённых данных для повторной отправки.\n"
+            f"Причина: {error}. Сообщение не отправлено."
+        )
+    if status == "sent" and not error:
+        return (
+            f"Заявка #{task_id}\n"
+            "Статус: sent\n\n"
+            "Первое сообщение поставщику успешно отправлено."
+        )
+    if error == "browser_profile_busy":
+        return BROWSER_PROFILE_BUSY_MESSAGE
+    if error == "login_required":
+        return (
+            f"Заявка #{task_id}\n"
+            "Статус: needs_review\n\n"
+            "Авторизация 1688 ещё не завершена. Войдите в аккаунт в открытом окне Chrome, затем повторите:\n"
+            f"/send_1688_initial {task_id}"
+        )
+    if error == "browser_session_died_before_product_open":
+        return (
+            f"Заявка #{task_id}\n"
+            "Статус: failed\n\n"
+            "Сессия Chrome завершилась до открытия товара. Сообщение точно не отправлено.\n"
+            "Закройте открытое окно Chrome и повторите:\n"
+            f"/send_1688_initial {task_id}"
+        )
+    return (
+        f"Заявка #{task_id}\n"
+        f"Статус: {status}\n\n"
+        "Первое сообщение поставщику не отправлено.\n"
+        f"Причина: {error or 'send_not_verified'}\n"
+        "После устранения причины повторите:\n"
+        f"/send_1688_initial {task_id}"
     )
 
 

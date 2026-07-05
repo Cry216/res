@@ -221,6 +221,13 @@ class BrowserChatMessageCandidate:
     message_type: str = "message"
     dom_order: int = 0
     candidate_source: str = "message_dom"
+    central_panel_rect: dict[str, Any] | None = None
+    composer_rect: dict[str, Any] | None = None
+    row_rect: dict[str, Any] | None = None
+    bubble_rect: dict[str, Any] | None = None
+    raw_text: str = ""
+    is_displayed: bool | None = None
+    inside_central_panel: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1378,6 +1385,89 @@ CHAT_READER_MESSAGE_SCAN_JS = r"""
     };
   }
 
+  function rectInside(inner, outer) {
+    if (!inner || !outer) return false;
+    const centerX = inner.left + inner.width / 2;
+    const centerY = inner.top + inner.height / 2;
+    return centerX >= outer.left && centerX <= outer.right && centerY >= outer.top && centerY <= outer.bottom;
+  }
+  function rectOverlaps(inner, outer) {
+    if (!inner || !outer) return false;
+    const overlapWidth = Math.max(0, Math.min(inner.right, outer.right) - Math.max(inner.left, outer.left));
+    const overlapHeight = Math.max(0, Math.min(inner.bottom, outer.bottom) - Math.max(inner.top, outer.top));
+    return overlapWidth >= Math.min(12, Math.max(2, inner.width * 0.2)) &&
+      overlapHeight >= Math.min(10, Math.max(2, inner.height * 0.2));
+  }
+
+  function composerAreaRect() {
+    const height = window.innerHeight || document.documentElement.clientHeight || 900;
+    const editables = Array.from(document.querySelectorAll(
+      'textarea,input,[contenteditable="true"],[contenteditable="plaintext-only"],[role="textbox"]'
+    )).filter(visible);
+    const editable = editables
+      .map((el) => ({el, rect: rectPayload(el)}))
+      .filter((item) => item.rect.top >= height * 0.45)
+      .sort((a, b) => b.rect.bottom - a.rect.bottom || b.rect.width - a.rect.width)[0];
+    if (!editable) return null;
+    let best = editable.rect;
+    let current = editable.el.parentElement;
+    while (current && current.nodeType === Node.ELEMENT_NODE) {
+      if (!visible(current)) break;
+      const rect = rectPayload(current);
+      if (rect.height > 260 || rect.width > (window.innerWidth || 1200) * 0.9) break;
+      if (rect.top >= height * 0.45 && rect.width >= best.width) best = rect;
+      current = current.parentElement;
+    }
+    return best;
+  }
+
+  function plausibleCentralPanelRect(rect, composerRect) {
+    const width = window.innerWidth || document.documentElement.clientWidth || 1200;
+    const height = window.innerHeight || document.documentElement.clientHeight || 900;
+    return !!rect && rect.width >= 240 && rect.height >= 140 &&
+      rect.right >= Math.max(420, width * 0.38) && rect.left <= width * 0.72 &&
+      rect.width <= width * 0.82 && rect.bottom >= 100 && rect.top <= height - 40 &&
+      (!composerRect || rect.top < composerRect.top);
+  }
+
+  function centralPanelFor(el, composerRect) {
+    const panelRe = /(message-list|ww_message|chat-history|conversation-content|chat-content|dialog-list|msg-list|rc-scrollbars-view)/i;
+    let current = el;
+    while (current && current.nodeType === Node.ELEMENT_NODE) {
+      const marker = `${String(current.className || '')} ${String(current.id || '')} ${attr(current, 'role')} ${attr(current, 'data-role')}`;
+      if (panelRe.test(marker) && visible(current)) {
+        const rect = rectPayload(current);
+        if (plausibleCentralPanelRect(rect, composerRect)) return current;
+      }
+      current = current.parentElement;
+    }
+    const selectors = '.message-list,.ww_message,[class*="message-list"],[class*="chat-history"],[class*="conversation-content"],[class*="chat-content"],[class*="dialog-list"],[class*="msg-list"],[class*="rc-scrollbars-view"]';
+    for (const panel of Array.from(document.querySelectorAll(selectors)).slice(0, 200)) {
+      if (!visible(panel)) continue;
+      const rect = rectPayload(panel);
+      if (plausibleCentralPanelRect(rect, composerRect)) return panel;
+    }
+    const timestampRe = /(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?/;
+    for (const anchor of Array.from(document.querySelectorAll('div,span,time')).slice(0, 2400)) {
+      if (!visible(anchor)) continue;
+      const directText = clean(Array.from(anchor.childNodes || [])
+        .filter((node) => node && node.nodeType === Node.TEXT_NODE)
+        .map((node) => node.nodeValue || '').join(' '));
+      if (!timestampRe.test(directText)) continue;
+      let current = anchor.parentElement;
+      let best = null;
+      while (current && current.nodeType === Node.ELEMENT_NODE) {
+        if (!visible(current)) break;
+        const rect = rectPayload(current);
+        if (plausibleCentralPanelRect(rect, composerRect)) best = current;
+        if (rect.width > (window.innerWidth || 1200) * 0.82) break;
+        current = current.parentElement;
+      }
+      if (best) return best;
+    }
+    return null;
+  }
+
   function ancestorClassNames(el) {
     const names = [];
     let current = el;
@@ -1442,14 +1532,8 @@ CHAT_READER_MESSAGE_SCAN_JS = r"""
     return null;
   }
 
-  function insideComposer(el) {
-    if (!el || !el.closest) return false;
-    try {
-      if (el.matches('textarea,input,[contenteditable="true"],[contenteditable="plaintext-only"],[role="textbox"]')) return true;
-      if (el.closest('textarea,input,[contenteditable="true"],[contenteditable="plaintext-only"],[role="textbox"]')) return true;
-    } catch (_) {}
-    const marker = ancestorMarker(el);
-    return /(composer|editor|input|textarea|write|reply|send-box|sendbox|richtext|emoji|emoticon|\u8f93\u5165|\u53d1\u9001)/i.test(marker);
+  function insideComposer(rect, composerRect) {
+    return rectOverlaps(rect, composerRect);
   }
 
   function outsideConversationChrome(el, rect) {
@@ -1463,7 +1547,7 @@ CHAT_READER_MESSAGE_SCAN_JS = r"""
     return false;
   }
 
-  function candidateZone(el, rect) {
+  function candidateZone(el, rect, insideCentralPanel, centralPanelRect, composerRect) {
     const width = window.innerWidth || document.documentElement.clientWidth || 1200;
     const height = window.innerHeight || document.documentElement.clientHeight || 900;
     const marker = [
@@ -1474,15 +1558,17 @@ CHAT_READER_MESSAGE_SCAN_JS = r"""
       attr(el, 'aria-label'),
       ancestorMarker(el)
     ].join(' ');
-    if (insideComposer(el)) return 'input_composer';
+    if (insideComposer(rect, composerRect)) return 'input_composer';
     if (/(right-column|rightoperate|right-operate|ai-panel|aibuy|smart-finding|settings|download|client|\u667a\u80fd\u627e\u54c1)/i.test(marker)) {
       return 'right_ai_panel';
     }
     if (rect.left >= width * 0.78 && !/(message|msg|bubble|chat|dialog|ww_message|im-message)/i.test(marker)) {
       return 'right_ai_panel';
     }
+    if (insideCentralPanel) return 'central_chat';
     if (/(contact-list|conversation-list|session-list|recent-list|member-list|shop-list|ww_conversation|ww_user_panel|\u4f1a\u8bdd|\u8054\u7cfb|\u6700\u8fd1)/i.test(marker)) {
-      return 'left_contact_list';
+      const leftBoundary = centralPanelRect ? centralPanelRect.left : Math.max(300, width * 0.25);
+      if (rect.right <= leftBoundary) return 'left_contact_list';
     }
     if (rect.right <= Math.max(260, width * 0.22) && !/(message-list|ww_message|chat-history|bubble|message-item|msg-item)/i.test(marker)) {
       return 'left_contact_list';
@@ -1507,11 +1593,11 @@ CHAT_READER_MESSAGE_SCAN_JS = r"""
     return 'unknown';
   }
 
-  function looksInsideConversation(el, rect, text, zone) {
+  function looksInsideConversation(el, rect, text, zone, composerRect) {
     if (!el || !text) return false;
     const tag = el.tagName ? el.tagName.toLowerCase() : '';
     if (tag === 'body' || tag === 'html' || tag === 'script' || tag === 'style') return false;
-    if (insideComposer(el)) return false;
+    if (insideComposer(rect, composerRect)) return false;
     if (outsideConversationChrome(el, rect)) return false;
     if (zone !== 'central_chat') return false;
 
@@ -1627,9 +1713,165 @@ CHAT_READER_MESSAGE_SCAN_JS = r"""
     return { guess: 'unknown', reason: 'unknown' };
   }
 
+  function syntheticCentralRect(composerRect) {
+    const width = window.innerWidth || document.documentElement.clientWidth || 1200;
+    const height = window.innerHeight || document.documentElement.clientHeight || 900;
+    const left = composerRect && composerRect.left >= width * 0.12 ? composerRect.left : Math.max(220, width * 0.18);
+    const right = composerRect && composerRect.right <= width * 0.95 ? composerRect.right : width * 0.78;
+    const top = Math.max(70, height * 0.08);
+    const bottom = composerRect ? Math.max(top + 80, composerRect.top - 4) : height - 90;
+    return {
+      x: Math.round(left), y: Math.round(top), left: Math.round(left), top: Math.round(top),
+      right: Math.round(right), bottom: Math.round(bottom),
+      width: Math.round(Math.max(0, right - left)), height: Math.round(Math.max(0, bottom - top))
+    };
+  }
+
+  function closestMessageRow(el, panel, panelRect, composerRect) {
+    const rowRe = /(message|msg|bubble|chat-item|dialog-item|conversation-item|im-message|ww-message|item-line|message-row|msg-row|\u6d88\u606f)/i;
+    let current = el;
+    let fallback = null;
+    while (current && current.nodeType === Node.ELEMENT_NODE && current !== panel) {
+      if (!visible(current)) break;
+      const rect = rectPayload(current);
+      if (!rectInside(rect, panelRect) || rectOverlaps(rect, composerRect)) {
+        current = current.parentElement;
+        continue;
+      }
+      if (rect.height >= 12 && rect.height <= 280 && rect.width >= 30 && rect.width <= panelRect.width * 1.02) {
+        if (!fallback) fallback = current;
+        const marker = `${String(current.className || '')} ${String(current.id || '')} ${attr(current, 'role')} ${attr(current, 'data-role')}`;
+        if (rowRe.test(marker)) return current;
+      }
+      current = current.parentElement;
+    }
+    return fallback || el;
+  }
+
+  function visibleRowText(row, panelRect, composerRect) {
+    const lines = [];
+    const seen = new Set();
+    try {
+      const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode()) && lines.length < 30) {
+        const text = clean(node.nodeValue || '');
+        const parent = node.parentElement;
+        if (!text || !visible(parent)) continue;
+        const rect = rectPayload(parent);
+        if (!rectInside(rect, panelRect) || rectOverlaps(rect, composerRect)) continue;
+        if (seen.has(text)) continue;
+        seen.add(text);
+        lines.push(text);
+      }
+    } catch (_) {}
+    return lines.join('\n');
+  }
+
+  function bubbleForRow(row, panelRect, composerRect) {
+    const bubbleRe = /(bubble|message-content|msg-content|message-text|msg-text|text-content|content|message-item-line|im-message|ww-message)/i;
+    const timestampRe = /^(?:(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\s+)?\d{1,2}:\d{2}(?::\d{2})?$/;
+    let best = null;
+    for (const el of [row, ...Array.from(row.querySelectorAll ? row.querySelectorAll('div,span,p,pre') : []).slice(0, 300)]) {
+      if (!visible(el)) continue;
+      const elementText = textForElement(el);
+      if (!elementText || timestampRe.test(elementText)) continue;
+      const rect = rectPayload(el);
+      if (!rectInside(rect, panelRect) || rectOverlaps(rect, composerRect)) continue;
+      if (rect.width < 4 || rect.height < 4 || rect.width > panelRect.width * 0.88 || rect.height > 240) continue;
+      const marker = `${String(el.className || '')} ${String(el.id || '')} ${attr(el, 'role')}`;
+      const score = (bubbleRe.test(marker) ? 100000 : 0) + Math.min(300, elementText.length) * 100 - (rect.width * rect.height);
+      if (!best || score > best.score) best = {el, rect, score};
+    }
+    return best || {el: row, rect: rectPayload(row), score: 0};
+  }
+
+  function directionFromGeometry(bubbleRect, rowRect, panelRect) {
+    const rect = bubbleRect || rowRect;
+    const panelMid = panelRect.left + panelRect.width / 2;
+    const center = rect.left + rect.width / 2;
+    const margin = Math.max(18, panelRect.width * 0.04);
+    if (center <= panelMid - margin || rect.right <= panelMid + margin) {
+      return {guess: 'supplier', reason: 'central_geometry_left_bubble'};
+    }
+    if (center >= panelMid + margin || rect.left >= panelMid - margin) {
+      return {guess: 'user', reason: 'central_geometry_right_bubble'};
+    }
+    return {guess: 'unknown', reason: 'central_geometry_ambiguous'};
+  }
+
+  function harvestCentralRows(panel, panelRect, composerRect) {
+    const root = panel || document.body || document.documentElement;
+    const groups = new Map();
+    try {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode()) && groups.size < 400) {
+        const text = clean(node.nodeValue || '');
+        const parent = node.parentElement;
+        if (!text || !visible(parent)) continue;
+        const textRect = rectPayload(parent);
+        if (!rectInside(textRect, panelRect) || rectOverlaps(textRect, composerRect)) continue;
+        const row = closestMessageRow(parent, panel, panelRect, composerRect);
+        if (!groups.has(row)) groups.set(row, true);
+      }
+    } catch (_) {}
+
+    const rows = [];
+    let rowOrder = 0;
+    for (const row of groups.keys()) {
+      if (!row || !visible(row)) continue;
+      const rowRect = rectPayload(row);
+      const rawText = String(('innerText' in row ? row.innerText : '') || row.textContent || '');
+      const text = visibleRowText(row, panelRect, composerRect);
+      if (!text || text.length > 2000) continue;
+      const bubble = bubbleForRow(row, panelRect, composerRect);
+      const direction = directionFromGeometry(bubble.rect, rowRect, panelRect);
+      const selector = selectorPath(row);
+      rows.push({
+        text,
+        raw_text: rawText.slice(0, 3000),
+        tagName: row.tagName ? row.tagName.toLowerCase() : '',
+        className: String(row.className || ''),
+        id: String(row.id || ''),
+        role: attr(row, 'role'),
+        ancestor_class_names: ancestorClassNames(row),
+        sender_guess: direction.guess,
+        sender_reason: direction.reason,
+        timestamp: '',
+        selector,
+        css_path: selector,
+        bounding_box: bubble.rect,
+        row_rect: rowRect,
+        bubble_rect: bubble.rect,
+        central_panel_rect: panelRect,
+        composer_rect: composerRect,
+        is_displayed: true,
+        inside_central_panel: true,
+        candidate_zone: 'central_chat',
+        raw_html: String(row.outerHTML || '').slice(0, 3000),
+        message_type: 'message',
+        candidate_source: 'central_row',
+        dom_order: rowOrder++
+      });
+    }
+    return rows;
+  }
+
   const result = [];
   const seen = new Set();
   let order = 0;
+  const composerRect = composerAreaRect();
+  const pageCentralPanel = centralPanelFor(document.body || document.documentElement, composerRect);
+  const pageCentralPanelRect = pageCentralPanel ? rectPayload(pageCentralPanel) : syntheticCentralRect(composerRect);
+  for (const row of harvestCentralRows(pageCentralPanel, pageCentralPanelRect, composerRect)) {
+    const rect = row.bounding_box || row.row_rect;
+    const uniqueKey = `${clean(row.text)}|${Math.round(rect.x / 10)}|${Math.round(rect.y / 10)}|central_row`;
+    if (seen.has(uniqueKey)) continue;
+    seen.add(uniqueKey);
+    result.push(row);
+    order = Math.max(order, Number(row.dom_order || 0) + 1);
+  }
   for (const el of Array.from(document.querySelectorAll(selectors))) {
     if (!visible(el)) continue;
     const rawText = textForElement(el);
@@ -1637,8 +1879,11 @@ CHAT_READER_MESSAGE_SCAN_JS = r"""
     if (rejectText(rawText, text)) continue;
     const rect = rectPayload(el);
     const className = String(el.className || '');
-    const zone = candidateZone(el, rect);
-    if (!looksInsideConversation(el, rect, text, zone)) continue;
+    const centralPanel = centralPanelFor(el, composerRect) || pageCentralPanel;
+    const centralPanelRect = centralPanel ? rectPayload(centralPanel) : pageCentralPanelRect;
+    const insideCentralPanel = rectInside(rect, centralPanelRect);
+    const zone = candidateZone(el, rect, insideCentralPanel, centralPanelRect, composerRect);
+    if (!looksInsideConversation(el, rect, text, zone, composerRect)) continue;
     const html = String(el.outerHTML || '').slice(0, 3000);
     const productCard = looksLikeProductCard(el, text, className);
     const systemLike = /(system|notice|tips?|divider|timestamp|\u7cfb\u7edf|\u63d0\u793a|\u5b89\u5168\u63d0\u9192)/i.test(`${className} ${text}`);
@@ -1661,6 +1906,13 @@ CHAT_READER_MESSAGE_SCAN_JS = r"""
       selector,
       css_path: selector,
       bounding_box: rect,
+      central_panel_rect: centralPanelRect,
+      composer_rect: composerRect,
+      row_rect: rect,
+      bubble_rect: rect,
+      raw_text: String(el.innerText || el.textContent || '').slice(0, 3000),
+      is_displayed: true,
+      inside_central_panel: insideCentralPanel,
       candidate_zone: zone,
       raw_html: html,
       message_type: messageType,
@@ -1700,6 +1952,38 @@ CHAT_READER_TEXT_NODE_SCAN_JS = r"""
       bottom: Math.round(rect.bottom)
     };
   }
+  function rectInside(inner, outer) {
+    if (!inner || !outer) return false;
+    const centerX = inner.left + inner.width / 2;
+    const centerY = inner.top + inner.height / 2;
+    return centerX >= outer.left && centerX <= outer.right && centerY >= outer.top && centerY <= outer.bottom;
+  }
+  function rectOverlaps(inner, outer) {
+    if (!inner || !outer) return false;
+    return Math.min(inner.right, outer.right) > Math.max(inner.left, outer.left) &&
+      Math.min(inner.bottom, outer.bottom) > Math.max(inner.top, outer.top);
+  }
+  function composerRect() {
+    const height = window.innerHeight || document.documentElement.clientHeight || 900;
+    const candidates = Array.from(document.querySelectorAll(
+      'textarea,input,[contenteditable="true"],[contenteditable="plaintext-only"],[role="textbox"]'
+    )).filter(visible).map((el) => rectPayload(el)).filter((rect) => rect.top >= height * 0.45);
+    candidates.sort((a, b) => b.bottom - a.bottom || b.width - a.width);
+    return candidates[0] || null;
+  }
+  function centralPanelRect() {
+    const width = window.innerWidth || document.documentElement.clientWidth || 1200;
+    const height = window.innerHeight || document.documentElement.clientHeight || 900;
+    const selectors = '.message-list,.ww_message,[class*="message-list"],[class*="chat-history"],[class*="conversation-content"],[class*="chat-content"],[class*="dialog-list"],[class*="msg-list"],[class*="rc-scrollbars-view"]';
+    for (const panel of Array.from(document.querySelectorAll(selectors)).slice(0, 200)) {
+      if (!visible(panel)) continue;
+      const rect = rectPayload(panel);
+      if (rect.width >= 180 && rect.height >= 80 &&
+          rect.right >= Math.max(420, width * 0.38) && rect.left <= width * 0.72 &&
+          rect.bottom >= 100 && rect.top <= height - 40) return rect;
+    }
+    return null;
+  }
   function ancestorClassNames(el) {
     const names = [];
     let current = el;
@@ -1714,8 +1998,46 @@ CHAT_READER_TEXT_NODE_SCAN_JS = r"""
     }
     return names;
   }
+  function selectorPath(el) {
+    if (!el || !el.tagName) return '';
+    const parts = [];
+    let current = el;
+    while (current && current.nodeType === Node.ELEMENT_NODE && parts.length < 8) {
+      let part = current.tagName.toLowerCase();
+      if (current.id) {
+        part += `#${String(current.id).replace(/[^a-zA-Z0-9_-]/g, '')}`;
+        parts.unshift(part);
+        break;
+      }
+      const classes = String(current.className || '').trim().split(/\s+/).filter(Boolean).slice(0, 3);
+      if (classes.length) part += `.${classes.map((value) => value.replace(/[^a-zA-Z0-9_-]/g, '')).filter(Boolean).join('.')}`;
+      parts.unshift(part);
+      current = current.parentElement;
+    }
+    return parts.join(' > ');
+  }
+  function nearestMessageLikeAncestor(el) {
+    const markerRe = /(message|msg|bubble|chat-item|dialog-item|conversation-item|im-message|ww-message|item-line|message-row|msg-row|\u6d88\u606f)/i;
+    let current = el;
+    while (current && current.nodeType === Node.ELEMENT_NODE) {
+      const marker = `${String(current.className || '')} ${String(current.id || '')} ${attr(current, 'role')}`;
+      if (markerRe.test(marker)) {
+        return {
+          class_name: String(current.className || ''),
+          selector: selectorPath(current),
+          rect: rectPayload(current)
+        };
+      }
+      current = current.parentElement;
+    }
+    return {class_name: '', selector: '', rect: null};
+  }
   const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
   const result = [];
+  const panelRect = centralPanelRect();
+  const inputRect = composerRect();
+  const viewportWidth = window.innerWidth || document.documentElement.clientWidth || 1200;
+  const viewportHeight = window.innerHeight || document.documentElement.clientHeight || 900;
   let node;
   while ((node = walker.nextNode())) {
     const text = clean(node.nodeValue || '');
@@ -1724,13 +2046,35 @@ CHAT_READER_TEXT_NODE_SCAN_JS = r"""
     if (!visible(parent)) continue;
     const tagName = parent.tagName ? parent.tagName.toLowerCase() : '';
     if (tagName === 'script' || tagName === 'style') continue;
+    const boundingBox = rectPayload(parent);
+    const nearestMessage = nearestMessageLikeAncestor(parent);
     result.push({
       text,
+      cleaned_text: text,
+      node_kind: 'text_node',
       tagName,
       className: String(parent.className || ''),
       id: String(parent.id || ''),
       role: attr(parent, 'role'),
-      bounding_box: rectPayload(parent),
+      selector: selectorPath(parent),
+      css_path: selectorPath(parent),
+      bounding_box: boundingBox,
+      parent_rect: boundingBox,
+      central_panel_rect: panelRect,
+      composer_rect: inputRect,
+      row_rect: boundingBox,
+      bubble_rect: boundingBox,
+      raw_text: String(parent.innerText || parent.textContent || '').slice(0, 1000),
+      nearest_message_like_ancestor_class: nearestMessage.class_name,
+      nearest_message_like_ancestor_selector: nearestMessage.selector,
+      nearest_message_like_ancestor_rect: nearestMessage.rect,
+      viewport_width: viewportWidth,
+      viewport_height: viewportHeight,
+      is_displayed: true,
+      inside_central_panel: rectInside(boundingBox, panelRect),
+      candidate_zone: rectOverlaps(boundingBox, inputRect)
+        ? 'input_composer'
+        : (rectInside(boundingBox, panelRect) ? 'central_chat' : 'unknown'),
       ancestor_class_names: ancestorClassNames(parent),
       raw_html: String(parent.outerHTML || '').slice(0, 1000)
     });
@@ -2753,6 +3097,11 @@ def _chat_read_attempt_payload(
         _chat_read_candidate_diagnostic_payload(message, reject_reason=None)
         for message in latest_supplier_messages
     ]
+    raw_message_bubble_candidates = [
+        candidate
+        for frame in frames
+        for candidate in list(frame.get("candidate_diagnostics") or [])
+    ][:250]
     return {
         "attempt": attempt_number,
         "elapsed_seconds": round(elapsed_seconds, 2),
@@ -2765,6 +3114,7 @@ def _chat_read_attempt_payload(
         "ignored_feedback_marker_count": scan_result.ignored_feedback_marker_count,
         "raw_candidates_count": scan_result.raw_candidates_count,
         "first_candidate_texts": [_truncate_diagnostic_text(message.text) for message in scan_result.messages[:10]],
+        "raw_message_bubble_candidates": raw_message_bubble_candidates,
         "accepted_supplier_messages": accepted_supplier_messages,
         "rejected_candidates": scan_result.rejected_candidates[:50],
         "frames": frames,
@@ -3228,6 +3578,7 @@ async def _scan_chat_message_candidates_from_pages(
                 "central_message_candidates_count": 0,
                 "supplier_messages_count": 0,
                 "first_candidate_texts": [],
+                "candidate_diagnostics": [],
             }
             try:
                 raw_candidates = await context.evaluate(CHAT_READER_MESSAGE_SCAN_JS)
@@ -3324,7 +3675,7 @@ def _consume_raw_chat_candidates(
     for raw in raw_candidates:
         if isinstance(raw, dict):
             raw = dict(raw)
-            raw["candidate_source"] = candidate_source
+            raw["candidate_source"] = _optional_text(raw.get("candidate_source")) or candidate_source
         candidate = _chat_message_candidate_from_raw(
             raw,
             frame_url=frame_url,
@@ -3367,6 +3718,10 @@ def _consume_raw_chat_candidates(
                     original_message_captured=original_message_captured,
                 )
             ):
+                ignored_candidate = replace(
+                    ignored_candidate,
+                    sender_reason=(ignored_candidate.sender_reason + "|browser_translation_fallback").strip("|"),
+                )
                 accepted_candidates.append(ignored_candidate)
                 _required_log(
                     "[1688_CHAT_READ] browser_translation_fallback_kept text=%s sender_guess=%s",
@@ -3384,11 +3739,22 @@ def _consume_raw_chat_candidates(
         accepted_candidates.sort(key=lambda item: item.dom_order)
         for cleaned_candidate in accepted_candidates:
             candidates.append(cleaned_candidate)
+            candidate_diagnostics = frame_payload.setdefault("candidate_diagnostics", [])
+            if len(candidate_diagnostics) < 250:
+                candidate_diagnostics.append(
+                    _chat_read_candidate_diagnostic_payload(cleaned_candidate, reject_reason=None)
+                )
             frame_payload["accepted_candidates_count"] = int(frame_payload.get("accepted_candidates_count") or 0) + 1
             if cleaned_candidate.candidate_zone == "central_chat" and cleaned_candidate.message_type == "message":
                 frame_payload["central_message_candidates_count"] = int(frame_payload.get("central_message_candidates_count") or 0) + 1
             if cleaned_candidate.sender_guess == "supplier" and cleaned_candidate.message_type == "message":
                 frame_payload["supplier_messages_count"] = int(frame_payload.get("supplier_messages_count") or 0) + 1
+                _required_log(
+                    "[1688_CHAT_READ] accepted_supplier_bubble text=%s row_rect=%s bubble_rect=%s",
+                    _clean_text(cleaned_candidate.text)[:500] or "none",
+                    json.dumps(cleaned_candidate.row_rect or cleaned_candidate.bounding_box or {}, ensure_ascii=False),
+                    json.dumps(cleaned_candidate.bubble_rect or cleaned_candidate.bounding_box or {}, ensure_ascii=False),
+                )
             if len(accepted_texts) < 10:
                 accepted_texts.append(_truncate_diagnostic_text(cleaned_candidate.text))
     frame_payload["first_candidate_texts"] = accepted_texts
@@ -3406,6 +3772,9 @@ def _record_rejected_chat_candidate(
         reject_reason=reject_reason,
     )
     rejected_candidates.append(rejected_payload)
+    candidate_diagnostics = frame_payload.setdefault("candidate_diagnostics", [])
+    if len(candidate_diagnostics) < 250:
+        candidate_diagnostics.append(rejected_payload)
     frame_payload["rejected_candidates_count"] = int(frame_payload.get("rejected_candidates_count") or 0) + 1
     _required_log(
         "[1688_CHAT_READ] ignored_ui_candidate text=%s reason=%s",
@@ -3458,6 +3827,13 @@ def _chat_message_candidate_from_raw(
         message_type=_coerce_message_type(raw.get("message_type")),
         dom_order=dom_order_base + dom_order,
         candidate_source=_optional_text(raw.get("candidate_source")) or "message_dom",
+        central_panel_rect=_safe_bounding_box(raw.get("central_panel_rect")),
+        composer_rect=_safe_bounding_box(raw.get("composer_rect")),
+        row_rect=_safe_bounding_box(raw.get("row_rect")),
+        bubble_rect=_safe_bounding_box(raw.get("bubble_rect")),
+        raw_text=str(raw.get("raw_text") or raw.get("text") or "")[:3000],
+        is_displayed=_optional_bool(raw.get("is_displayed")),
+        inside_central_panel=_optional_bool(raw.get("inside_central_panel")),
     )
     candidate = _correct_chat_candidate_zone(candidate)
     return _infer_unknown_chat_candidate_sender(candidate)
@@ -3553,6 +3929,12 @@ def _should_keep_browser_translation_fallback(
 
 
 def _correct_chat_candidate_zone(candidate: BrowserChatMessageCandidate) -> BrowserChatMessageCandidate:
+    if candidate.candidate_zone == "input_composer" and _candidate_overlaps_composer(candidate):
+        return candidate
+    if candidate.candidate_zone == "input_composer" and not candidate.composer_rect:
+        return candidate
+    if candidate.inside_central_panel is True and candidate.candidate_zone in {"left_contact_list", "input_composer", "unknown"}:
+        return replace(candidate, candidate_zone="central_chat")
     if candidate.candidate_zone != "input_composer" or candidate.candidate_source != "message_dom":
         return candidate
     marker_lower = _chat_reader_candidate_marker(candidate).lower()
@@ -3565,6 +3947,9 @@ def _correct_chat_candidate_zone(candidate: BrowserChatMessageCandidate) -> Brow
 
 
 def _infer_unknown_chat_candidate_sender(candidate: BrowserChatMessageCandidate) -> BrowserChatMessageCandidate:
+    geometry = _chat_candidate_sender_from_geometry(candidate)
+    if geometry is not None and (candidate.sender_guess == "unknown" or candidate.candidate_source == "central_row"):
+        return replace(candidate, sender_guess=geometry[0], sender_reason=geometry[1])
     if candidate.sender_guess != "unknown":
         return candidate
     marker_lower = _chat_reader_candidate_marker(candidate).lower()
@@ -3587,8 +3972,77 @@ def _infer_unknown_chat_candidate_sender(candidate: BrowserChatMessageCandidate)
     return replace(candidate, sender_guess="supplier", sender_reason="python_left_business_reply")
 
 
+def _candidate_overlaps_composer(candidate: BrowserChatMessageCandidate) -> bool:
+    return _rects_overlap(candidate.bounding_box or candidate.bubble_rect, candidate.composer_rect)
+
+
+def _rects_overlap(first: dict[str, Any] | None, second: dict[str, Any] | None) -> bool:
+    if not first or not second:
+        return False
+    first_left = _box_float(first, "left", "x")
+    first_top = _box_float(first, "top", "y")
+    first_right = _box_right(first)
+    first_bottom = _box_bottom(first)
+    second_left = _box_float(second, "left", "x")
+    second_top = _box_float(second, "top", "y")
+    second_right = _box_right(second)
+    second_bottom = _box_bottom(second)
+    if None in {first_left, first_top, first_right, first_bottom, second_left, second_top, second_right, second_bottom}:
+        return False
+    return bool(
+        min(float(first_right), float(second_right)) > max(float(first_left), float(second_left))
+        and min(float(first_bottom), float(second_bottom)) > max(float(first_top), float(second_top))
+    )
+
+
+def _box_right(box: dict[str, Any]) -> float | None:
+    right = _box_float(box, "right")
+    if right is not None:
+        return right
+    left = _box_float(box, "left", "x")
+    width = _box_float(box, "width")
+    return left + width if left is not None and width is not None else None
+
+
+def _box_bottom(box: dict[str, Any]) -> float | None:
+    bottom = _box_float(box, "bottom")
+    if bottom is not None:
+        return bottom
+    top = _box_float(box, "top", "y")
+    height = _box_float(box, "height")
+    return top + height if top is not None and height is not None else None
+
+
+def _chat_candidate_sender_from_geometry(candidate: BrowserChatMessageCandidate) -> tuple[str, str] | None:
+    if candidate.candidate_zone != "central_chat" or candidate.message_type != "message":
+        return None
+    panel = candidate.central_panel_rect or {}
+    bubble = candidate.bubble_rect or candidate.bounding_box or candidate.row_rect or {}
+    panel_left = _box_float(panel, "left", "x")
+    panel_right = _box_right(panel)
+    bubble_left = _box_float(bubble, "left", "x")
+    bubble_right = _box_right(bubble)
+    if None in {panel_left, panel_right, bubble_left, bubble_right}:
+        return None
+    panel_width = float(panel_right) - float(panel_left)
+    if panel_width <= 0:
+        return None
+    panel_mid = float(panel_left) + panel_width / 2
+    bubble_mid = (float(bubble_left) + float(bubble_right)) / 2
+    margin = max(18.0, panel_width * 0.04)
+    if bubble_mid <= panel_mid - margin or float(bubble_right) <= panel_mid + margin:
+        return ("supplier", "python_central_geometry_left_bubble")
+    if bubble_mid >= panel_mid + margin or float(bubble_left) >= panel_mid - margin:
+        return ("user", "python_central_geometry_right_bubble")
+    return None
+
+
 CHAT_READER_UI_TEXT_MARKERS = (
     "1688 aibuy",
+    "\u0434\u043e\u0440\u043e\u0433\u043e\u0439, \u0441\u0435\u0433\u043e\u0434\u043d\u044f \u0442\u043e\u0436\u0435 \u0431\u0443\u0434\u044c \u043d\u0430 \u0432\u044b\u0441\u043e\u0442\u0435",
+    "\u043d\u0435\u0442 \u0431\u043e\u043b\u044c\u0448\u0435 \u043d\u043e\u0432\u043e\u0441\u0442\u0435\u0439",
+    "\u043e\u0442\u043f\u0440\u0430\u0432\u0438\u0442\u044c \u0441\u0441\u044b\u043b\u043a\u0443",
+    "\u5f00\u542f\u667a\u80fd\u627e\u54c1\u8be2\u76d8",
     "\u60a8\u5c1a\u672a\u9009\u62e9\u8054\u7cfb\u4eba",
     "\u0412\u044b \u0435\u0449\u0435 \u043d\u0435 \u0432\u044b\u0431\u0440\u0430\u043b\u0438 \u043a\u043e\u043d\u0442\u0430\u043a\u0442",
     "\u0412\u044b \u0435\u0449\u0451 \u043d\u0435 \u0432\u044b\u0431\u0440\u0430\u043b\u0438 \u043a\u043e\u043d\u0442\u0430\u043a\u0442",
@@ -3612,6 +4066,13 @@ CHAT_READER_UI_TEXT_MARKERS = (
     "вы еще не выбрали контакт",
     "загрузка чата",
     "переподключ",
+)
+
+CHAT_READER_EMPTY_STATE_CONTAINER_MARKERS = (
+    "message-list-empty",
+    "message_list_empty",
+    "message-list-empty-content",
+    "message_list_empty_content",
 )
 
 CHAT_READER_HISTORY_LOAD_MORE_MARKERS = (
@@ -3704,6 +4165,16 @@ def _chat_reader_candidate_rejection_reason(candidate: BrowserChatMessageCandida
     text_lower = text.lower()
     zone = _coerce_candidate_zone(candidate.candidate_zone)
 
+    if _contains_any_lower(marker_lower, ("maxlength-current", "maxlength-total")):
+        return "message_metadata"
+    if candidate.is_displayed is False:
+        return "not_displayed"
+    if candidate.message_type == "product_card":
+        return "product_card"
+    if candidate.message_type == "system":
+        return "system_message"
+    if _contains_any_lower(marker_lower, CHAT_READER_EMPTY_STATE_CONTAINER_MARKERS):
+        return "empty_state_container"
     if _chat_reader_feedback_rating_marker(text):
         return "feedback_rating_marker"
     if _chat_reader_history_load_more_marker(text):
@@ -3718,17 +4189,23 @@ def _chat_reader_candidate_rejection_reason(candidate: BrowserChatMessageCandida
     if _looks_like_multi_ui_label_text(text):
         return "multi_ui_label_text"
 
-    if zone in {"left_contact_list", "right_ai_panel", "input_composer", "header"}:
+    if zone in {"right_ai_panel", "input_composer", "header"}:
         return zone
+    if zone == "left_contact_list" and _candidate_is_visibly_inside_left_sidebar(candidate):
+        return "left_contact_list"
     if _looks_like_composer_counter(text):
         return "input_composer_counter"
 
     if _contains_any_lower(marker_lower, ("right-column", "rightoperate", "ai-panel", "aibuy", "smart-finding")):
         return "right_ai_or_floating_panel"
     if _contains_any_lower(marker_lower, ("ww_user_panel", "ww_user ", "contact-list", "conversation-list", "session-list", "recent-list")):
-        if "message-list" not in marker_lower and "ww_message" not in marker_lower:
+        if (
+            "message-list" not in marker_lower
+            and "ww_message" not in marker_lower
+            and _candidate_is_visibly_inside_left_sidebar(candidate)
+        ):
             return "sidebar_or_contact_list"
-    if _contains_any_lower(marker_lower, ("ww_input", "send-box", "input-area", "text-panel", "editbox", "placeholder", "send-btn", "btn-container", "composer", "editor")) and not _has_message_dom_bubble_marker(marker_lower):
+    if _candidate_overlaps_composer(candidate):
         return "input_composer"
     if "next-shell" in marker_lower and not _has_strong_chat_marker(marker_lower):
         return "page_shell"
@@ -3876,6 +4353,8 @@ def _chat_reader_message_metadata_marker(text: str, *, metadata_names: set[str])
     if normalized_match and normalized_match in metadata_names:
         return True
     if re.fullmatch(r"\d{1,3}", normalized):
+        return True
+    if _looks_like_composer_counter(normalized):
         return True
     if _chat_reader_timestamp_marker(normalized):
         return True
@@ -4028,7 +4507,7 @@ def _normalized_short_reply(text: str) -> str:
 
 
 def _looks_like_composer_counter(text: str) -> bool:
-    return bool(re.fullmatch(r"\d{1,4}\s*/\s*\d{1,4}", _clean_text(text)))
+    return bool(re.fullmatch(r"(?:\d{1,4}\s*)?/\s*\d{1,4}", _clean_text(text)))
 
 
 def _looks_like_short_business_reply(text: str) -> bool:
@@ -4044,6 +4523,25 @@ def _looks_like_short_business_reply(text: str) -> bool:
 
 def _contains_any_lower(text: str, markers: tuple[str, ...]) -> bool:
     return any(marker in text for marker in markers)
+
+
+def _candidate_is_visibly_inside_left_sidebar(candidate: BrowserChatMessageCandidate) -> bool:
+    if candidate.is_displayed is False or candidate.inside_central_panel is True:
+        return False
+    box = candidate.bounding_box or {}
+    left = _box_float(box, "left", "x")
+    right = _box_float(box, "right")
+    width = _box_float(box, "width")
+    if right is None and left is not None and width is not None:
+        right = left + width
+    if left is None or right is None or right <= left:
+        return False
+
+    panel = candidate.central_panel_rect or {}
+    panel_left = _box_float(panel, "left", "x")
+    if panel_left is not None and panel_left > 0:
+        return right <= panel_left
+    return left < 300 and right <= 320
 
 
 def _box_float(box: dict[str, Any], *keys: str) -> float | None:
@@ -4106,8 +4604,12 @@ def _latest_supplier_messages_after_own(
         for message in messages
         if message.sender_guess == "supplier"
         and message.message_type == "message"
+        and _coerce_candidate_zone(message.candidate_zone) in {"central_chat", "unknown"}
         and _candidate_message_text(message)
-        and not _chat_reader_feedback_rating_marker(_candidate_message_text(message))
+        and (
+            _chat_reader_candidate_rejection_reason(message) is None
+            or "browser_translation_fallback" in (message.sender_reason or "")
+        )
     ]
     if not supplier_messages:
         return []
@@ -4342,10 +4844,16 @@ def _write_negotiation_check_reader_diagnostics(
         "pages_scanned": _diagnostic_pages_from_attempts(attempts, pages),
         "frames_scanned": frames_scanned,
         "candidate_texts_found": _unique([_truncate_diagnostic_text(message.text) for message in messages if _candidate_message_text(message)]),
+        "raw_message_bubble_candidates": _diagnostic_candidate_records_from_attempts(attempts),
         "accepted_supplier_messages": [
             _chat_read_candidate_diagnostic_payload(message, reject_reason=None)
             for message in latest_supplier_messages
         ],
+        "selected_supplier_reply_text": (
+            _candidate_message_text(latest_supplier_messages[-1])
+            if latest_supplier_messages
+            else None
+        ),
         "rejected_candidates": _diagnostic_rejected_candidates_from_attempts(attempts),
         "loading_or_reconnect_detected": loading_or_reconnect_detected,
         "attempts": attempts,
@@ -4417,6 +4925,29 @@ def _diagnostic_rejected_candidates_from_attempts(attempts: list[dict[str, Any]]
     return result
 
 
+def _diagnostic_candidate_records_from_attempts(attempts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    seen: set[tuple[object, ...]] = set()
+    for attempt in attempts:
+        for candidate in list(attempt.get("raw_message_bubble_candidates") or []):
+            key = (
+                candidate.get("text"),
+                candidate.get("selector"),
+                candidate.get("candidate_source"),
+                candidate.get("direction"),
+                candidate.get("timestamp"),
+                candidate.get("accepted"),
+                candidate.get("rejection_reason"),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(candidate)
+            if len(result) >= 250:
+                return result
+    return result
+
+
 async def _safe_context_content(context: Any) -> str:
     try:
         content = getattr(context, "content", None)
@@ -4462,6 +4993,14 @@ def _chat_message_candidate_payload(message: BrowserChatMessageCandidate) -> dic
         "selector": message.selector,
         "css_path": message.css_path,
         "bounding_box": message.bounding_box,
+        "element_rect": message.bounding_box,
+        "central_panel_rect": message.central_panel_rect,
+        "composer_rect": message.composer_rect,
+        "row_rect": message.row_rect,
+        "bubble_rect": message.bubble_rect,
+        "raw_text": message.raw_text,
+        "is_displayed": message.is_displayed,
+        "inside_central_panel": message.inside_central_panel,
         "x": (message.bounding_box or {}).get("x", (message.bounding_box or {}).get("left")),
         "y": (message.bounding_box or {}).get("y", (message.bounding_box or {}).get("top")),
         "width": (message.bounding_box or {}).get("width"),
@@ -4489,11 +5028,22 @@ def _chat_read_candidate_diagnostic_payload(
     box = message.bounding_box or {}
     return {
         "text": _truncate_diagnostic_text(message.text),
+        "raw_inner_text_sample": _truncate_diagnostic_text(message.raw_text or message.text, limit=500),
+        "cleaned_text_sample": _truncate_diagnostic_text(message.text, limit=500),
         "sender_guess": message.sender_guess,
+        "direction": message.sender_guess,
         "sender_reason": message.sender_reason,
+        "timestamp": message.timestamp,
         "page_url": _diagnostic_url(message.page_url),
         "frame_url": _diagnostic_url(message.frame_url),
         "selector": _truncate_diagnostic_text(message.selector or "", limit=300) or None,
+        "element_rect": dict(box) if box else None,
+        "row_rect": dict(message.row_rect or box) if (message.row_rect or box) else None,
+        "bubble_rect": dict(message.bubble_rect or box) if (message.bubble_rect or box) else None,
+        "central_panel_rect": dict(message.central_panel_rect or {}) or None,
+        "composer_rect": dict(message.composer_rect or {}) or None,
+        "is_displayed": message.is_displayed,
+        "inside_central_panel": message.inside_central_panel,
         "x": box.get("x", box.get("left")),
         "y": box.get("y", box.get("top")),
         "width": box.get("width"),
@@ -4504,6 +5054,8 @@ def _chat_read_candidate_diagnostic_payload(
         "message_type": message.message_type,
         "dom_order": message.dom_order,
         "candidate_source": message.candidate_source,
+        "accepted": reject_reason is None,
+        "rejection_reason": reject_reason,
         "reject_reason": reject_reason,
     }
 
@@ -4604,6 +5156,48 @@ def _log_chat_read_counts(
     _required_log("[1688_CHAT_READ] selected_latest_supplier_reason=%s", _selected_latest_supplier_reason(latest_supplier_messages, supplier_candidates_non_empty))
 
 
+def _log_zero_supplier_central_row_diagnostics(
+    frame_payloads: list[dict[str, Any]],
+    *,
+    supplier_count: int,
+) -> None:
+    if supplier_count > 0:
+        return
+    rows = [
+        candidate
+        for frame in frame_payloads
+        for candidate in list(frame.get("candidate_diagnostics") or [])
+        if str(candidate.get("candidate_zone") or "") == "central_chat"
+    ]
+    central_history_present = bool(rows) and any(
+        int(frame.get("central_message_candidates_count") or 0) > 0
+        for frame in frame_payloads
+    )
+    own_message_present = any(
+        str(candidate.get("direction") or candidate.get("sender_guess") or "") == "user"
+        and bool(candidate.get("accepted"))
+        and str(candidate.get("message_type") or "message") == "message"
+        for candidate in rows
+    )
+    if not central_history_present or not own_message_present:
+        return
+    for candidate in rows[:40]:
+        _required_log(
+            "[1688_CHAT_READ] central_row_diagnostic row_rect=%s bubble_rect=%s raw=%s cleaned=%s direction=%s selector=%s class=%s source=%s accepted=%s rejection_reason=%s",
+            json.dumps(candidate.get("row_rect") or candidate.get("element_rect") or {}, ensure_ascii=False),
+            json.dumps(candidate.get("bubble_rect") or candidate.get("element_rect") or {}, ensure_ascii=False),
+            _truncate_diagnostic_text(candidate.get("raw_inner_text_sample") or candidate.get("text") or "", limit=500),
+            _truncate_diagnostic_text(candidate.get("cleaned_text_sample") or candidate.get("text") or "", limit=500),
+            candidate.get("direction") or candidate.get("sender_guess") or "unknown",
+            candidate.get("selector") or "none",
+            candidate.get("className") or "none",
+            candidate.get("candidate_source") or "unknown",
+            str(bool(candidate.get("accepted"))).lower(),
+            candidate.get("rejection_reason") or candidate.get("reject_reason") or "accepted",
+        )
+    _required_log("[1688_CHAT_READ] selected_supplier_reply_text=none")
+
+
 def _supplier_detection_method(latest_supplier_messages: list[BrowserChatMessageCandidate]) -> str:
     if not latest_supplier_messages:
         return "none"
@@ -4661,6 +5255,12 @@ def _optional_text(value: Any) -> str | None:
     return text or None
 
 
+def _optional_bool(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    return None
+
+
 def _safe_bounding_box(value: Any) -> dict[str, Any] | None:
     if not isinstance(value, dict):
         return None
@@ -4700,17 +5300,31 @@ def _infer_chat_candidate_zone_from_raw(raw: dict[str, Any]) -> str:
     box = _safe_bounding_box(raw.get("bounding_box")) or {}
     x = _box_float(box, "x", "left")
     right = _box_float(box, "right")
+    width = _box_float(box, "width")
+    if right is None and x is not None and width is not None:
+        right = x + width
     y = _box_float(box, "y", "top")
     bottom = _box_float(box, "bottom")
 
-    if _has_message_dom_bubble_marker(marker):
-        return "central_chat"
-    if _contains_any_lower(marker, ("ww_input", "send-box", "input-area", "text-panel", "editbox", "placeholder", "send-btn", "composer", "editor")):
+    composer_box = _safe_bounding_box(raw.get("composer_rect"))
+    if _rects_overlap(box, composer_box):
         return "input_composer"
     if _contains_any_lower(marker, ("right-column", "rightoperate", "right-operate", "ai-panel", "aibuy", "smart-finding", "settings", "download", "client")):
         return "right_ai_panel"
+    if raw.get("inside_central_panel") is True:
+        return "central_chat"
+    if _has_message_dom_bubble_marker(marker):
+        return "central_chat"
     if _contains_any_lower(marker, ("ww_user_panel", "ww_user ", "contact-list", "conversation-list", "session-list", "recent-list", "member-list", "shop-list")):
-        if not _has_strong_chat_marker(marker) and not _has_strong_bubble_marker(marker):
+        panel = _safe_bounding_box(raw.get("central_panel_rect")) or {}
+        panel_left = _box_float(panel, "left", "x")
+        left_boundary = panel_left if panel_left is not None and panel_left > 0 else 320.0
+        if (
+            right is not None
+            and right <= left_boundary
+            and not _has_strong_chat_marker(marker)
+            and not _has_strong_bubble_marker(marker)
+        ):
             return "left_contact_list"
     if right is not None and right <= 260 and not _has_strong_chat_marker(marker):
         return "left_contact_list"

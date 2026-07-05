@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -19,9 +20,9 @@ _FACT_LABELS_RU = {
     "domestic_shipping_cost": "Доставка по Китаю",
     "international_shipping_cost": "Международная доставка",
     "lead_time": "Срок производства/отправки",
-    "box_dimensions": "Размеры коробки",
+    "box_dimensions": "Размеры коробки / упаковки",
     "pieces_per_box": "Количество в коробке",
-    "carton_weight": "Вес коробки",
+    "carton_weight": "Вес брутто",
     "photos": "Реальные фото/видео",
     "material": "Материал",
     "customization_available": "Кастомизация",
@@ -73,7 +74,7 @@ def format_1688_deal_brief(outcome: object) -> str:
     risk_lines = _risk_lines(getattr(outcome, "risk_notes", None))
     recommendation = _text(getattr(outcome, "recommended_next_step_ru", None), limit=500) or "Пока нет данных"
     draft_zh = _text(getattr(outcome, "suggested_reply_zh", None), limit=800) or "Пока нет данных"
-    draft_ru = _draft_explanation_ru(
+    draft_ru = _text(getattr(outcome, "draft_explanation_ru", None), limit=800) or _draft_explanation_ru(
         draft_zh=getattr(outcome, "suggested_reply_zh", None),
         fields=getattr(outcome, "draft_explanation_fields", None),
         recommendation=getattr(outcome, "recommended_next_step_ru", None),
@@ -98,7 +99,9 @@ def format_1688_deal_brief(outcome: object) -> str:
         "Сообщение поставщику на китайском:\n"
         f"{draft_zh}"
     )
-    approval = f"\n\nОтправить после проверки:\n/send_1688_reply {task_id}"
+    read_only_note = _text(getattr(outcome, "read_only_note", None), limit=300)
+    note = f"\n\n{read_only_note}" if read_only_note else ""
+    approval = f"{note}\n\nОтправить после проверки:\n/send_1688_reply {task_id}"
     return _fit_telegram(body, suffix=approval)
 
 
@@ -117,19 +120,19 @@ def _known_fact_lines(memory_facts: object, analysis_facts: object) -> str:
 
     values = (
         ("quantity_context", memory.get("quantity_context")),
+        ("unit_weight", _first_value(memory.get("unit_weight"), analysis.get("weight"))),
+        ("carton_weight", memory.get("carton_weight")),
+        ("box_dimensions", memory.get("box_dimensions")),
+        ("pieces_per_box", memory.get("pieces_per_box")),
+        ("lead_time", _first_value(memory.get("lead_time"), analysis.get("production_time"))),
+        ("domestic_shipping_cost", memory.get("domestic_shipping_cost")),
+        ("direct_kazakhstan_shipping", memory.get("direct_kazakhstan_shipping")),
+        ("china_forwarder_shipping", memory.get("china_forwarder_shipping")),
+        ("international_shipping_cost", memory.get("international_shipping_cost")),
         ("moq", analysis.get("moq")),
         ("discount", analysis.get("discount")),
         ("packaging", analysis.get("packaging")),
-        ("unit_weight", _first_value(memory.get("unit_weight"), analysis.get("weight"))),
         ("shipping", analysis.get("shipping")),
-        ("direct_kazakhstan_shipping", memory.get("direct_kazakhstan_shipping")),
-        ("china_forwarder_shipping", memory.get("china_forwarder_shipping")),
-        ("domestic_shipping_cost", memory.get("domestic_shipping_cost")),
-        ("international_shipping_cost", memory.get("international_shipping_cost")),
-        ("lead_time", _first_value(memory.get("lead_time"), analysis.get("production_time"))),
-        ("box_dimensions", memory.get("box_dimensions")),
-        ("pieces_per_box", memory.get("pieces_per_box")),
-        ("carton_weight", memory.get("carton_weight")),
         ("photos", analysis.get("photos")),
         ("material", memory.get("material")),
         ("customization_available", memory.get("customization_available")),
@@ -137,7 +140,7 @@ def _known_fact_lines(memory_facts: object, analysis_facts: object) -> str:
     for field, value in values:
         if not _has_value(value):
             continue
-        lines.append(f"- {_FACT_LABELS_RU[field]}: {_value_text(value)}")
+        lines.append(f"- {_fact_label_ru(field, value)}: {_fact_value_ru(field, value)}")
         if len(lines) >= 10:
             break
     return "\n".join(lines) if lines else "- Пока нет данных"
@@ -240,6 +243,32 @@ def _value_text(value: object) -> str:
     if isinstance(value, bool):
         return "да" if value else "нет"
     return _text(value, limit=220) or "Пока нет данных"
+
+
+def _fact_label_ru(field: str, value: object) -> str:
+    if field == "lead_time" and str(value).strip().casefold() == "today":
+        return "Срок отправки"
+    if field == "domestic_shipping_cost" and str(value).strip() == "system-calculated at checkout":
+        return "Доставка/стоимость доставки"
+    return _FACT_LABELS_RU[field]
+
+
+def _fact_value_ru(field: str, value: object) -> str:
+    text = _value_text(value)
+    if field == "box_dimensions":
+        text = re.sub(r"\s*[xX*×]\s*", "×", text)
+        return re.sub(r"\s*cm$", " см", text, flags=re.IGNORECASE)
+    if field in {"unit_weight", "carton_weight"}:
+        text = re.sub(r"\s*kg$", " кг", text, flags=re.IGNORECASE)
+        return re.sub(r"\s*g$", " г", text, flags=re.IGNORECASE)
+    if field == "pieces_per_box":
+        pair_match = re.fullmatch(r"(\d+)\s+pairs?", text, flags=re.IGNORECASE)
+        return f"{pair_match.group(1)} пар" if pair_match else text
+    if field == "lead_time" and text.casefold() == "today":
+        return "сегодня"
+    if field == "domestic_shipping_cost" and text == "system-calculated at checkout":
+        return "рассчитывается системой при оформлении заказа"
+    return text
 
 
 def _text(value: object, *, limit: int) -> str:

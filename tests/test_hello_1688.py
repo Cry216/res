@@ -5126,6 +5126,7 @@ def _set_fake_driver_on_chat_page(
 def test_read_only_1688_reply_checker_navigates_to_raw_chat_url(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     raw_chat_url = (
         "https://air.1688.com/app/ocms-fusion-components-1688/def_cbu_web_im/"
@@ -5145,13 +5146,98 @@ def test_read_only_1688_reply_checker_navigates_to_raw_chat_url(
         0.01,
     )
 
+    output = capsys.readouterr().out
     assert fake_driver.visited_urls == [raw_chat_url]
+    assert fake_driver.window_handles == ["main", "product1"]
+    assert fake_driver.active_handle == "product1"
+    assert fake_driver.handle_urls["product1"] == raw_chat_url
+    assert "visible_1688_read_only_focus_tab" in "\n".join(fake_driver.scripts)
     assert result.raw_url_loaded is True
     assert result.navigation_started is True
     assert result.current_url_raw_for_validation == raw_chat_url
     assert "REDACTED" not in (result.current_url_raw_for_validation or "")
     assert result.strict_chat_url_valid is True
     assert result.chat_opened is True
+    assert "read_only_window_handles_before_navigation=['main']" in output
+    assert "read_only_active_handle_before_navigation=main" in output
+    assert "read_only_selected_handle_reason=fresh_dedicated_tab" in output
+    assert "read_only_fresh_tab_created=true" in output
+    assert "read_only_active_handle_after_navigation=product1" in output
+    assert "read_only_raw_chat_url_loaded_in_selected_handle=true" in output
+    assert "handle=main url=" in output
+    assert f"handle=product1 url={raw_chat_url}" in output
+    assert fake_driver.chat_input.send_keys_calls == []
+    assert fake_driver.send_button.clicked is False
+
+
+def test_read_only_1688_reply_checker_reopens_fresh_tab_once_when_contact_is_not_selected(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    raw_chat_url = "https://air.1688.com/app/ocms-fusion-components-1688/def_cbu_web_im/?offerId=123"
+    fake_driver = FakeDriver(iframe_count=1)
+    _patch_fake_selenium(monkeypatch, fake_driver)
+    supplier_message = SimpleNamespace(text="\u53ef\u4ee5")
+    read_results = iter(
+        [
+            (
+                [],
+                [],
+                {"supplier": 0, "user": 0},
+                hello_module.ChatReadinessResult(
+                    False,
+                    reason="conversation_not_selected",
+                    current_contact_selected=False,
+                    central_message_area_found=False,
+                    chat_history_loaded=False,
+                ),
+            ),
+            (
+                [supplier_message],
+                [supplier_message],
+                {"supplier": 1, "user": 0},
+                hello_module.ChatReadinessResult(
+                    True,
+                    reason="ready",
+                    conversation_present=True,
+                    current_contact_selected=False,
+                    central_message_area_found=True,
+                    chat_history_loaded=True,
+                ),
+            ),
+        ]
+    )
+    monkeypatch.setattr(
+        hello_module,
+        "_read_saved_1688_chat_messages_with_retry",
+        lambda *args, **kwargs: next(read_results),
+    )
+
+    result = hello_module._sync_read_1688_chat_messages_with_uc(
+        raw_chat_url,
+        str(tmp_path / "profile"),
+        "123",
+        None,
+        80,
+        1.0,
+        0.01,
+        0.01,
+    )
+
+    output = capsys.readouterr().out
+    assert result.success is True
+    assert result.latest_supplier_messages == [supplier_message]
+    assert fake_driver.visited_urls == [raw_chat_url, raw_chat_url]
+    assert fake_driver.window_handles == ["main", "product1", "product2"]
+    assert fake_driver.active_handle == "product2"
+    assert fake_driver.handle_urls["product2"] == raw_chat_url
+    assert "read_only_selected_handle_reason=fresh_tab_for_retry" in output
+    assert "read_only_retry_attempted=true" in output
+    assert "read_only_readiness_reason_after_retry=ready" in output
+    assert "read_only_result=reply_found" in output
+    assert fake_driver.chat_input.send_keys_calls == []
+    assert fake_driver.send_button.clicked is False
 
 
 def test_read_only_1688_reply_checker_visible_close_after_read_quits_driver(
@@ -5438,6 +5524,7 @@ def test_read_only_1688_reply_checker_reports_chat_not_loaded_when_no_contact_se
     chat_url = "https://air.1688.com/app/ocms-fusion-components-1688/def_cbu_web_im/?offerId=123"
     fake_driver = FakeDriver(
         iframe_count=1,
+        chat_reconnect_visible=True,
         chat_no_contact_visible=True,
         incoming_messages=[{"text": no_contact_text, "sender_guess": "supplier"}],
         read_only_conversation_present=False,
@@ -5484,6 +5571,7 @@ def test_read_only_1688_reply_checker_allows_stale_no_contact_when_real_own_hist
     chat_url = "https://air.1688.com/app/ocms-fusion-components-1688/def_cbu_web_im/?offerId=123"
     fake_driver = FakeDriver(
         iframe_count=1,
+        chat_reconnect_visible=True,
         chat_no_contact_visible=True,
         initial_outgoing_messages=["planned Chinese message"],
         read_only_conversation_present=True,
@@ -5508,7 +5596,9 @@ def test_read_only_1688_reply_checker_allows_stale_no_contact_when_real_own_hist
     assert result.success is True
     assert result.chat_opened is True
     assert result.error is None
+    assert result.chat_ui_ready is True
     assert result.no_contact_visible is True
+    assert result.reconnect_visible is True
     assert result.conversation_present is True
     assert result.current_contact_selected is False
     assert result.central_message_area_found is True
@@ -5519,6 +5609,8 @@ def test_read_only_1688_reply_checker_allows_stale_no_contact_when_real_own_hist
     assert result.supplier_messages_count == 0
     assert "read_only_result=chat_not_loaded" not in output
     assert "read_only_result=no_new_reply" in output
+    assert "read_only_loaded_by_central_history=true" in output
+    assert "read_only_loaded_override_no_contact=true" in output
     assert fake_driver.contact_click_count == 0
     assert fake_driver.reconnect_click_count == 0
     assert fake_driver.chat_input.send_keys_calls == []
@@ -5668,6 +5760,92 @@ def test_read_only_1688_reply_checker_selected_contact_without_new_messages_is_n
     assert result.latest_supplier_messages == []
     assert result.final_readiness_reason == "ready"
     assert "read_only_result=no_new_reply" in output
+
+
+@pytest.mark.parametrize(
+    ("expected_result", "driver_kwargs", "last_sent_message"),
+    [
+        (
+            "chat_not_loaded",
+            {
+                "chat_no_contact_visible": True,
+                "chat_reconnect_visible": True,
+                "read_only_conversation_present": False,
+                "read_only_current_contact_selected": False,
+                "read_only_central_message_area_found": False,
+                "read_only_chat_history_loaded": False,
+            },
+            None,
+        ),
+        (
+            "no_new_reply",
+            {"initial_outgoing_messages": ["planned Chinese message"]},
+            "planned Chinese message",
+        ),
+        (
+            "reply_found",
+            {"incoming_messages": [{"text": "\u53ef\u4ee5", "sender_guess": "supplier"}]},
+            None,
+        ),
+    ],
+)
+def test_read_only_candidate_diagnostics_are_saved_for_each_final_read_path(
+    expected_result: str,
+    driver_kwargs: dict[str, object],
+    last_sent_message: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(hello_module, "ROOT_DIR", tmp_path)
+    fake_driver = FakeDriver(iframe_count=1, **driver_kwargs)
+    _patch_fake_selenium(monkeypatch, fake_driver)
+
+    result = hello_module._sync_read_1688_chat_messages_with_uc(
+        "https://air.1688.com/app/ocms-fusion-components-1688/def_cbu_web_im/?offerId=123",
+        str(tmp_path / "profile"),
+        "123",
+        last_sent_message,
+        80,
+        1.0,
+        0.01,
+        0.01,
+        diagnostic_task_id=2,
+    )
+
+    actual_result = (
+        "reply_found"
+        if result.latest_supplier_messages
+        else "no_new_reply"
+        if result.success
+        else "chat_not_loaded"
+    )
+    assert actual_result == expected_result
+
+    diagnostics_path = tmp_path / "data" / "diagnostics" / "1688_read_only_chat_candidates_task_2.json"
+    payload = json.loads(diagnostics_path.read_text(encoding="utf-8"))
+    assert payload["task_id"] == 2
+    assert isinstance(payload["candidates"], list)
+    if expected_result != "chat_not_loaded":
+        assert payload["candidates"]
+        required_fields = {
+            "raw_text",
+            "cleaned_text",
+            "selector",
+            "class",
+            "tag",
+            "source",
+            "frame_path",
+            "frame_url",
+            "rect",
+            "viewport_width",
+            "viewport_height",
+            "candidate_zone",
+            "inside_central_chat",
+            "accepted",
+            "rejection_reason",
+            "direction",
+        }
+        assert required_fields <= payload["candidates"][0].keys()
 
 
 @pytest.mark.parametrize(

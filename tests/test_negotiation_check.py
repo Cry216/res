@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import app.browser.controller_1688 as browser_module
+import app.browser.hello_1688 as hello_browser_module
 import app.services.negotiation_check_service as check_module
 from app.browser.controller_1688 import (
     BrowserChatMessageCandidate,
@@ -838,6 +839,135 @@ def test_chat_reader_accepts_short_supplier_reply_candidates() -> None:
         )
 
         assert _chat_reader_candidate_rejection_reason(candidate) is None
+
+
+def test_chat_reader_rejects_live_non_message_surfaces() -> None:
+    cases = [
+        ("\u0414\u043e\u0440\u043e\u0433\u043e\u0439, \u0441\u0435\u0433\u043e\u0434\u043d\u044f \u0442\u043e\u0436\u0435 \u0431\u0443\u0434\u044c \u043d\u0430 \u0432\u044b\u0441\u043e\u0442\u0435! ~", "message-item-line incoming", "message"),
+        ("\u5f00\u542f\u667a\u80fd\u627e\u54c1\u8be2\u76d8", "message-item-line incoming", "message"),
+        ("\u041d\u0435\u0442 \u0431\u043e\u043b\u044c\u0448\u0435 \u043d\u043e\u0432\u043e\u0441\u0442\u0435\u0439", "message-item-line incoming", "message"),
+        ("\u041e\u0442\u043f\u0440\u0430\u0432\u0438\u0442\u044c \u0441\u0441\u044b\u043b\u043a\u0443", "message-item-line incoming", "message"),
+        ("Nothing here", "message-list-empty-content", "message"),
+        ("\u00a512.00", "message-item product-card", "product_card"),
+    ]
+
+    for text, class_name, message_type in cases:
+        candidate = BrowserChatMessageCandidate(
+            text=text,
+            sender_guess="supplier",
+            sender_reason="left_bubble",
+            candidate_zone="central_chat",
+            class_name=class_name,
+            ancestor_class_names=[f"div {class_name}"],
+            message_type=message_type,
+        )
+
+        assert _chat_reader_candidate_rejection_reason(candidate) is not None
+
+
+def test_latest_supplier_selection_uses_real_central_bubble_not_live_ui_text() -> None:
+    real_reply = "\u60a8\u597d\uff0c\u5305\u88c5\u5c3a\u5bf830\u00d720\u00d712cm\uff0c\u6bdb\u91cd0.8kg\uff0c\u6bcf\u7bb140\u53cc\uff0c\u4eca\u5929\u53d1\u8d27\u3002\u8fd0\u8d39\u6309\u5b9e\u9645\u4e0b\u5355\u65f6\u7cfb\u7edf\u8ba1\u7b97\u4e3a\u51c6\u54e6\u3002"
+    central_panel_rect = {"x": 300, "left": 300, "right": 1100, "y": 100, "top": 100, "bottom": 850, "width": 800, "height": 750}
+    central_reply = BrowserChatMessageCandidate(
+        text=real_reply,
+        sender_guess="supplier",
+        sender_reason="left_bubble",
+        candidate_zone="central_chat",
+        class_name="message-item-line incoming",
+        ancestor_class_names=["div ww_user_panel", "div message-list", "div message-item left"],
+        bounding_box={"x": 360, "left": 360, "right": 920, "y": 500, "top": 500, "bottom": 560, "width": 560, "height": 60},
+        central_panel_rect=central_panel_rect,
+        is_displayed=True,
+        inside_central_panel=True,
+        selector="div.ww_user_panel > div.message-list > div.message-item-line",
+        dom_order=2,
+    )
+    messages = [
+        BrowserChatMessageCandidate(
+            text=real_reply,
+            sender_guess="supplier",
+            sender_reason="left_bubble",
+            candidate_zone="left_contact_list",
+            class_name="contact-list preview",
+            ancestor_class_names=["div ww_user_panel", "div conversation-list"],
+            bounding_box={"x": 20, "left": 20, "right": 280, "y": 220, "top": 220, "bottom": 280, "width": 260, "height": 60},
+            central_panel_rect=central_panel_rect,
+            is_displayed=True,
+            inside_central_panel=False,
+            dom_order=1,
+        ),
+        central_reply,
+        BrowserChatMessageCandidate(
+            text="\u0414\u043e\u0440\u043e\u0433\u043e\u0439, \u0441\u0435\u0433\u043e\u0434\u043d\u044f \u0442\u043e\u0436\u0435 \u0431\u0443\u0434\u044c \u043d\u0430 \u0432\u044b\u0441\u043e\u0442\u0435! ~",
+            sender_guess="supplier",
+            sender_reason="left_bubble",
+            candidate_zone="central_chat",
+            class_name="message-list-empty-content",
+            bounding_box={"x": 320, "y": 700},
+            dom_order=2,
+        ),
+        BrowserChatMessageCandidate(
+            text="buyer outgoing",
+            sender_guess="user",
+            sender_reason="right_bubble",
+            candidate_zone="central_chat",
+            class_name="message-item-line outgoing",
+            bounding_box={"x": 760, "y": 800},
+            dom_order=3,
+        ),
+    ]
+
+    latest = _latest_supplier_messages_after_own(messages, last_sent_message_zh=None)
+
+    assert _chat_reader_candidate_rejection_reason(messages[0]) == "left_contact_list"
+    assert _chat_reader_candidate_rejection_reason(central_reply) is None
+    assert [message.text for message in latest] == [real_reply]
+
+
+def test_fake_ui_greeting_remains_rejected() -> None:
+    candidate = BrowserChatMessageCandidate(
+        text="\u0414\u043e\u0440\u043e\u0433\u043e\u0439, \u0441\u0435\u0433\u043e\u0434\u043d\u044f \u0442\u043e\u0436\u0435 \u0431\u0443\u0434\u044c \u043d\u0430 \u0432\u044b\u0441\u043e\u0442\u0435! ~",
+        sender_guess="supplier",
+        candidate_zone="central_chat",
+        class_name="message-list-empty-content",
+        bounding_box={"x": 360, "left": 360, "right": 800, "y": 400, "top": 400, "bottom": 450, "width": 440, "height": 50},
+        central_panel_rect={"x": 300, "left": 300, "right": 1100, "y": 100, "top": 100, "bottom": 850, "width": 800, "height": 750},
+        is_displayed=True,
+        inside_central_panel=True,
+    )
+
+    assert _chat_reader_candidate_rejection_reason(candidate) is not None
+
+
+def test_candidate_diagnostics_include_geometry_and_visibility() -> None:
+    candidate = BrowserChatMessageCandidate(
+        text="\u53ef\u4ee5",
+        sender_guess="supplier",
+        timestamp="12:34",
+        selector="div.message-list > div.message-item",
+        class_name="message-item incoming",
+        candidate_source="message_dom",
+        bounding_box={"x": 360, "left": 360, "right": 500, "y": 400, "top": 400, "bottom": 440, "width": 140, "height": 40},
+        central_panel_rect={"x": 300, "left": 300, "right": 1100, "y": 100, "top": 100, "bottom": 850, "width": 800, "height": 750},
+        is_displayed=True,
+        inside_central_panel=True,
+    )
+
+    payload = browser_module._chat_read_candidate_diagnostic_payload(candidate, reject_reason=None)
+
+    assert payload["element_rect"] == candidate.bounding_box
+    assert payload["central_panel_rect"] == candidate.central_panel_rect
+    assert payload["is_displayed"] is True
+    assert payload["inside_central_panel"] is True
+    assert payload["accepted"] is True
+    assert payload["rejection_reason"] is None
+
+
+def test_read_only_no_contact_probe_uses_visible_elements_not_body_text() -> None:
+    script = hello_browser_module._READ_ONLY_CHAT_CONVERSATION_STATE_SCRIPT
+
+    assert "const noContactVisible = visibleMarkerPresent(noContactMarkers);" in script
+    assert "const noContactVisible = containsAny(bodyText, noContactMarkers);" not in script
 
 
 def test_chat_reader_text_node_fallback_keeps_short_central_supplier_reply() -> None:

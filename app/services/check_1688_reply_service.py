@@ -33,6 +33,12 @@ from app.services.negotiation_memory_service import (
     negotiation_memory_prompt_context,
     plan_missing_negotiation_fields,
 )
+from app.services.negotiation_deal_brief_service import (
+    build_missing_fields_draft_meaning_ru,
+    classify_supplier_reply_quality,
+    prefer_deterministic_supplier_meaning_ru,
+    risk_notes_for_reply_quality,
+)
 from app.services.negotiation_reply_analyzer import NegotiationReplyAnalysis, NegotiationReplyAnalyzer
 from app.services.security.sanitizer import sanitize_error, sanitize_text
 from app.services.supplier_chat.translation_service import TranslationService
@@ -217,6 +223,7 @@ class UcReadOnly1688Browser:
             limit=int(kwargs.get("limit") or 80),
             visible_debug=kwargs.get("visible_browser"),
             close_after_read=bool(kwargs.get("close_browser_after_check", False)),
+            diagnostic_task_id=int(kwargs.get("diagnostic_task_id") or 0) or None,
         )
 
     async def close_browser(self, *, telegram_user_id: int) -> bool:
@@ -258,6 +265,8 @@ class Check1688ReplyOutcome:
     recommended_next_step_ru: str | None = None
     reasoning_summary: str | None = None
     draft_explanation_fields: tuple[str, ...] = ()
+    draft_explanation_ru: str | None = None
+    supplier_reply_quality: str | None = None
 
 
 class Check1688ReplyService:
@@ -712,6 +721,15 @@ class Check1688ReplyService:
                 )
 
             translation_ru, translation_status, translation_failed = await self._translate_supplier_text(supplier_reply_text)
+            preferred_translation_ru = prefer_deterministic_supplier_meaning_ru(
+                supplier_reply_text,
+                translation_ru,
+            )
+            if preferred_translation_ru != translation_ru:
+                translation_ru = preferred_translation_ru
+                translation_status = "deterministic_fallback"
+                translation_failed = False
+            previous_negotiation_memory = parse_negotiation_memory(getattr(task, "negotiation_memory_json", None))
             negotiation_memory, negotiation_memory_saved = await self._update_negotiation_memory(
                 task=task,
                 task_id=task_id,
@@ -721,6 +739,10 @@ class Check1688ReplyService:
             )
             memory_plan = plan_missing_negotiation_fields(negotiation_memory)
             memory_context = negotiation_memory_prompt_context(negotiation_memory)
+            supplier_reply_quality = classify_supplier_reply_quality(
+                supplier_reply_text,
+                previous_memory=previous_negotiation_memory,
+            )
             analysis, suggested_reply_status, suggested_reply_failed = await self._analyze_supplier_reply(
                 task=task,
                 supplier_messages=incoming_candidates,
@@ -731,17 +753,21 @@ class Check1688ReplyService:
                 analysis,
                 memory=negotiation_memory,
                 plan=memory_plan,
+                force_missing_fields_draft=bool(supplier_reply_quality),
             )
+            quality_risk_notes = risk_notes_for_reply_quality(supplier_reply_quality)
+            if analysis is not None and quality_risk_notes:
+                analysis = replace(
+                    analysis,
+                    risk_notes=list(dict.fromkeys([*analysis.risk_notes, *quality_risk_notes])),
+                )
             if memory_fallback_used:
                 suggested_reply_status = "memory_fallback"
                 suggested_reply_failed = False
             summary_ru = analysis.supplier_reply_summary_ru if analysis is not None else ""
             suggested_reply_zh = analysis.chinese_draft_reply if analysis is not None else ""
-            draft_explanation_fields = (
-                tuple(question.field for question in memory_plan.questions)
-                if memory_fallback_used
-                else tuple(analysis.missing_info if analysis is not None else ())
-            )
+            draft_explanation_fields = tuple(question.field for question in memory_plan.questions)
+            draft_explanation_ru = build_missing_fields_draft_meaning_ru(memory_plan)
             audit.update(
                 {
                     "translation_status": translation_status,
@@ -751,6 +777,7 @@ class Check1688ReplyService:
                     "negotiation_memory_missing_fields": list(memory_plan.missing_fields),
                     "negotiation_memory_repeated_fields": list(repeated_fields),
                     "negotiation_memory_fallback_used": memory_fallback_used,
+                    "supplier_reply_quality": supplier_reply_quality,
                     "final_result": FINAL_REPLY_FOUND,
                 }
             )
@@ -779,6 +806,9 @@ class Check1688ReplyService:
                     missing_fields=list(memory_plan.missing_fields),
                     repeated_fields=list(repeated_fields),
                     memory_fallback_used=memory_fallback_used,
+                    supplier_reply_quality=supplier_reply_quality,
+                    draft_explanation_ru=draft_explanation_ru,
+                    risk_notes=list(quality_risk_notes),
                 ),
             )
             suggested_reply_saved = False
@@ -818,11 +848,17 @@ class Check1688ReplyService:
                 force_reanalyze=force_reanalyze,
                 known_facts=dict(memory_context.get("known_facts", {})),
                 analysis_facts=dict(analysis.extracted_facts) if analysis is not None else {},
-                missing_fields=tuple(analysis.missing_info) if analysis is not None else (),
-                risk_notes=tuple(analysis.risk_notes) if analysis is not None else (),
+                missing_fields=tuple(memory_plan.missing_fields),
+                risk_notes=(
+                    tuple(analysis.risk_notes)
+                    if analysis is not None
+                    else quality_risk_notes
+                ),
                 recommended_next_step_ru=(analysis.recommended_next_step_ru if analysis is not None else None),
                 reasoning_summary=analysis.reasoning_summary if analysis is not None else None,
                 draft_explanation_fields=draft_explanation_fields,
+                draft_explanation_ru=draft_explanation_ru,
+                supplier_reply_quality=supplier_reply_quality,
             )
         except Exception as exc:
             error = sanitize_error(exc) or exc.__class__.__name__
@@ -1026,6 +1062,7 @@ def _apply_negotiation_memory_guard(
     *,
     memory: NegotiationMemory,
     plan: NegotiationMemoryPlan,
+    force_missing_fields_draft: bool = False,
 ) -> tuple[NegotiationReplyAnalysis | None, tuple[str, ...], bool]:
     if analysis is None:
         return None, (), False
@@ -1034,12 +1071,13 @@ def _apply_negotiation_memory_guard(
         memory=memory,
         plan=plan,
     )
-    if analysis.chinese_draft_reply and not repeated_fields:
-        return analysis, (), False
+    guarded_analysis = replace(analysis, missing_info=list(plan.missing_fields))
+    if guarded_analysis.chinese_draft_reply and not repeated_fields and not force_missing_fields_draft:
+        return guarded_analysis, (), False
 
     fallback_draft = build_safe_missing_fields_draft(plan)
     guarded = replace(
-        analysis,
+        guarded_analysis,
         missing_info=list(plan.missing_fields),
         reasoning_summary="Deterministic negotiation memory limited the draft to unresolved fields.",
         recommended_next_step_ru=(
@@ -1179,6 +1217,8 @@ def _add_readiness_to_audit(audit: dict[str, Any], read_result: BrowserChatReadR
 
 
 def _readiness_loaded_by_central_history(read_result: BrowserChatReadResult) -> bool:
+    if _readiness_has_real_central_history(read_result):
+        return True
     if bool(getattr(read_result, "loading_chat_visible", False)):
         return False
     if bool(getattr(read_result, "reconnect_visible", False)):
@@ -1190,10 +1230,15 @@ def _readiness_loaded_by_central_history(read_result: BrowserChatReadResult) -> 
 
 
 def _readiness_overrides_no_contact(read_result: BrowserChatReadResult) -> bool:
-    return bool(getattr(read_result, "no_contact_visible", False)) and _readiness_loaded_by_central_history(read_result)
+    stale_blocker_visible = bool(getattr(read_result, "no_contact_visible", False)) or bool(
+        getattr(read_result, "reconnect_visible", False)
+    )
+    return stale_blocker_visible and _readiness_has_real_central_history(read_result)
 
 
 def _readiness_allows_no_new_reply(read_result: BrowserChatReadResult) -> bool:
+    if _readiness_has_real_central_history(read_result):
+        return True
     if _readiness_lacks_selected_contact(read_result):
         return False
     if _readiness_loaded_by_central_history(read_result):
@@ -1209,7 +1254,7 @@ def _readiness_allows_no_new_reply(read_result: BrowserChatReadResult) -> bool:
 
 
 def _reply_candidate_readiness_block_reason(read_result: BrowserChatReadResult) -> str | None:
-    if _readiness_has_real_conversation_messages(read_result):
+    if _readiness_has_real_central_history(read_result):
         return None
     if not bool(getattr(read_result, "current_contact_selected", False)):
         return "current_contact_not_selected"
@@ -1219,6 +1264,8 @@ def _reply_candidate_readiness_block_reason(read_result: BrowserChatReadResult) 
 
 
 def _readiness_lacks_selected_contact(read_result: BrowserChatReadResult) -> bool:
+    if _readiness_has_real_central_history(read_result):
+        return False
     if bool(getattr(read_result, "loading_chat_visible", False)):
         return False
     if bool(getattr(read_result, "reconnect_visible", False)):
@@ -1249,6 +1296,17 @@ def _readiness_has_real_conversation_messages(read_result: BrowserChatReadResult
     return False
 
 
+def _readiness_has_real_central_history(read_result: BrowserChatReadResult) -> bool:
+    raw_or_strict_url_loaded = bool(getattr(read_result, "raw_url_loaded", False)) or bool(
+        getattr(read_result, "strict_chat_url_valid", False)
+    )
+    return (
+        raw_or_strict_url_loaded
+        and bool(getattr(read_result, "chat_iframe_found", False))
+        and _readiness_has_real_conversation_messages(read_result)
+    )
+
+
 def _looks_like_no_contact_ui_text(text: str) -> bool:
     normalized = re.sub(r"\s+", " ", text or "").strip().casefold()
     return any(marker.casefold() in normalized for marker in READINESS_NO_CONTACT_TEXT_MARKERS)
@@ -1256,6 +1314,8 @@ def _looks_like_no_contact_ui_text(text: str) -> bool:
 
 def _final_readiness_reason_for_result(read_result: BrowserChatReadResult) -> str:
     browser_reason = sanitize_text(getattr(read_result, "final_readiness_reason", ""), max_length=120) or ""
+    if _readiness_has_real_central_history(read_result):
+        return "ready"
     if bool(getattr(read_result, "loading_chat_visible", False)):
         return "loading_chat_visible"
     if bool(getattr(read_result, "reconnect_visible", False)):
@@ -1545,6 +1605,9 @@ def _check_result_payload(
     missing_fields: list[str] | None = None,
     repeated_fields: list[str] | None = None,
     memory_fallback_used: bool = False,
+    supplier_reply_quality: str | None = None,
+    draft_explanation_ru: str | None = None,
+    risk_notes: list[str] | None = None,
 ) -> dict[str, Any]:
     existing = _coerce_json_object(getattr(task, "last_check_result_json", None))
     payload = dict(existing)
@@ -1586,6 +1649,9 @@ def _check_result_payload(
             "negotiation_memory_missing_fields": list(missing_fields or []),
             "negotiation_memory_repeated_fields": list(repeated_fields or []),
             "negotiation_memory_fallback_used": bool(memory_fallback_used),
+            "supplier_reply_quality": supplier_reply_quality,
+            "draft_explanation_ru": draft_explanation_ru,
+            "risk_notes": list(risk_notes or []),
         }
     )
     if analysis is not None:
@@ -1602,7 +1668,7 @@ def _check_result_payload(
                 "chinese_draft_reply": analysis.chinese_draft_reply,
                 "chinese_draft_from_check": analysis.chinese_draft_reply,
                 "missing_info": analysis.missing_info,
-                "risk_notes": analysis.risk_notes,
+                "risk_notes": list(dict.fromkeys([*analysis.risk_notes, *(risk_notes or [])])),
                 "deal_score": analysis.deal_score,
                 "confidence": analysis.confidence,
             }

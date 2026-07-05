@@ -86,10 +86,10 @@ _DRAFT_QUESTION_MARKERS = {
     "quantity_context": ("采购数量", "订购数量", "需要多少件"),
     "direct_kazakhstan_shipping": ("哈萨克斯坦", "直发", "直接发国外"),
     "china_forwarder_shipping": ("货代仓库", "转运仓", "中国仓库"),
-    "lead_time": ("交期", "货期", "发货时间", "多久发货", "几天发货"),
-    "unit_weight": ("单件重量", "单重", "每件重量"),
-    "box_dimensions": ("外箱尺寸", "箱规", "纸箱尺寸"),
-    "pieces_per_box": ("每箱", "一箱装", "每箱数量"),
+    "lead_time": ("交期", "货期", "发货时间", "多久发货", "几天发货", "今天发货", "今日发货"),
+    "unit_weight": ("单件重量", "单重", "每件重量", "毛重", "重量"),
+    "box_dimensions": ("外箱尺寸", "箱规", "纸箱尺寸", "包装尺寸"),
+    "pieces_per_box": ("每箱", "一箱装", "每箱数量", "装箱数量"),
     "domestic_shipping_cost": ("国内运费", "货代仓库的运费", "发到货代"),
 }
 
@@ -117,6 +117,10 @@ _TRANSLATION_KEYS = (
     "translated_en",
     "text_ru",
     "text_en",
+)
+_SERVICE_NOISE_LINES = {"智能客户专员"}
+_MESSAGE_TIMESTAMP_RE = re.compile(
+    r"^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?$"
 )
 
 
@@ -214,13 +218,12 @@ def disallowed_suggested_reply_fields(
     memory: NegotiationMemory | Mapping[str, Any] | str,
     plan: NegotiationMemoryPlan,
 ) -> tuple[str, ...]:
-    parsed = parse_negotiation_memory(memory)
     allowed = set(plan.missing_fields) | set(plan.conflicting_fields)
     asked = _asked_draft_fields(draft)
     return tuple(
         field
         for field in _MISSING_FIELD_PRIORITY
-        if field in asked and field not in allowed and _known(getattr(parsed, field))
+        if field in asked and field not in allowed
     )
 
 
@@ -260,6 +263,7 @@ def _extract_message_part(part: _MessagePart) -> NegotiationMemory:
             ("unit_price", _extract_unit_price, 0.97),
             ("lead_time", _extract_lead_time, 0.94),
             ("unit_weight", _extract_unit_weight, 0.95),
+            ("carton_weight", _extract_carton_weight, 0.96),
             ("direct_kazakhstan_shipping", _extract_direct_kazakhstan_shipping, 0.98),
             ("china_forwarder_shipping", _extract_china_forwarder_shipping, 0.97),
             ("domestic_shipping_cost", _extract_domestic_shipping_cost, 0.95),
@@ -345,7 +349,7 @@ def _message_parts(
         if item is None:
             continue
         if isinstance(item, str):
-            text = _clean_text(item)
+            text = _clean_supplier_message_text(item)
             if text:
                 parts.append(_MessagePart(text=text, source=default_source, observed_at=None))
             continue
@@ -439,6 +443,9 @@ def _extract_quantity_context(text: str) -> str | None:
 
 
 def _extract_lead_time(text: str) -> str | None:
+    if re.search(r"(?:今天|今日)\s*(?:可以|可)?\s*发货", text, flags=re.IGNORECASE):
+        return "today"
+
     range_match = re.search(
         r"(?<!\d)(\d{1,3})\s*(?:-|~|—|到|至)\s*(\d{1,3})\s*(?:天|日|days?(?!\w)|дн(?:я|ей)?(?!\w))",
         text,
@@ -463,6 +470,19 @@ def _extract_unit_weight(text: str) -> str | None:
         r"(?:вес\s+(?:одной|одного|единицы|штуки)|кажд(?:ая|ый)\s+\w+\s+весит)\D{0,10}(\d+(?:[.,]\d+)?)\s*(г|гр|кг|gram|kg)",
     )
     match = _first_groups(text, patterns)
+    if match is None:
+        return None
+    return f"{_format_number(match[0])} {_weight_unit(match[1])}"
+
+
+def _extract_carton_weight(text: str) -> str | None:
+    match = _first_groups(
+        text,
+        (
+            r"毛重(?:是|为|约|大约|:|：)?\s*(\d+(?:[.,]\d+)?)\s*(克|g|kg|公斤|千克)",
+            r"(?:gross\s+weight|вес\s+брутто)\D{0,10}(\d+(?:[.,]\d+)?)\s*(g|kg|grams?|kilograms?|г|гр|кг)",
+        ),
+    )
     if match is None:
         return None
     return f"{_format_number(match[0])} {_weight_unit(match[1])}"
@@ -507,6 +527,13 @@ def _extract_china_forwarder_shipping(text: str) -> bool | None:
 
 
 def _extract_domestic_shipping_cost(text: str) -> str | None:
+    if re.search(
+        r"运费\s*(?:按|以)\s*(?:实际)?\s*下单(?:时)?\s*(?:由)?\s*系统\s*(?:计算|核算)",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        return "system-calculated at checkout"
+
     patterns = (
         r"(?:国内运费|国内物流费|国内快递费|发到[^。；\n]{0,20}(?:货代|转运|国内|中国)[^。；\n]{0,12}(?:仓库)?(?:的)?(?:运费|物流费|快递费))(?:是|为|:|：)?\s*[￥¥]?\s*(\d+(?:[.,]\d+)?)\s*(?:元|rmb|cny|yuan)?",
         r"(?:运费|物流费|快递费)(?:是|为|:|：)?\s*[￥¥]?\s*(\d+(?:[.,]\d+)?)\s*(?:元|rmb|cny|yuan)[^。；\n]{0,24}(?:货代|转运|国内|中国)(?:仓库)?",
@@ -536,9 +563,17 @@ def _extract_box_dimensions(text: str) -> str | None:
     return f"{values} {unit}"
 
 
-def _extract_pieces_per_box(text: str) -> int | None:
+def _extract_pieces_per_box(text: str) -> int | str | None:
+    chinese_match = re.search(
+        r"(?:每箱|一箱|每个外箱)(?:可以)?(?:装|装箱|有|含)?\s*(\d{1,6})\s*(双|个|件|只|套)",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if chinese_match:
+        quantity = int(chinese_match.group(1))
+        return f"{quantity} pairs" if chinese_match.group(2) == "双" else quantity
+
     patterns = (
-        r"(?:每箱|一箱|每个外箱)(?:可以)?(?:装|装箱|有|含)?\s*(\d{1,6})\s*(?:个|件|只|套)",
         r"(?:装箱数量|每箱数量)(?:是|为|:|：)?\s*(\d{1,6})",
         r"(\d{1,6})\s*(?:pcs?|pieces?|units?|items?)\s+(?:per|in\s+(?:each|one))\s+(?:carton|box)",
         r"(?:carton|box)\s+(?:contains?|holds?|has)\s*(\d{1,6})\s*(?:pcs?|pieces?|units?|items?)",
@@ -556,6 +591,8 @@ def _field_is_relevant(field: str, memory: NegotiationMemory) -> bool:
         return memory.direct_kazakhstan_shipping is False
     if field == "domestic_shipping_cost":
         return memory.china_forwarder_shipping is True
+    if field == "unit_weight":
+        return not _known(memory.carton_weight)
     return True
 
 
@@ -676,9 +713,30 @@ def _clean_text(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
 
 
+def _clean_supplier_message_text(value: Any) -> str:
+    raw = str(value or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in raw.split("\n")]
+    lines = [line for line in lines if line]
+    if not lines:
+        return ""
+
+    timestamp_index = next(
+        (index for index, line in enumerate(lines) if _MESSAGE_TIMESTAMP_RE.fullmatch(line)),
+        None,
+    )
+    if timestamp_index is not None and 0 < timestamp_index <= 2 and timestamp_index + 1 < len(lines):
+        # Wrapped diagnostics put the supplier/display name before the timestamp.
+        lines = lines[timestamp_index + 1 :]
+    else:
+        lines = [line for line in lines if not _MESSAGE_TIMESTAMP_RE.fullmatch(line)]
+
+    lines = [line for line in lines if line not in _SERVICE_NOISE_LINES]
+    return _clean_text(" ".join(lines))
+
+
 def _first_value(value: Any, keys: Sequence[str]) -> str:
     for key in keys:
-        text = _clean_text(_value(value, key))
+        text = _clean_supplier_message_text(_value(value, key))
         if text:
             return text
     return ""
@@ -688,7 +746,7 @@ def _all_values(value: Any, keys: Sequence[str]) -> list[str]:
     result: list[str] = []
     seen: set[str] = set()
     for key in keys:
-        text = _clean_text(_value(value, key))
+        text = _clean_supplier_message_text(_value(value, key))
         normalized = text.casefold()
         if text and normalized not in seen:
             seen.add(normalized)

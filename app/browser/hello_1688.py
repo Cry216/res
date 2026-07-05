@@ -21,6 +21,7 @@ from app.db.repositories import get_latest_supplier_chat, update_supplier_chat_s
 try:
     import undetected_chromedriver as uc
     from selenium.common.exceptions import (
+        InvalidSessionIdException,
         NoSuchWindowException,
         SessionNotCreatedException,
         TimeoutException,
@@ -49,6 +50,9 @@ except ImportError as exc:
     class _MissingWebDriverException(Exception):
         pass
 
+    class _MissingInvalidSessionIdException(_MissingWebDriverException):
+        pass
+
     class _MissingNoSuchWindowException(_MissingWebDriverException):
         pass
 
@@ -56,6 +60,7 @@ except ImportError as exc:
         pass
 
     uc = None  # type: ignore[assignment]
+    InvalidSessionIdException = _MissingInvalidSessionIdException  # type: ignore[assignment]
     NoSuchWindowException = _MissingNoSuchWindowException  # type: ignore[assignment]
     SessionNotCreatedException = _MissingSessionNotCreatedException  # type: ignore[assignment]
     TimeoutException = _MissingTimeoutException  # type: ignore[assignment]
@@ -491,6 +496,18 @@ class SavedChatOpenState:
 
 
 @dataclass(frozen=True, slots=True)
+class ReadOnlyChatNavigationResult:
+    success: bool
+    handle: str = ""
+    selected_reason: str = ""
+    fresh_tab_created: bool = False
+    navigation_started: bool = False
+    raw_url_loaded: bool = False
+    current_url: str = ""
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class OutgoingMessageSnapshot:
     count: int = 0
     last_text: str = ""
@@ -657,6 +674,7 @@ async def read_1688_chat_messages_with_uc(
     read_retry_interval_seconds: float = SAVED_CHAT_READ_RETRY_INTERVAL_SECONDS,
     visible_debug: bool | None = None,
     close_after_read: bool = False,
+    diagnostic_task_id: int | None = None,
 ):
     profile_path = str(_browser_profile_dir(user_id))
     return await asyncio.to_thread(
@@ -671,6 +689,7 @@ async def read_1688_chat_messages_with_uc(
         read_retry_interval_seconds,
         visible_debug,
         close_after_read,
+        diagnostic_task_id,
     )
 
 
@@ -685,6 +704,7 @@ def _sync_read_1688_chat_messages_with_uc(
     read_retry_interval_seconds: float = SAVED_CHAT_READ_RETRY_INTERVAL_SECONDS,
     visible_debug_override: bool | None = None,
     close_after_read: bool = False,
+    diagnostic_task_id: int | None = None,
 ):
     from app.browser.controller_1688 import BrowserChatReadResult
 
@@ -718,9 +738,18 @@ def _sync_read_1688_chat_messages_with_uc(
     ) -> BrowserChatReadResult:
         counts = counts or {}
         readiness = readiness or ChatReadinessResult(False)
+        result_messages = list(messages or [])
+        loaded_by_central_history = _read_only_central_history_is_ready(
+            readiness,
+            messages=result_messages,
+            counts=counts,
+            strict_chat_url_valid=open_state.strict_chat_url_valid,
+            raw_url_loaded=raw_url_loaded,
+            chat_iframe_found=open_state.chat_iframe_found,
+        )
         return BrowserChatReadResult(
             success=success,
-            messages=list(messages or []),
+            messages=result_messages,
             latest_supplier_messages=list(latest_supplier_messages or []),
             browser_started=browser_started,
             chat_opened=chat_opened,
@@ -741,17 +770,17 @@ def _sync_read_1688_chat_messages_with_uc(
             current_url_raw_path=open_state.path or _url_path(_safe_driver_current_url(driver)),
             strict_chat_url_valid=open_state.strict_chat_url_valid,
             chat_iframe_found=open_state.chat_iframe_found,
-            chat_ui_ready=open_state.chat_ui_ready,
+            chat_ui_ready=open_state.chat_ui_ready or loaded_by_central_history,
             open_wait_duration_ms=open_wait_duration_ms,
             no_contact_visible=readiness.no_contact_visible,
             loading_chat_visible=readiness.loading_visible,
             reconnect_visible=readiness.reconnect_visible,
-            conversation_present=readiness.conversation_present,
+            conversation_present=readiness.conversation_present or loaded_by_central_history,
             current_contact_selected=readiness.current_contact_selected,
             active_contact_text=readiness.active_contact_text,
-            chat_history_loaded=readiness.chat_history_loaded or bool(messages),
-            central_message_area_found=readiness.central_message_area_found,
-            final_readiness_reason=readiness.reason,
+            chat_history_loaded=readiness.chat_history_loaded or loaded_by_central_history,
+            central_message_area_found=readiness.central_message_area_found or loaded_by_central_history,
+            final_readiness_reason="ready" if loaded_by_central_history else readiness.reason,
             ignored_feedback_marker_count=int(counts.get("ignored_feedback_marker") or 0),
             user_data_dir=startup_failure.user_data_dir if startup_failure else "",
             profile_dir_lock_files=startup_failure.profile_dir_lock_files if startup_failure else (),
@@ -779,21 +808,22 @@ def _sync_read_1688_chat_messages_with_uc(
         driver = startup.driver
         _set_driver_implicit_wait(driver, 0)
         _set_driver_page_load_timeout(driver, max(5.0, float(open_timeout_seconds or 0.0)))
-        navigation_started = True
-        try:
-            driver.get(chat_url)
-            raw_url_loaded = True
-        except TimeoutException as exc:
-            raw_url_loaded = True
-            navigation_error = exc.__class__.__name__
-        except WebDriverException as exc:
-            navigation_error = "window_closed" if _is_window_closed_error(exc) else exc.__class__.__name__
+        navigation = _open_read_only_chat_in_dedicated_tab(
+            driver,
+            chat_url,
+            requested_offer_id=requested_offer_id,
+            visible_debug=visible_debug,
+        )
+        navigation_started = navigation.navigation_started
+        raw_url_loaded = navigation.raw_url_loaded
+        navigation_error = navigation.error
+        if not navigation.handle:
             open_state = _saved_1688_chat_open_state(driver, requested_offer_id=requested_offer_id)
             return result(
                 success=False,
                 browser_started=True,
                 chat_opened=False,
-                error=navigation_error,
+                error=navigation_error or "window_closed",
                 manual_required=True,
             )
 
@@ -843,6 +873,53 @@ def _sync_read_1688_chat_messages_with_uc(
             timeout_seconds=read_timeout_seconds,
             retry_interval_seconds=read_retry_interval_seconds,
         )
+        retry_attempted = False
+        if not _read_only_conversation_is_usable(readiness, counts=counts):
+            retry_attempted = True
+            retry_navigation = _open_read_only_chat_in_dedicated_tab(
+                driver,
+                chat_url,
+                requested_offer_id=requested_offer_id,
+                visible_debug=visible_debug,
+                force_fresh_tab=True,
+            )
+            navigation_started = navigation_started or retry_navigation.navigation_started
+            raw_url_loaded = raw_url_loaded or retry_navigation.raw_url_loaded
+            navigation_error = retry_navigation.error or navigation_error
+            if retry_navigation.handle and retry_navigation.raw_url_loaded:
+                retry_open_started = time.monotonic()
+                retry_open_state = _wait_for_saved_1688_chat_open(
+                    driver,
+                    requested_offer_id=requested_offer_id,
+                    timeout_seconds=open_timeout_seconds,
+                )
+                open_wait_duration_ms += int((time.monotonic() - retry_open_started) * 1000)
+                open_state = retry_open_state
+                if retry_open_state.strict_chat_url_valid and (
+                    retry_open_state.chat_iframe_found or retry_open_state.chat_ui_ready
+                ):
+                    messages, latest_supplier_messages, counts, readiness = _read_saved_1688_chat_messages_with_retry(
+                        driver,
+                        requested_offer_id=requested_offer_id,
+                        last_sent_message_zh=last_sent_message_zh,
+                        limit=limit,
+                        timeout_seconds=read_timeout_seconds,
+                        retry_interval_seconds=read_retry_interval_seconds,
+                    )
+                else:
+                    readiness = replace(
+                        readiness,
+                        ready=False,
+                        reason=retry_open_state.reason or "chat_not_loaded_after_retry",
+                    )
+            else:
+                readiness = replace(
+                    readiness,
+                    ready=False,
+                    reason=retry_navigation.error or "raw_chat_url_not_loaded_after_retry",
+                )
+        _visible_1688_log(f"read_only_retry_attempted={str(retry_attempted).lower()}", enabled=visible_debug)
+        _visible_1688_log(f"read_only_readiness_reason_after_retry={readiness.reason}", enabled=visible_debug)
         _visible_1688_log(f"read_only_no_contact_visible={str(readiness.no_contact_visible).lower()}", enabled=visible_debug)
         _visible_1688_log(f"read_only_loading_chat_visible={str(readiness.loading_visible).lower()}", enabled=visible_debug)
         _visible_1688_log(f"read_only_reconnect_visible={str(readiness.reconnect_visible).lower()}", enabled=visible_debug)
@@ -852,10 +929,18 @@ def _sync_read_1688_chat_messages_with_uc(
         _visible_1688_log(f"read_only_chat_history_loaded={str(readiness.chat_history_loaded or bool(messages)).lower()}", enabled=visible_debug)
         _visible_1688_log(f"read_only_central_message_area_found={str(readiness.central_message_area_found).lower()}", enabled=visible_debug)
         _visible_1688_log(f"read_only_final_readiness_reason={readiness.reason}", enabled=visible_debug)
-        loaded_by_central_history = _read_only_loaded_by_central_history(readiness, messages=messages)
+        loaded_by_central_history = _read_only_central_history_is_ready(
+            readiness,
+            messages=messages,
+            counts=counts,
+            strict_chat_url_valid=open_state.strict_chat_url_valid,
+            raw_url_loaded=raw_url_loaded,
+            chat_iframe_found=open_state.chat_iframe_found,
+        )
         _visible_1688_log(f"read_only_loaded_by_central_history={str(loaded_by_central_history).lower()}", enabled=visible_debug)
         _visible_1688_log(
-            f"read_only_loaded_override_no_contact={str(readiness.no_contact_visible and loaded_by_central_history).lower()}",
+            "read_only_loaded_override_no_contact="
+            f"{str((readiness.no_contact_visible or readiness.reconnect_visible) and loaded_by_central_history).lower()}",
             enabled=visible_debug,
         )
         _visible_1688_log(f"read_only_supplier_message_count={int(counts.get('supplier') or 0)}", enabled=visible_debug)
@@ -919,6 +1004,18 @@ def _sync_read_1688_chat_messages_with_uc(
         open_state = _saved_1688_chat_open_state(driver, requested_offer_id=requested_offer_id)
         return result(success=False, browser_started=driver is not None, error=navigation_error, manual_required=True)
     finally:
+        if diagnostic_task_id is not None:
+            try:
+                _save_read_only_chat_candidate_diagnostics(
+                    driver,
+                    task_id=diagnostic_task_id,
+                    visible_debug=visible_debug,
+                )
+            except Exception as exc:
+                _read_only_chat_diag_log(
+                    f"task_id={diagnostic_task_id} diagnostics_error={_compact_exception_message(exc)}",
+                    visible_debug=visible_debug,
+                )
         if driver is not None:
             if visible_debug and not close_after_read:
                 _OPEN_MANUAL_AUTH_DRIVERS.append(driver)
@@ -1277,21 +1374,92 @@ def _sync_run_hello_1688(
             automation_timeout_seconds=configured_timeout_seconds,
             timeout_stage=timeout_stage,
         )
-        tab_cleanup = _prepare_1688_task_tabs(
-            driver,
-            requested_offer_id=requested_offer_id,
-            visible_debug=visible_debug,
-        )
+        early_invalid_session_retry_attempted = False
+        while True:
+            try:
+                tab_cleanup = _prepare_1688_task_tabs(
+                    driver,
+                    requested_offer_id=requested_offer_id,
+                    visible_debug=visible_debug,
+                )
 
-        mark_timeout_stage("product_open")
-        product_open = _open_product_nonblocking(
-            driver,
-            url,
-            requested_offer_id=requested_offer_id,
-            reusable_product_tab_handle=tab_cleanup.product_tab_handle,
-            visible_debug=visible_debug,
-            flow_deadline=flow_deadline,
-        )
+                mark_timeout_stage("product_open")
+                product_open = _open_product_nonblocking(
+                    driver,
+                    url,
+                    requested_offer_id=requested_offer_id,
+                    reusable_product_tab_handle=tab_cleanup.product_tab_handle,
+                    visible_debug=visible_debug,
+                    flow_deadline=flow_deadline,
+                )
+            except InvalidSessionIdException:
+                _visible_1688_log("invalid_session_before_product_open=true", enabled=visible_debug)
+                if early_invalid_session_retry_attempted:
+                    _visible_1688_log("early_invalid_session_retry_failed=true", enabled=visible_debug)
+                    return finish(
+                        "browser_session_died_before_product_open",
+                        success=False,
+                        error="browser_session_died_before_product_open",
+                        browser_left_open=False,
+                    )
+
+                early_invalid_session_retry_attempted = True
+                _visible_1688_log("early_invalid_session_retry_started=true", enabled=visible_debug)
+                try:
+                    driver.quit()
+                except Exception:
+                    logger.debug("hello_1688_early_invalid_session_quit_failed", exc_info=True)
+                driver = None
+
+                retry_startup = _start_uc_driver_with_startup_retry(
+                    profile_dir,
+                    headless=headless,
+                    visible_debug=visible_debug,
+                    startup_context="first_contact_early_invalid_session_retry",
+                )
+                if retry_startup.failure is not None:
+                    failure = retry_startup.failure
+                    _visible_1688_log("early_invalid_session_retry_failed=true", enabled=visible_debug)
+                    return finish(
+                        "browser_session_died_before_product_open",
+                        success=False,
+                        error="browser_session_died_before_product_open",
+                        browser_left_open=False,
+                        browser_start_reason=failure.reason,
+                        startup_attempts=failure.startup_attempts,
+                        primary_startup_error=failure.primary_startup_error,
+                        fallback_startup_error=failure.fallback_startup_error,
+                        fallback_attempted=failure.fallback_attempted,
+                        fallback_started_driver=failure.fallback_started_driver,
+                        user_data_dir=failure.user_data_dir,
+                        profile_dir_lock_files=failure.profile_dir_lock_files,
+                        matching_profile_process_count=failure.matching_profile_process_count,
+                        browser_profile_busy=failure.browser_profile_busy,
+                        cleanup_attempted=failure.cleanup_attempted,
+                        cleanup_killed_process_count=failure.cleanup_killed_process_count,
+                        cleanup_killed_process_ids=failure.cleanup_killed_process_ids,
+                    )
+
+                driver = retry_startup.driver
+                _set_driver_implicit_wait(driver, 0)
+                _set_driver_page_load_timeout(driver, PRODUCT_LOAD_TIMEOUT_SECONDS)
+                _init_1688_send_audit(
+                    driver,
+                    offer_id=requested_offer_id,
+                    product_url=url,
+                    planned_message=message_text,
+                )
+                _update_1688_send_audit(
+                    driver,
+                    configured_timeout_seconds=configured_timeout_seconds,
+                    automation_timeout_seconds=configured_timeout_seconds,
+                    timeout_stage=timeout_stage,
+                )
+                continue
+
+            if early_invalid_session_retry_attempted:
+                _visible_1688_log("early_invalid_session_retry_succeeded=true", enabled=visible_debug)
+            break
         _update_1688_send_audit(
             driver,
             handles_before_product_open=list(product_open.handles_before_product_open),
@@ -2700,13 +2868,13 @@ def _prepare_1688_task_tabs(
         if _looks_like_unused_browser_start_tab(current_url):
             unused_start_tab_handles.append(handle)
         if _should_close_stale_1688_chat_tab(current_url, requested_offer_id):
-            if _close_current_window(driver):
+            if _close_current_window_if_replacement_exists(driver):
                 stale_chat_tabs_closed_count += 1
-            continue
+                continue
         if _should_close_stale_1688_product_tab(current_url, requested_offer_id):
-            if _close_current_window(driver):
+            if _close_current_window_if_replacement_exists(driver):
                 stale_product_tabs_closed_count += 1
-            continue
+                continue
 
         if _is_matching_1688_product_tab(current_url, requested_offer_id):
             if matching_product_handle is None:
@@ -2798,6 +2966,14 @@ def _close_current_window(driver: Any) -> bool:
         return False
 
 
+def _close_current_window_if_replacement_exists(driver: Any) -> bool:
+    handles = _safe_window_handles(driver) or []
+    current_handle = _safe_current_window_handle(driver)
+    if not current_handle or current_handle not in handles or len(handles) <= 1:
+        return False
+    return _close_current_window(driver)
+
+
 def _open_product_nonblocking(
     driver: Any,
     url: str,
@@ -2810,8 +2986,13 @@ def _open_product_nonblocking(
     _visible_1688_log("opening_product", enabled=visible_debug)
     product_open_started = time.monotonic()
     driver_get_timeout = False
-    handles_before_product_open = tuple(_safe_window_handles(driver) or ())
+    handles_before_product_open = tuple(driver.window_handles)
     _visible_1688_log(f"handles_before_product_open={list(handles_before_product_open)}", enabled=visible_debug)
+    empty_handles_before_product_open = not handles_before_product_open
+    _visible_1688_log(
+        f"empty_window_handles_before_product_open={str(empty_handles_before_product_open).lower()}",
+        enabled=visible_debug,
+    )
     product_tab_handle = _select_product_tab_for_offer(
         driver,
         requested_offer_id=requested_offer_id,
@@ -2820,6 +3001,23 @@ def _open_product_nonblocking(
         visible_debug=visible_debug,
         reuse_active_tab=visible_debug,
     )
+
+    handles_after_selection = tuple(driver.window_handles)
+    if empty_handles_before_product_open:
+        recreated_product_tab = bool(
+            product_tab_handle and product_tab_handle in handles_after_selection
+        )
+        _visible_1688_log(
+            f"recreated_product_tab_after_empty_handles={str(recreated_product_tab).lower()}",
+            enabled=visible_debug,
+        )
+    if not handles_after_selection:
+        raise NoSuchWindowException("no active window before product open")
+    if not product_tab_handle or product_tab_handle not in handles_after_selection:
+        product_tab_handle = handles_after_selection[-1]
+    active_product_window = _switch_to_alive_handle(driver, product_tab_handle)
+    if not active_product_window.success:
+        raise NoSuchWindowException("could not activate a window before product open")
 
     _visible_1688_log("driver_get_started", enabled=visible_debug)
     try:
@@ -2961,6 +3159,8 @@ def _create_fresh_product_tab(
         if callable(new_window):
             new_window("tab")
             created = True
+    except InvalidSessionIdException:
+        raise
     except (NoSuchWindowException, WebDriverException):
         created = False
 
@@ -2973,6 +3173,8 @@ def _create_fresh_product_tab(
             if target_handle:
                 _switch_to_alive_handle(driver, target_handle)
                 created = True
+        except InvalidSessionIdException:
+            raise
         except (NoSuchWindowException, WebDriverException):
             created = False
         except Exception:
@@ -7036,7 +7238,9 @@ def _chat_readiness_state_for_frame(
         send_button_exists=bool(raw.get("sendButtonExists")),
         conversation_present=bool(raw.get("conversationPresent")),
         current_contact_selected=bool(raw.get("currentContactSelected")),
-        active_contact_text=_repair_mojibake_text(_single_line(str(raw.get("activeContactText") or "")))[:500],
+        active_contact_text=_sanitize_read_only_active_contact_text(
+            _repair_mojibake_text(_single_line(str(raw.get("activeContactText") or "")))[:500]
+        ),
         selected_contact_text=_repair_mojibake_text(_single_line(str(raw.get("selectedContactText") or "")))[:500],
         selected_contact_selector=_single_line(str(raw.get("selectedContactSelector") or ""))[:500],
         reconnect_clicked=bool(raw.get("reconnectClicked")),
@@ -7094,6 +7298,137 @@ def _wait_for_saved_1688_chat_open(
         if remaining <= 0:
             return last_state
         time.sleep(min(0.5, remaining))
+
+
+def _open_read_only_chat_in_dedicated_tab(
+    driver: Any,
+    raw_chat_url: str,
+    *,
+    requested_offer_id: str | None,
+    visible_debug: bool,
+    force_fresh_tab: bool = False,
+) -> ReadOnlyChatNavigationResult:
+    handles_before = tuple(_safe_window_handles(driver) or ())
+    active_handle_before = _safe_current_window_handle(driver) or ""
+    _visible_1688_log(f"read_only_window_handles_before_navigation={list(handles_before)}", enabled=visible_debug)
+    _visible_1688_log(f"read_only_active_handle_before_navigation={active_handle_before}", enabled=visible_debug)
+    _log_window_handles_snapshot(
+        driver,
+        handles_before,
+        log_prefix="read_only_window_before_navigation",
+        visible_debug=visible_debug,
+    )
+
+    selected_handle = ""
+    selected_reason = ""
+    fresh_tab_created = False
+    if not force_fresh_tab:
+        strict_match_handle = ""
+        for handle in handles_before:
+            window = _switch_to_alive_handle(driver, handle)
+            if not window.success:
+                continue
+            current_url = window.current_url or ""
+            if current_url == raw_chat_url:
+                selected_handle = handle
+                selected_reason = "exact_raw_chat_url"
+                break
+            if not strict_match_handle and _is_strict_post_click_air_chat_url(current_url, requested_offer_id):
+                strict_match_handle = handle
+        if not selected_handle and strict_match_handle:
+            selected_handle = strict_match_handle
+            selected_reason = "strict_valid_saved_chat_url"
+
+    if not selected_handle:
+        handles_before_create = set(_safe_window_handles(driver) or ())
+        try:
+            new_window = getattr(getattr(driver, "switch_to", None), "new_window", None)
+            if callable(new_window):
+                new_window("tab")
+        except (NoSuchWindowException, WebDriverException):
+            logger.debug("hello_1688_read_only_new_tab_failed", exc_info=True)
+        handles_after_create = tuple(_safe_window_handles(driver) or ())
+        created_handles = [handle for handle in handles_after_create if handle not in handles_before_create]
+        current_handle = _safe_current_window_handle(driver) or ""
+        if current_handle in created_handles:
+            selected_handle = current_handle
+        elif created_handles:
+            selected_handle = created_handles[-1]
+        if selected_handle:
+            selected_reason = "fresh_tab_for_retry" if force_fresh_tab else "fresh_dedicated_tab"
+            fresh_tab_created = True
+
+    if not selected_handle:
+        for handle in handles_before:
+            window = _switch_to_alive_handle(driver, handle)
+            if window.success and _looks_like_unused_browser_start_tab(window.current_url):
+                selected_handle = handle
+                selected_reason = "unused_start_tab_fallback"
+                break
+
+    if not selected_handle:
+        _visible_1688_log("read_only_selected_handle_reason=no_usable_handle", enabled=visible_debug)
+        _visible_1688_log("read_only_fresh_tab_created=false", enabled=visible_debug)
+        return ReadOnlyChatNavigationResult(success=False, error="window_closed")
+
+    selected_window = _switch_to_alive_handle(driver, selected_handle)
+    if not selected_window.success:
+        return ReadOnlyChatNavigationResult(
+            success=False,
+            handle=selected_handle,
+            selected_reason=selected_reason,
+            fresh_tab_created=fresh_tab_created,
+            error=selected_window.reason or "window_closed",
+        )
+    _visible_1688_log(f"read_only_selected_handle={selected_handle}", enabled=visible_debug)
+    _visible_1688_log(f"read_only_selected_handle_reason={selected_reason}", enabled=visible_debug)
+    _visible_1688_log(f"read_only_fresh_tab_created={str(fresh_tab_created).lower()}", enabled=visible_debug)
+
+    navigation_error: str | None = None
+    try:
+        driver.get(raw_chat_url)
+    except TimeoutException as exc:
+        navigation_error = exc.__class__.__name__
+    except WebDriverException as exc:
+        navigation_error = "window_closed" if _is_window_closed_error(exc) else exc.__class__.__name__
+
+    if _safe_current_window_handle(driver) != selected_handle:
+        _switch_to_alive_handle(driver, selected_handle)
+    active_handle_after = _safe_current_window_handle(driver) or ""
+    current_url = _safe_driver_current_url(driver) or ""
+    raw_url_loaded = current_url == raw_chat_url or _is_strict_post_click_air_chat_url(
+        current_url,
+        requested_offer_id,
+    )
+    try:
+        driver.execute_script("/* visible_1688_read_only_focus_tab */ window.focus();")
+    except (NoSuchWindowException, WebDriverException):
+        logger.debug("hello_1688_read_only_focus_tab_failed", exc_info=True)
+
+    handles_after = tuple(_safe_window_handles(driver) or ())
+    _visible_1688_log(f"read_only_window_handles_after_navigation={list(handles_after)}", enabled=visible_debug)
+    _visible_1688_log(f"read_only_active_handle_after_navigation={active_handle_after}", enabled=visible_debug)
+    _visible_1688_log(
+        f"read_only_raw_chat_url_loaded_in_selected_handle={str(raw_url_loaded and active_handle_after == selected_handle).lower()}",
+        enabled=visible_debug,
+    )
+    _log_window_handles_snapshot(
+        driver,
+        handles_after,
+        log_prefix="read_only_window_after_navigation",
+        visible_debug=visible_debug,
+    )
+    _switch_to_alive_handle(driver, selected_handle)
+    return ReadOnlyChatNavigationResult(
+        success=bool(raw_url_loaded and active_handle_after == selected_handle),
+        handle=selected_handle,
+        selected_reason=selected_reason,
+        fresh_tab_created=fresh_tab_created,
+        navigation_started=True,
+        raw_url_loaded=bool(raw_url_loaded and active_handle_after == selected_handle),
+        current_url=current_url,
+        error=navigation_error,
+    )
 
 
 def _saved_1688_chat_open_state(
@@ -7334,11 +7669,18 @@ def _read_only_readiness_allows_no_new_reply(
     *,
     messages: list[Any],
 ) -> bool:
-    if _read_only_loaded_by_central_history(readiness, messages=messages):
+    if _read_only_loaded_by_central_history(readiness, messages=messages) and (
+        readiness.current_contact_selected or bool(messages)
+    ):
         return True
     if readiness.loading_visible or readiness.reconnect_visible or readiness.no_contact_visible:
         return False
-    return readiness.conversation_present and readiness.reason == "ready"
+    return (
+        readiness.conversation_present
+        and readiness.current_contact_selected
+        and readiness.central_message_area_found
+        and readiness.reason == "ready"
+    )
 
 
 def _has_loaded_real_conversation_evidence(
@@ -7352,6 +7694,24 @@ def _has_loaded_real_conversation_evidence(
         and readiness.central_message_area_found
         and readiness.chat_history_loaded
         and real_message_count > 0
+    )
+
+
+def _read_only_conversation_is_usable(
+    readiness: ChatReadinessResult,
+    *,
+    counts: dict[str, int],
+) -> bool:
+    if _has_loaded_real_conversation_evidence(readiness, counts=counts):
+        return True
+    return (
+        readiness.ready
+        and readiness.reason == "ready"
+        and readiness.current_contact_selected
+        and readiness.central_message_area_found
+        and not readiness.loading_visible
+        and not readiness.reconnect_visible
+        and not readiness.no_contact_visible
     )
 
 
@@ -7372,9 +7732,32 @@ def _read_only_loaded_by_central_history(
     *,
     messages: list[Any],
 ) -> bool:
+    if bool(messages) and (readiness.central_message_area_found or readiness.chat_history_loaded):
+        return True
     if readiness.loading_visible or readiness.reconnect_visible:
         return False
     return readiness.central_message_area_found or readiness.chat_history_loaded or bool(messages)
+
+
+def _read_only_central_history_is_ready(
+    readiness: ChatReadinessResult,
+    *,
+    messages: list[Any],
+    counts: dict[str, int],
+    strict_chat_url_valid: bool,
+    raw_url_loaded: bool,
+    chat_iframe_found: bool,
+) -> bool:
+    central_message_count = int(counts.get("supplier") or 0) + int(counts.get("user") or 0)
+    return (
+        (strict_chat_url_valid or raw_url_loaded)
+        and chat_iframe_found
+        and readiness.central_message_area_found
+        and readiness.conversation_present
+        and readiness.chat_history_loaded
+        and central_message_count > 0
+        and bool(messages)
+    )
 
 
 def _read_only_chat_conversation_readiness_state(
@@ -7385,6 +7768,7 @@ def _read_only_chat_conversation_readiness_state(
     frame_paths = _chat_readiness_frame_paths(driver)
     first_result: ChatReadinessResult | None = None
     best_result: ChatReadinessResult | None = None
+    blocker_result: ChatReadinessResult | None = None
     for frame_path in frame_paths:
         result = _read_only_chat_conversation_readiness_for_frame(
             driver,
@@ -7394,12 +7778,14 @@ def _read_only_chat_conversation_readiness_state(
         if first_result is None:
             first_result = result
         if result.loading_visible or result.reconnect_visible or result.no_contact_visible:
-            return result
+            if blocker_result is None:
+                blocker_result = result
+            continue
         if _read_only_readiness_allows_no_new_reply(result, messages=[]):
             return result
         if result.conversation_present or result.current_contact_selected or result.central_message_area_found:
             best_result = result
-    return best_result or first_result or ChatReadinessResult(False, reason="chat_not_ready")
+    return best_result or blocker_result or first_result or ChatReadinessResult(False, reason="chat_not_ready")
 
 
 def _read_only_chat_conversation_readiness_for_frame(
@@ -7438,6 +7824,298 @@ def _read_only_chat_conversation_readiness_for_frame(
     )
 
 
+def _read_only_chat_diagnostic_candidate_payload(
+    raw: dict[str, Any],
+    *,
+    frame_path: tuple[int, ...],
+    frame_url: str | None,
+    page_url: str | None,
+    candidate_source: str,
+) -> dict[str, Any]:
+    from app.browser import controller_1688 as chat_reader
+
+    candidate_raw = dict(raw)
+    candidate_raw["candidate_source"] = candidate_source
+    raw_text = str(candidate_raw.get("raw_text") or candidate_raw.get("text") or "")
+    cleaned_text = chat_reader._clean_chat_candidate_text(str(candidate_raw.get("text") or raw_text))
+    candidate_raw["text"] = cleaned_text
+    candidate = chat_reader._chat_message_candidate_from_raw(
+        candidate_raw,
+        frame_url=frame_url,
+        page_url=page_url,
+        dom_order_base=0,
+    )
+
+    line_decisions: list[dict[str, Any]] = []
+    accepted_by_reader = False
+    if candidate is not None:
+        cleaned_candidates, ignored_candidates = chat_reader.clean_chat_message_candidate_lines(candidate)
+        for cleaned_candidate in cleaned_candidates:
+            reject_reason = chat_reader._chat_reader_candidate_rejection_reason(cleaned_candidate)
+            accepted = reject_reason is None
+            accepted_by_reader = accepted_by_reader or accepted
+            line_decisions.append(
+                {
+                    "text": cleaned_candidate.text,
+                    "accepted": accepted,
+                    "reason": reject_reason or "accepted_by_current_reader",
+                }
+            )
+        for ignored_candidate, reject_reason in ignored_candidates:
+            line_decisions.append(
+                {
+                    "text": ignored_candidate.text,
+                    "accepted": False,
+                    "reason": reject_reason,
+                }
+            )
+
+    rejection_reason = None
+    if not accepted_by_reader:
+        rejection_reason = next(
+            (str(item.get("reason")) for item in line_decisions if item.get("reason")),
+            "empty_or_invalid_candidate" if candidate is None else "not_accepted_by_current_reader",
+        )
+
+    candidate_zone = candidate.candidate_zone if candidate is not None else str(candidate_raw.get("candidate_zone") or "unknown")
+    marker = " ".join(
+        [
+            str(candidate_raw.get("className") or ""),
+            str(candidate_raw.get("id") or ""),
+            " ".join(str(value) for value in list(candidate_raw.get("ancestor_class_names") or [])),
+            str(candidate_raw.get("nearest_message_like_ancestor_class") or ""),
+        ]
+    ).casefold()
+    rect = candidate_raw.get("bounding_box") if isinstance(candidate_raw.get("bounding_box"), dict) else {}
+    parent_rect = candidate_raw.get("parent_rect") if isinstance(candidate_raw.get("parent_rect"), dict) else rect
+    panel_rect = candidate_raw.get("central_panel_rect") if isinstance(candidate_raw.get("central_panel_rect"), dict) else {}
+    composer_rect = candidate_raw.get("composer_rect") if isinstance(candidate_raw.get("composer_rect"), dict) else {}
+    rect_left = chat_reader._box_float(rect, "left", "x")
+    rect_right = chat_reader._box_right(rect)
+    panel_left = chat_reader._box_float(panel_rect, "left", "x")
+    panel_right = chat_reader._box_right(panel_rect)
+
+    inside_left_sidebar = candidate_zone == "left_contact_list" or bool(
+        rect_right is not None and panel_left is not None and rect_right <= panel_left
+    )
+    inside_right_ai_panel = candidate_zone == "right_ai_panel" or bool(
+        rect_left is not None and panel_right is not None and rect_left >= panel_right
+    )
+    inside_composer = candidate_zone == "input_composer" or chat_reader._rects_overlap(rect, composer_rect)
+    inside_product_panel = any(
+        value in marker
+        for value in ("product-card", "product_card", "product-panel", "product_panel", "goods-card", "commodity-card")
+    )
+    inside_central_chat = candidate_zone == "central_chat" or bool(candidate_raw.get("inside_central_panel"))
+
+    return {
+        "text": raw_text[:3000],
+        "raw_text": raw_text[:3000],
+        "cleaned_text": cleaned_text[:3000],
+        "compact_text": re.sub(r"\s+", "", cleaned_text)[:3000],
+        "tag": str(candidate_raw.get("tagName") or ""),
+        "class": str(candidate_raw.get("className") or ""),
+        "selector": str(candidate_raw.get("selector") or candidate_raw.get("css_path") or ""),
+        "path": str(candidate_raw.get("css_path") or candidate_raw.get("selector") or ""),
+        "rect": rect,
+        "parent_rect": parent_rect,
+        "nearest_message_like_ancestor_class": str(candidate_raw.get("nearest_message_like_ancestor_class") or ""),
+        "nearest_message_like_ancestor_selector": str(candidate_raw.get("nearest_message_like_ancestor_selector") or ""),
+        "nearest_message_like_ancestor_rect": candidate_raw.get("nearest_message_like_ancestor_rect"),
+        "central_panel_rect": panel_rect,
+        "composer_rect": composer_rect,
+        "inside_left_sidebar": inside_left_sidebar,
+        "inside_right_ai_panel": inside_right_ai_panel,
+        "inside_composer": inside_composer,
+        "inside_product_panel": inside_product_panel,
+        "inside_central_chat": inside_central_chat,
+        "candidate_zone": candidate_zone,
+        "sender_guess": candidate.sender_guess if candidate is not None else "unknown",
+        "direction": candidate.sender_guess if candidate is not None else "unknown",
+        "source": candidate_source,
+        "candidate_source": candidate_source,
+        "node_kind": str(candidate_raw.get("node_kind") or candidate_source),
+        "accepted": accepted_by_reader,
+        "acceptance_reason": "accepted_by_current_reader" if accepted_by_reader else None,
+        "rejection_reason": rejection_reason,
+        "line_decisions": line_decisions,
+        "frame_path": list(frame_path),
+        "frame_url": frame_url,
+        "page_url": page_url,
+        "viewport_width": candidate_raw.get("viewport_width"),
+        "viewport_height": candidate_raw.get("viewport_height"),
+    }
+
+
+def _read_only_chat_diagnostic_is_central_column(candidate: dict[str, Any]) -> bool:
+    if candidate.get("inside_central_chat") or candidate.get("inside_composer") or candidate.get("inside_product_panel"):
+        return True
+    if candidate.get("inside_left_sidebar") or candidate.get("inside_right_ai_panel"):
+        return False
+
+    rect = candidate.get("rect") if isinstance(candidate.get("rect"), dict) else {}
+    panel_rect = candidate.get("central_panel_rect") if isinstance(candidate.get("central_panel_rect"), dict) else {}
+    composer_rect = candidate.get("composer_rect") if isinstance(candidate.get("composer_rect"), dict) else {}
+    left = rect.get("left", rect.get("x"))
+    right = rect.get("right")
+    width = rect.get("width")
+    try:
+        left_value = float(left)
+        right_value = float(right) if right is not None else left_value + float(width or 0)
+        center_x = (left_value + right_value) / 2
+        viewport_width = float(candidate.get("viewport_width") or 1200)
+        central_left = float(panel_rect.get("left", composer_rect.get("left", viewport_width * 0.18)))
+        central_right = float(panel_rect.get("right", composer_rect.get("right", viewport_width * 0.78)))
+    except (TypeError, ValueError):
+        return False
+    return central_left <= center_x <= central_right
+
+
+def _read_only_chat_diag_log(message: str, *, visible_debug: bool) -> None:
+    line = f"[1688_CHAT_READ_DIAG] {message}"
+    if visible_debug:
+        print(line, flush=True)
+    logger.info(line)
+
+
+def _save_read_only_chat_candidate_diagnostics(
+    driver: Any,
+    *,
+    task_id: int,
+    visible_debug: bool,
+) -> None:
+    from app.browser import controller_1688 as chat_reader
+
+    safe_task_id = re.sub(r"[^0-9A-Za-z_-]+", "_", str(task_id))[:80] or "unknown"
+    diagnostics_dir = ROOT_DIR / "data" / "diagnostics"
+    json_path = diagnostics_dir / f"1688_read_only_chat_candidates_task_{safe_task_id}.json"
+    screenshot_path = diagnostics_dir / f"1688_read_only_chat_screenshot_task_{safe_task_id}.png"
+    try:
+        diagnostics_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        _read_only_chat_diag_log(
+            f"task_id={safe_task_id} diagnostics_dir_error={_compact_exception_message(exc)}",
+            visible_debug=visible_debug,
+        )
+        return
+
+    page_url = _safe_driver_current_url(driver) if driver is not None else ""
+    candidates: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+    if driver is None:
+        errors.append({"error": "driver_unavailable"})
+        frame_paths: list[tuple[int, ...]] = []
+    else:
+        try:
+            frame_paths = _chat_readiness_frame_paths(driver)
+        except Exception as exc:
+            errors.append({"error": _compact_exception_message(exc)})
+            frame_paths = []
+    try:
+        for frame_path in frame_paths:
+            if not _switch_to_frame_path(driver, frame_path):
+                errors.append({"frame_path": list(frame_path), "error": "frame_switch_failed"})
+                continue
+            frame_url = _safe_frame_location_href(driver)
+            raw_groups = (
+                ("message_element", _execute_saved_chat_reader_js(driver, chat_reader.CHAT_READER_MESSAGE_SCAN_JS)),
+                ("text_node", _execute_saved_chat_reader_js(driver, chat_reader.CHAT_READER_TEXT_NODE_SCAN_JS)),
+            )
+            for candidate_source, raw_candidates in raw_groups:
+                for raw in raw_candidates:
+                    if not isinstance(raw, dict):
+                        continue
+                    payload = _read_only_chat_diagnostic_candidate_payload(
+                        raw,
+                        frame_path=frame_path,
+                        frame_url=frame_url,
+                        page_url=page_url,
+                        candidate_source=candidate_source,
+                    )
+                    if not _read_only_chat_diagnostic_is_central_column(payload):
+                        continue
+                    rect = payload.get("rect") if isinstance(payload.get("rect"), dict) else {}
+                    key = (
+                        payload.get("candidate_source"),
+                        payload.get("cleaned_text"),
+                        payload.get("selector"),
+                        rect.get("left", rect.get("x")),
+                        rect.get("top", rect.get("y")),
+                    )
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    candidates.append(payload)
+                    if len(candidates) >= 1000:
+                        break
+                if len(candidates) >= 1000:
+                    break
+            if len(candidates) >= 1000:
+                break
+    except Exception as exc:
+        errors.append({"error": _compact_exception_message(exc)})
+    finally:
+        _switch_to_default_content(driver)
+
+    screenshot_saved = False
+    try:
+        save_screenshot = getattr(driver, "save_screenshot", None) if driver is not None else None
+        if callable(save_screenshot):
+            screenshot_saved = bool(save_screenshot(str(screenshot_path)))
+    except Exception as exc:
+        errors.append({"screenshot_error": _compact_exception_message(exc)})
+
+    payload = {
+        "task_id": task_id,
+        "page_url": page_url,
+        "candidate_count": len(candidates),
+        "screenshot_path": str(screenshot_path),
+        "screenshot_saved": screenshot_saved,
+        "candidates": candidates,
+        "errors": errors,
+    }
+    try:
+        json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    except OSError as exc:
+        _read_only_chat_diag_log(
+            f"task_id={safe_task_id} json_write_error={_compact_exception_message(exc)}",
+            visible_debug=visible_debug,
+        )
+        return
+
+    for index, candidate in enumerate(candidates[:500]):
+        _read_only_chat_diag_log(
+            " ".join(
+                [
+                    f"task_id={safe_task_id}",
+                    f"index={index}",
+                    f"text={_log_value(candidate.get('text'), 500)}",
+                    f"cleaned={_log_value(candidate.get('cleaned_text'), 500)}",
+                    f"tag={candidate.get('tag') or 'none'}",
+                    f"class={_log_value(candidate.get('class'), 200)}",
+                    f"selector={_log_value(candidate.get('selector'), 300)}",
+                    f"rect={json.dumps(candidate.get('rect') or {}, ensure_ascii=False)}",
+                    f"parent_rect={json.dumps(candidate.get('parent_rect') or {}, ensure_ascii=False)}",
+                    f"nearest_message_class={_log_value(candidate.get('nearest_message_like_ancestor_class'), 200)}",
+                    f"zone={candidate.get('candidate_zone') or 'unknown'}",
+                    f"left_sidebar={str(bool(candidate.get('inside_left_sidebar'))).lower()}",
+                    f"right_ai={str(bool(candidate.get('inside_right_ai_panel'))).lower()}",
+                    f"composer={str(bool(candidate.get('inside_composer'))).lower()}",
+                    f"product_panel={str(bool(candidate.get('inside_product_panel'))).lower()}",
+                    f"central_chat={str(bool(candidate.get('inside_central_chat'))).lower()}",
+                    f"accepted={str(bool(candidate.get('accepted'))).lower()}",
+                    f"reason={candidate.get('rejection_reason') or candidate.get('acceptance_reason') or 'unknown'}",
+                ]
+            ),
+            visible_debug=visible_debug,
+        )
+    _read_only_chat_diag_log(
+        f"task_id={safe_task_id} candidate_count={len(candidates)} json={json_path} screenshot={screenshot_path} screenshot_saved={str(screenshot_saved).lower()}",
+        visible_debug=visible_debug,
+    )
+
+
 def _scan_saved_1688_chat_messages(
     driver: Any,
     *,
@@ -7448,6 +8126,7 @@ def _scan_saved_1688_chat_messages(
 
     candidates: list[Any] = []
     rejected_candidates: list[dict[str, Any]] = []
+    frame_diagnostics: list[dict[str, Any]] = []
     frame_paths = _chat_readiness_frame_paths(driver)
     global_order = 0
     for frame_index, frame_path in enumerate(frame_paths):
@@ -7460,6 +8139,7 @@ def _scan_saved_1688_chat_messages(
             "central_message_candidates_count": 0,
             "supplier_messages_count": 0,
             "first_candidate_texts": [],
+            "candidate_diagnostics": [],
         }
         raw_candidates = _execute_saved_chat_reader_js(driver, chat_reader.CHAT_READER_MESSAGE_SCAN_JS)
         chat_reader._consume_raw_chat_candidates(
@@ -7484,6 +8164,7 @@ def _scan_saved_1688_chat_messages(
                 dom_order_base=global_order + 5_000,
                 candidate_source="text_node",
             )
+        frame_diagnostics.append(frame_payload)
         global_order += 10_000 + frame_index
     _switch_to_default_content(driver)
     candidates.sort(key=lambda item: getattr(item, "dom_order", 0))
@@ -7493,7 +8174,36 @@ def _scan_saved_1688_chat_messages(
     latest = chat_reader._latest_supplier_messages_after_own(limited, last_sent_message_zh=last_sent_message_zh)
     counts = chat_reader._chat_message_counts(limited)
     counts["ignored_feedback_marker"] = chat_reader._ignored_feedback_marker_count(rejected_candidates)
+    chat_reader._log_zero_supplier_central_row_diagnostics(
+        frame_diagnostics,
+        supplier_count=int(counts.get("supplier") or 0),
+    )
     return limited, latest, counts
+
+
+def _sanitize_read_only_active_contact_text(value: str) -> str:
+    text = _single_line(str(value or ""))[:500]
+    if not text:
+        return ""
+    normalized = re.sub(r"[^\w\u0400-\u04ff\u4e00-\u9fff]+", " ", text.casefold()).strip()
+    words = [word for word in normalized.split() if word]
+    if 2 <= len(words) <= 4 and len(set(words)) == 1:
+        return ""
+    compact = " ".join(words)
+    tab_labels = {
+        "все",
+        "всё",
+        "all",
+        "контакт",
+        "контакты",
+        "ai запрос",
+        "ai запросы",
+        "全部",
+        "联系人",
+    }
+    if compact in tab_labels:
+        return ""
+    return text
 
 
 def _execute_saved_chat_reader_js(driver: Any, script: str) -> list[Any]:
@@ -7554,7 +8264,9 @@ function visible(el) {
     r.width > 0 &&
     r.height > 0 &&
     r.bottom >= 0 &&
-    r.top <= viewportHeight;
+    r.top <= viewportHeight &&
+    r.right >= 0 &&
+    r.left <= viewportWidth;
 }
 
 function textOf(el) {
@@ -7580,6 +8292,21 @@ function visibleText(selector) {
     if (text) return text;
   }
   return "";
+}
+
+function visibleMarkerPresent(markers) {
+  const selectors = "[class*='empty'],[class*='no-contact'],[class*='unselected'],[class*='placeholder'],div,span,p,section";
+  for (const el of Array.from(document.querySelectorAll(selectors)).slice(0, 2400)) {
+    if (!visible(el)) continue;
+    const directPieces = [];
+    for (const node of Array.from(el.childNodes || [])) {
+      if (node && node.nodeType === Node.TEXT_NODE) directPieces.push(node.nodeValue || "");
+    }
+    directPieces.push(el.getAttribute("aria-label") || "", el.getAttribute("title") || "");
+    const text = norm(directPieces.join(" "));
+    if (text && text.length <= 500 && containsAny(text, markers)) return true;
+  }
+  return false;
 }
 
 function isCentralRect(rect) {
@@ -7652,7 +8379,15 @@ function centralMessageCandidates(noContactTextPresent) {
   return candidates;
 }
 
-function selectedContact() {
+function contactTabText(text) {
+  const normalized = norm(text).toLowerCase();
+  const words = normalized.split(/\s+/).filter(Boolean);
+  if (words.length >= 2 && words.length <= 4 && new Set(words).size === 1) return true;
+  return ["все", "всё", "all", "ai-запрос", "ai запрос", "контакт", "контакты", "全部", "联系人"]
+    .includes(normalized);
+}
+
+function selectedContact(centralRect) {
   const selectors = [
     "[aria-selected='true']",
     "[class*='selected']",
@@ -7669,9 +8404,10 @@ function selectedContact() {
   for (const el of Array.from(document.querySelectorAll(selectors)).slice(0, 1600)) {
     if (!visible(el)) continue;
     const rect = el.getBoundingClientRect();
-    if (rect.left > viewportWidth * 0.62 || rect.width < 40 || rect.height < 16) continue;
+    const contactRightBoundary = centralRect ? centralRect.left + 8 : viewportWidth * 0.42;
+    if (rect.left > viewportWidth * 0.42 || rect.right > contactRightBoundary || rect.width < 40 || rect.height < 16) continue;
     const text = textOf(el);
-    if (!text || text.length > 800) continue;
+    if (!text || text.length > 800 || contactTabText(text)) continue;
     const className = String(el.getAttribute("class") || "").toLowerCase();
     const selected = String(el.getAttribute("aria-selected") || "").toLowerCase() === "true" ||
       /\bselected\b|\bactive\b|\bcurrent\b|is-selected|is-active/.test(className);
@@ -7686,7 +8422,7 @@ function selectedContact() {
 }
 
 const bodyText = norm(document.body ? (document.body.innerText || document.body.textContent || "") : "");
-const noContactVisible = containsAny(bodyText, noContactMarkers);
+const rawNoContactVisible = visibleMarkerPresent(noContactMarkers);
 const loadingVisible = containsAny(bodyText, loadingMarkers);
 const reconnectVisible = containsAny(bodyText, reconnectMarkers);
 const headerText =
@@ -7698,14 +8434,16 @@ const headerText =
   visibleText("[class*='ChatHeader']") ||
   visibleText("[class*='conversation-title']") ||
   visibleText("[class*='chat-title']");
-const selectedRow = selectedContact();
 const central = centralContainer();
+const centralRect = central ? central.getBoundingClientRect() : null;
+const selectedRow = selectedContact(centralRect);
 const centralCandidates = centralMessageCandidates(false);
 const centralMessageAreaFound = Boolean(central) || centralCandidates.length > 0;
 const centralHistoryLoaded = !loadingVisible && !reconnectVisible && centralMessageAreaFound;
-const noContactBlocks = noContactVisible && !centralHistoryLoaded;
-const activeContactText = selectedRow ? selectedRow.text.slice(0, 500) : headerText.slice(0, 500);
-const currentContactSelected = !noContactBlocks && Boolean(selectedRow || headerText);
+const noContactVisible = rawNoContactVisible && !centralHistoryLoaded;
+const noContactBlocks = noContactVisible;
+const activeContactText = selectedRow ? selectedRow.text.slice(0, 500) : "";
+const currentContactSelected = !noContactBlocks && Boolean(selectedRow);
 const conversationPresent = !noContactBlocks && Boolean(currentContactSelected || centralMessageAreaFound || centralCandidates.length > 0);
 const chatHistoryLoaded = centralHistoryLoaded;
 

@@ -276,6 +276,22 @@ def test_extractor_recognizes_remaining_carton_and_domestic_shipping_facts() -> 
     assert plan_missing_negotiation_fields(memory).missing_fields == ()
 
 
+def test_common_chinese_packaging_reply_variants_are_extracted_deterministically() -> None:
+    cases = (
+        ("包装尺寸30*20*12cm，毛重0.8公斤，每箱40件，今日发货，运费按下单系统计算。", 40),
+        ("包装尺寸30×20×12cm，毛重0.8kg，每箱40个，今天发货，运费按实际下单时系统计算。", 40),
+    )
+
+    for reply, expected_quantity in cases:
+        memory = extract_negotiation_memory([{"text": reply}])
+
+        assert memory.box_dimensions == "30 x 20 x 12 cm"
+        assert memory.carton_weight == "0.8 kg"
+        assert memory.pieces_per_box == expected_quantity
+        assert memory.lead_time == "today"
+        assert memory.domestic_shipping_cost == "system-calculated at checkout"
+
+
 def test_conflicting_extracted_fact_produces_safe_clarification() -> None:
     memory = extract_negotiation_memory(
         [

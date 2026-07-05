@@ -8,6 +8,7 @@ from app.db.models import NegotiationTaskStatus
 from app.db.repositories import (
     create_negotiation_task,
     find_sent_negotiation_task_for_product,
+    get_negotiation_task,
     update_negotiation_task,
 )
 from app.services.security.sanitizer import sanitize_error, sanitize_text
@@ -203,6 +204,108 @@ class NegotiationFirstMessageService:
             cleanup_killed_process_ids=tuple(getattr(send_result, "cleanup_killed_process_ids", ()) or ()),
         )
 
+    async def retry_first_message(
+        self,
+        *,
+        task_id: int,
+        telegram_id: int,
+        username: str | None,
+    ) -> NegotiationFirstMessageOutcome:
+        task = await get_negotiation_task(task_id=task_id)
+        if task is None or int(getattr(task, "telegram_user_id", 0) or 0) != int(telegram_id):
+            return NegotiationFirstMessageOutcome(
+                task_id=task_id,
+                telegram_user_id=telegram_id,
+                product_url="",
+                supplier_chat_url=None,
+                sent_message_ru="",
+                sent_message_zh=None,
+                status="task_not_found",
+                last_error="task_not_found",
+                message_strategy="retry_saved_first_contact",
+            )
+
+        status = _status_value(getattr(task, "status", None))
+        product_url = str(getattr(task, "product_url", None) or getattr(task, "supplier_url", None) or "").strip()
+        instruction = sanitize_text(
+            getattr(task, "sent_message_ru", None) or getattr(task, "conditions", None),
+            max_length=2000,
+        ) or ""
+        planned_message = sanitize_text(getattr(task, "sent_message_zh", None), max_length=4000) or ""
+        last_error = str(getattr(task, "last_error", None) or "").strip()
+
+        blocked_reason: str | None = None
+        if status == NegotiationTaskStatus.SENT.value:
+            blocked_reason = "initial_message_already_sent"
+        elif status not in {NegotiationTaskStatus.NEEDS_REVIEW.value, NegotiationTaskStatus.FAILED.value}:
+            blocked_reason = "initial_retry_not_allowed"
+        elif last_error.startswith("planner_"):
+            blocked_reason = "initial_retry_requires_manual_review"
+        elif not product_url:
+            blocked_reason = "initial_product_url_missing"
+        elif not planned_message:
+            blocked_reason = "initial_message_missing"
+
+        if blocked_reason:
+            return _retry_outcome_from_task(
+                task=task,
+                telegram_id=telegram_id,
+                product_url=product_url,
+                instruction=instruction,
+                planned_message=planned_message or None,
+                status=status,
+                last_error=blocked_reason,
+            )
+
+        await update_negotiation_task(
+            task_id=task_id,
+            status=NegotiationTaskStatus.RUNNING,
+            last_error=None,
+        )
+        try:
+            send_result = await self._send_one_planned_message(
+                telegram_id=telegram_id,
+                username=username,
+                product_url=product_url,
+                instruction=instruction,
+                planned_message=planned_message,
+            )
+        except Exception as exc:
+            retry_error = sanitize_error(exc) or exc.__class__.__name__
+            await update_negotiation_task(
+                task_id=task_id,
+                status=NegotiationTaskStatus.FAILED,
+                last_error=retry_error,
+            )
+            return _retry_outcome_from_task(
+                task=task,
+                telegram_id=telegram_id,
+                product_url=product_url,
+                instruction=instruction,
+                planned_message=planned_message,
+                status=NegotiationTaskStatus.FAILED.value,
+                last_error=retry_error,
+            )
+
+        retry_status, retry_error = _task_status_from_send_result(send_result)
+        await update_negotiation_task(
+            task_id=task_id,
+            status=retry_status,
+            supplier_chat_url=send_result.supplier_chat_url,
+            sent_message_zh=planned_message,
+            last_error=retry_error,
+        )
+        return _retry_outcome_from_task(
+            task=task,
+            telegram_id=telegram_id,
+            product_url=product_url,
+            instruction=instruction,
+            planned_message=planned_message,
+            status=retry_status.value,
+            last_error=retry_error,
+            send_result=send_result,
+        )
+
     async def _send_planned_messages(
         self,
         *,
@@ -226,25 +329,13 @@ class NegotiationFirstMessageService:
         for index, planned_message in enumerate(messages):
             if index > 0:
                 await asyncio.sleep(2)
-            sender = getattr(self._sender, "send_first_contact_message_for_url", None)
-            if callable(sender):
-                logger.info("[NEGOTIATE_1688_FIRST_CONTACT] selected_sender_path=first_contact_sender")
-                last_result = await sender(
-                    telegram_id=telegram_id,
-                    username=username,
-                    supplier_url=product_url,
-                    request_text=instruction,
-                    planned_message=planned_message,
-                )
-            else:
-                logger.info("[NEGOTIATE_1688_FIRST_CONTACT] selected_sender_path=generic_sender")
-                last_result = await self._sender.send_message_for_url(
-                    telegram_id=telegram_id,
-                    username=username,
-                    supplier_url=product_url,
-                    request_text=instruction,
-                    planned_message=planned_message,
-                )
+            last_result = await self._send_one_planned_message(
+                telegram_id=telegram_id,
+                username=username,
+                product_url=product_url,
+                instruction=instruction,
+                planned_message=planned_message,
+            )
             if not last_result.sent:
                 return last_result
 
@@ -255,6 +346,77 @@ class NegotiationFirstMessageService:
             blocked_reason="planner produced no message",
             next_step="Planner did not produce a supplier message.",
         )
+
+    async def _send_one_planned_message(
+        self,
+        *,
+        telegram_id: int,
+        username: str | None,
+        product_url: str,
+        instruction: str,
+        planned_message: str,
+    ) -> PreparedSupplierMessageResult:
+        sender = getattr(self._sender, "send_first_contact_message_for_url", None)
+        if callable(sender):
+            logger.info("[NEGOTIATE_1688_FIRST_CONTACT] selected_sender_path=first_contact_sender")
+            return await sender(
+                telegram_id=telegram_id,
+                username=username,
+                supplier_url=product_url,
+                request_text=instruction,
+                planned_message=planned_message,
+            )
+        logger.info("[NEGOTIATE_1688_FIRST_CONTACT] selected_sender_path=generic_sender")
+        return await self._sender.send_message_for_url(
+            telegram_id=telegram_id,
+            username=username,
+            supplier_url=product_url,
+            request_text=instruction,
+            planned_message=planned_message,
+        )
+
+
+def _retry_outcome_from_task(
+    *,
+    task: object,
+    telegram_id: int,
+    product_url: str,
+    instruction: str,
+    planned_message: str | None,
+    status: str,
+    last_error: str | None,
+    send_result: PreparedSupplierMessageResult | None = None,
+) -> NegotiationFirstMessageOutcome:
+    return NegotiationFirstMessageOutcome(
+        task_id=int(getattr(task, "task_id", 0) or 0),
+        telegram_user_id=telegram_id,
+        product_url=product_url,
+        supplier_chat_url=(
+            getattr(send_result, "supplier_chat_url", None)
+            if send_result is not None
+            else getattr(task, "supplier_chat_url", None)
+        ),
+        sent_message_ru=instruction,
+        sent_message_zh=planned_message,
+        status=status,
+        last_error=last_error,
+        message_strategy="retry_saved_first_contact",
+        duration_seconds=getattr(send_result, "duration_seconds", None),
+        user_data_dir=getattr(send_result, "user_data_dir", "") or "",
+        profile_dir_lock_files=tuple(getattr(send_result, "profile_dir_lock_files", ()) or ()),
+        matching_profile_process_count=int(getattr(send_result, "matching_profile_process_count", 0) or 0),
+        browser_profile_busy=bool(getattr(send_result, "browser_profile_busy", False)),
+        browser_start_reason=getattr(send_result, "browser_start_reason", None),
+        primary_startup_error=getattr(send_result, "primary_startup_error", None),
+        fallback_startup_error=getattr(send_result, "fallback_startup_error", None),
+        cleanup_attempted=bool(getattr(send_result, "cleanup_attempted", False)),
+        cleanup_killed_process_count=int(getattr(send_result, "cleanup_killed_process_count", 0) or 0),
+        cleanup_killed_process_ids=tuple(getattr(send_result, "cleanup_killed_process_ids", ()) or ()),
+    )
+
+
+def _status_value(value: object) -> str:
+    return str(getattr(value, "value", value) or "").strip()
 
 
 def _task_status_from_send_result(
