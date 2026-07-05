@@ -1,0 +1,212 @@
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+from app.bot import admin_logs
+from app.browser import hello_1688 as hello_module
+from app.browser import profile_1688_admin
+from app.browser.profile_1688_admin import BrowserProfileAdminStatus
+
+
+class FakeUser:
+    id = 42
+
+
+class FakeChat:
+    id = 42
+
+
+class FakeMessage:
+    from_user = FakeUser()
+    chat = FakeChat()
+
+    def __init__(self) -> None:
+        self.answers: list[str] = []
+
+    async def answer(self, text: str, **kwargs) -> None:
+        self.answers.append(text)
+
+
+class FakeAdminService:
+    def __init__(self, allowed: bool) -> None:
+        self.allowed = allowed
+
+    def is_admin(self, telegram_user_id: int | None) -> bool:
+        return self.allowed
+
+
+def _process(
+    process_id: int,
+    profile_dir: Path,
+    *,
+    suffix: str = "",
+) -> hello_module.BrowserProfileProcess:
+    return hello_module.BrowserProfileProcess(
+        process_id=process_id,
+        name="chrome.exe",
+        command_line=(
+            '"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" '
+            f'--user-data-dir="{profile_dir}{suffix}"'
+        ),
+    )
+
+
+def test_non_admin_cannot_use_browser_profile_commands(monkeypatch) -> None:
+    monkeypatch.setattr(admin_logs, "local_owner_log_service", FakeAdminService(False))
+    monkeypatch.setattr(
+        admin_logs,
+        "get_browser_profile_status_1688",
+        lambda _user_id: (_ for _ in ()).throw(AssertionError("status must not run")),
+    )
+    monkeypatch.setattr(
+        admin_logs,
+        "cleanup_browser_profile_1688",
+        lambda _user_id: (_ for _ in ()).throw(AssertionError("cleanup must not run")),
+    )
+
+    async def run() -> None:
+        status_message = FakeMessage()
+        cleanup_message = FakeMessage()
+        await admin_logs.browser_status_1688_handler(status_message)
+        await admin_logs.cleanup_1688_profile_handler(cleanup_message)
+        assert status_message.answers == [admin_logs.ADMIN_ONLY_TEXT]
+        assert cleanup_message.answers == [admin_logs.ADMIN_ONLY_TEXT]
+
+    asyncio.run(run())
+
+
+def test_admin_can_get_status_without_launching_browser(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(admin_logs, "local_owner_log_service", FakeAdminService(True))
+    status = BrowserProfileAdminStatus(
+        profile_root=str(tmp_path),
+        profile_dir=str(tmp_path / "client_42"),
+        profile_dir_exists=False,
+        lock_files=(),
+        matching_process_count=0,
+        matching_process_ids=(),
+        bot_would_consider_busy=False,
+    )
+    monkeypatch.setattr(admin_logs, "get_browser_profile_status_1688", lambda _user_id: status)
+    monkeypatch.setattr(
+        hello_module.uc,
+        "Chrome",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("browser must not launch")),
+    )
+
+    async def run() -> None:
+        message = FakeMessage()
+        await admin_logs.browser_status_1688_handler(message)
+        assert len(message.answers) == 1
+        assert "current user id: 42" in message.answers[0]
+        assert "admin allowed: yes" in message.answers[0]
+        assert "bot would consider profile busy: no" in message.answers[0]
+        assert admin_logs.NO_1688_ACTION_TEXT in message.answers[0]
+
+    asyncio.run(run())
+
+
+def test_process_matching_requires_exact_commercial_profile_dir(monkeypatch, tmp_path: Path) -> None:
+    profile_root = tmp_path / "browser_profiles_commercial"
+    profile_dir = profile_root / "client_42"
+    monkeypatch.setattr(profile_1688_admin, "browser_profile_root", lambda: profile_root)
+    monkeypatch.setattr(
+        hello_module,
+        "_browser_process_records",
+        lambda: (
+            _process(101, profile_dir),
+            _process(102, profile_dir, suffix="0"),
+            hello_module.BrowserProfileProcess(
+                process_id=103,
+                name="chrome.exe",
+                command_line=f'chrome.exe --note="{profile_dir}"',
+            ),
+        ),
+    )
+
+    status = profile_1688_admin.get_browser_profile_status_1688(42)
+
+    assert status.profile_dir == str(profile_dir.resolve(strict=False))
+    assert status.matching_process_count == 1
+    assert status.matching_process_ids == (101,)
+    assert status.bot_would_consider_busy is True
+
+
+def test_cleanup_does_not_target_unrelated_chrome(monkeypatch, tmp_path: Path) -> None:
+    profile_root = tmp_path / "browser_profiles_commercial"
+    profile_dir = profile_root / "client_42"
+    other_profile_dir = profile_root / "client_420"
+    stopped = False
+    targeted_ids: list[int] = []
+
+    def process_records():
+        records = [_process(202, other_profile_dir)]
+        if not stopped:
+            records.insert(0, _process(201, profile_dir))
+        return tuple(records)
+
+    def terminate(processes):
+        nonlocal stopped
+        targeted_ids.extend(process.process_id for process in processes)
+        stopped = True
+        return tuple(targeted_ids)
+
+    monkeypatch.setattr(profile_1688_admin, "browser_profile_root", lambda: profile_root)
+    monkeypatch.setattr(hello_module, "_browser_process_records", process_records)
+    monkeypatch.setattr(hello_module, "_terminate_browser_profile_processes", terminate)
+
+    result = profile_1688_admin.cleanup_browser_profile_1688(42)
+
+    assert result.matched_process_count == 1
+    assert result.killed_process_ids == (201,)
+    assert targeted_ids == [201]
+    assert result.final_busy is False
+
+
+def test_cleanup_keeps_lock_files_when_matching_process_remains(monkeypatch, tmp_path: Path) -> None:
+    profile_root = tmp_path / "browser_profiles_commercial"
+    profile_dir = profile_root / "client_42"
+    profile_dir.mkdir(parents=True)
+    lock_file = profile_dir / "SingletonLock"
+    lock_file.write_text("", encoding="utf-8")
+    matching_process = _process(301, profile_dir)
+    monkeypatch.setattr(profile_1688_admin, "browser_profile_root", lambda: profile_root)
+    monkeypatch.setattr(
+        hello_module,
+        "_browser_process_records",
+        lambda: (matching_process,),
+    )
+    monkeypatch.setattr(
+        hello_module,
+        "_terminate_browser_profile_processes",
+        lambda _processes: (),
+    )
+
+    result = profile_1688_admin.cleanup_browser_profile_1688(42)
+
+    assert lock_file.exists()
+    assert result.lock_files_removed == ()
+    assert result.errors == ("matching profile processes still running: 301",)
+    assert result.final_busy is True
+
+
+def test_lock_file_cleanup_is_safe_and_idempotent(monkeypatch, tmp_path: Path) -> None:
+    profile_root = tmp_path / "browser_profiles_commercial"
+    profile_dir = profile_root / "client_42"
+    profile_dir.mkdir(parents=True)
+    lock_file = profile_dir / "SingletonLock"
+    lock_file.write_text("", encoding="utf-8")
+    monkeypatch.setattr(profile_1688_admin, "browser_profile_root", lambda: profile_root)
+    monkeypatch.setattr(hello_module, "_browser_process_records", lambda: ())
+
+    first = profile_1688_admin.cleanup_browser_profile_1688(42)
+    second = profile_1688_admin.cleanup_browser_profile_1688(42)
+
+    assert first.matched_process_count == 0
+    assert first.lock_files_removed == (str(lock_file),)
+    assert first.errors == ()
+    assert first.final_busy is False
+    assert second.matched_process_count == 0
+    assert second.lock_files_removed == ()
+    assert second.errors == ()
+    assert second.final_busy is False

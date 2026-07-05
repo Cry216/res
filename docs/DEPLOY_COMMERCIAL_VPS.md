@@ -67,6 +67,7 @@ Telegram setup checks:
 - [ ] Put the real token only in `.env` on the VPS.
 - [ ] Restrict file access to the Windows account running the bot.
 - [ ] Confirm no other process is polling with the same token.
+- [ ] Set `ADMIN_TELEGRAM_IDS` to the comma-separated Telegram user IDs allowed to run admin diagnostics and cleanup.
 
 Never commit `.env`, `commercial_app.db`, or a browser profile.
 
@@ -153,6 +154,13 @@ Successful startup prints the configured runtime paths and these Telegram marker
 - `[TELEGRAM] polling_starting=true`
 
 Confirm only one `run_bot.py` process is active. From an authorized Telegram chat, use `/ping` to verify the bot responds. Do not use a send command as a health check.
+
+For a stuck commercial 1688 profile, an ID listed in `ADMIN_TELEGRAM_IDS` can run:
+
+- `/browser_status_1688` to inspect the current user's `browser_profiles_commercial\client_<telegram_user_id>` path, lock files, matching process IDs, and busy state without opening Chrome.
+- `/cleanup_1688_profile` to stop only Chrome-family processes whose exact `--user-data-dir` is that current user's commercial profile, then remove stale profile lock files and report the final busy state.
+
+Run `/browser_status_1688` again after cleanup. These commands do not open 1688 and do not type or send messages. Cleanup does not target unrelated Chrome processes or another user's profile.
 
 Never run `/send_1688_reply` unless the user explicitly approves.
 

@@ -1,12 +1,21 @@
 from __future__ import annotations
 
+import asyncio
+
 from aiogram import Router
 from aiogram.filters import Command
 from aiogram.types import Message
 
+from app.browser.profile_1688_admin import (
+    cleanup_browser_profile_1688,
+    get_browser_profile_status_1688,
+)
 from app.services.local_owner_log_service import local_owner_log_service
 
 router = Router()
+
+ADMIN_ONLY_TEXT = "Access denied: admin only."
+NO_1688_ACTION_TEXT = "No browser was opened. No message was sent."
 
 
 @router.message(Command("admin_my_id"))
@@ -82,6 +91,85 @@ async def admin_export_supplier_chats_handler(message: Message) -> None:
     await message.answer(f"Supplier conversations exported locally:\n{path}")
 
 
+@router.message(Command("browser_status_1688"))
+async def browser_status_1688_handler(message: Message) -> None:
+    telegram_user_id = _telegram_id_from_message(message)
+    is_admin = _is_admin(message)
+    if not is_admin:
+        await message.answer(ADMIN_ONLY_TEXT)
+        return
+
+    try:
+        status = await asyncio.to_thread(get_browser_profile_status_1688, telegram_user_id)
+    except Exception as exc:
+        await message.answer(
+            "1688 browser profile status failed.\n"
+            f"- current user id: {telegram_user_id}\n"
+            "- admin allowed: yes\n"
+            f"- error: {type(exc).__name__}: {exc}\n"
+            f"{NO_1688_ACTION_TEXT}"
+        )
+        return
+
+    process_ids = (
+        ", ".join(str(process_id) for process_id in status.matching_process_ids[:10])
+        or "none"
+    )
+    lock_files = "\n".join(f"  - {path}" for path in status.lock_files) or "  - none"
+    await message.answer(
+        "1688 browser profile status:\n"
+        f"- current user id: {telegram_user_id}\n"
+        "- admin allowed: yes\n"
+        f"- profile root: {status.profile_root}\n"
+        f"- profile dir: {status.profile_dir}\n"
+        f"- profile dir exists: {_yes_no(status.profile_dir_exists)}\n"
+        f"- lock files exist: {_yes_no(bool(status.lock_files))}\n"
+        f"- lock files:\n{lock_files}\n"
+        f"- matching Chrome process count: {status.matching_process_count}\n"
+        f"- matching process IDs: {process_ids}\n"
+        f"- bot would consider profile busy: {_yes_no(status.bot_would_consider_busy)}\n"
+        f"{NO_1688_ACTION_TEXT}"
+    )
+
+
+@router.message(Command("cleanup_1688_profile"))
+async def cleanup_1688_profile_handler(message: Message) -> None:
+    telegram_user_id = _telegram_id_from_message(message)
+    if not _is_admin(message):
+        await message.answer(ADMIN_ONLY_TEXT)
+        return
+
+    try:
+        result = await asyncio.to_thread(cleanup_browser_profile_1688, telegram_user_id)
+    except Exception as exc:
+        await message.answer(
+            "1688 browser profile cleanup failed.\n"
+            f"- error: {type(exc).__name__}: {exc}\n"
+            f"{NO_1688_ACTION_TEXT}"
+        )
+        return
+
+    killed_process_ids = (
+        ", ".join(str(process_id) for process_id in result.killed_process_ids)
+        or "none"
+    )
+    removed_lock_files = (
+        "\n".join(f"  - {path}" for path in result.lock_files_removed)
+        or "  - none"
+    )
+    errors = "\n".join(f"  - {error}" for error in result.errors) or "  - none"
+    await message.answer(
+        "1688 browser profile cleanup:\n"
+        f"- profile dir: {result.profile_dir}\n"
+        f"- matched process count: {result.matched_process_count}\n"
+        f"- killed process IDs: {killed_process_ids}\n"
+        f"- lock files removed:\n{removed_lock_files}\n"
+        f"- errors:\n{errors}\n"
+        f"- final busy status: {_yes_no(result.final_busy)}\n"
+        f"{NO_1688_ACTION_TEXT}"
+    )
+
+
 def _is_admin(message: Message) -> bool:
     return local_owner_log_service.is_admin(_telegram_id_from_message(message))
 
@@ -90,3 +178,7 @@ def _telegram_id_from_message(message: Message) -> int:
     if message.from_user:
         return message.from_user.id
     return message.chat.id
+
+
+def _yes_no(value: bool) -> str:
+    return "yes" if value else "no"
