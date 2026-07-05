@@ -40,3 +40,4 @@ commercial_app.db-*
 data_commercial/*.db
 data_commercial/*.db-*
 exports_commercial/
+backups/
