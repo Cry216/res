@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 from copy import deepcopy
 from types import SimpleNamespace
+from typing import Any
 
 from app.bot.negotiation_1688 import (
     format_check_1688_reply_result,
     format_pending_1688_reply_result,
 )
-from app.services.check_1688_reply_service import Check1688ReplyOutcome
+from app.browser.controller_1688 import BrowserChatMessageCandidate, BrowserChatReadResult
+from app.services import check_1688_reply_service as check_reply_module
+from app.services.check_1688_reply_service import Check1688ReplyOutcome, Check1688ReplyService
+from app.services.negotiation_reply_analyzer import NegotiationReplyAnalysis
 
 
 EXACT_SUPPLIER_REPLY = (
@@ -169,6 +174,158 @@ def test_pending_reply_rebuilds_stale_saved_deal_brief_without_writes() -> None:
     _assert_rebuilt_exact_reply_brief(text)
     assert task.__dict__ == before
     assert "Браузер не открывался. Сообщение поставщику не отправлялось." in text
+
+
+def test_fresh_reply_found_uses_same_contradiction_safe_deal_brief(monkeypatch) -> None:
+    exact_draft = (
+        "您好，请确认当前数量对应的单价；请确认这次报价和交期对应的采购数量；"
+        "请确认是否可以直接发货到哈萨克斯坦。谢谢。"
+    )
+    task = SimpleNamespace(
+        task_id=2,
+        telegram_user_id=42,
+        product_url="https://detail.1688.com/offer/789.html",
+        supplier_url="https://detail.1688.com/offer/789.html",
+        supplier_chat_url=(
+            "https://air.1688.com/app/ocms-fusion-components-1688/def_cbu_web_im/"
+            "?offerId=789&touid=cnalichnSupplierX"
+        ),
+        sent_message_zh="您好，请提供单价、数量、包装、重量、发货时间和运费。",
+        conditions=(
+            "unit price; quantity for calculation; direct shipping to Kazakhstan; "
+            "weight; carton dimensions; pieces per carton; dispatch time; shipping cost"
+        ),
+        negotiation_memory_json={"unit_weight": "0.8 kg"},
+        last_check_result_json={},
+        last_supplier_messages_json=[],
+        pending_suggested_reply_json=None,
+    )
+    supplier_message = BrowserChatMessageCandidate(
+        text=EXACT_SUPPLIER_REPLY,
+        sender_guess="supplier",
+        sender_reason="test",
+        candidate_zone="central_chat",
+    )
+    read_result = BrowserChatReadResult(
+        success=True,
+        messages=[supplier_message],
+        latest_supplier_messages=[supplier_message],
+        browser_started=True,
+        chat_opened=True,
+        supplier_chat_url=task.supplier_chat_url,
+        pages_count=1,
+        frames_count=1,
+        supplier_messages_count=1,
+        raw_url_loaded=True,
+        navigation_started=True,
+        current_url_raw_for_validation=task.supplier_chat_url,
+        current_url_raw_host="air.1688.com",
+        current_url_raw_path="/app/ocms-fusion-components-1688/def_cbu_web_im/",
+        strict_chat_url_valid=True,
+        chat_iframe_found=True,
+        chat_ui_ready=True,
+        conversation_present=True,
+        current_contact_selected=True,
+        active_contact_text="Supplier 2",
+        chat_history_loaded=True,
+        central_message_area_found=True,
+        final_readiness_reason="ready",
+    )
+
+    class ReadOnlyBrowser:
+        async def read_chat_messages(self, **_: Any) -> BrowserChatReadResult:
+            return read_result
+
+        async def close_browser(self, *, telegram_user_id: int) -> bool:
+            return True
+
+        async def send_message(self, **_: Any) -> None:
+            raise AssertionError("reply check must never send messages")
+
+        async def fill_message_draft(self, **_: Any) -> None:
+            raise AssertionError("reply check must never type into the composer")
+
+    class Translation:
+        async def translate_supplier_message_async(self, text: str) -> SimpleNamespace:
+            assert text == EXACT_SUPPLIER_REPLY
+            return SimpleNamespace(translated_text="Пока нет данных")
+
+    class ContradictoryAnalyzer:
+        async def analyze(self, **_: Any) -> NegotiationReplyAnalysis:
+            return NegotiationReplyAnalysis(
+                supplier_reply_summary_ru=STALE_SUMMARY,
+                extracted_facts={
+                    "price": None,
+                    "currency": None,
+                    "moq": None,
+                    "discount": None,
+                    "packaging": "30×20×12 cm, 40 pairs",
+                    "weight": "0.8 kg",
+                    "photos": None,
+                    "shipping": "system-calculated at checkout",
+                    "production_time": "today",
+                },
+                missing_info=["shipping", "weight"],
+                risk_notes=[],
+                deal_score=50,
+                confidence=0.8,
+                decision="CONTINUE_NEGOTIATION",
+                reasoning_summary="stale analyzer reasoning",
+                recommended_next_step_ru=STALE_RECOMMENDATION,
+                chinese_draft_reply=exact_draft,
+            )
+
+    async def run() -> tuple[
+        Check1688ReplyOutcome,
+        str,
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+    ]:
+        async def fake_get(*, task_id: int) -> SimpleNamespace:
+            assert task_id == 2
+            return task
+
+        saved_checks: list[dict[str, Any]] = []
+        saved_pending: list[dict[str, Any]] = []
+
+        async def save_check(**kwargs: Any) -> bool:
+            saved_checks.append(kwargs)
+            return True
+
+        async def save_pending(**kwargs: Any) -> dict[str, Any]:
+            saved_pending.append(kwargs)
+            return {"suggested_reply_text": kwargs["suggested_reply_text"], "sent": False}
+
+        monkeypatch.setattr(check_reply_module, "get_negotiation_task", fake_get)
+        service = Check1688ReplyService(
+            browser_controller=ReadOnlyBrowser(),
+            analyzer=ContradictoryAnalyzer(),
+            translation_service=Translation(),
+            check_context_saver=save_check,
+            suggested_reply_saver=save_pending,
+            audit_writer=lambda payload: None,
+        )
+        outcome = await service.check_reply(task_id=2, telegram_user_id=42)
+        return outcome, format_check_1688_reply_result(outcome), saved_checks, saved_pending
+
+    outcome, text, saved_checks, saved_pending = asyncio.run(run())
+
+    assert outcome.final_result == "reply_found"
+    assert outcome.missing_fields == ("unit_price", "quantity_context", "direct_kazakhstan_shipping")
+    assert outcome.suggested_reply_zh == exact_draft
+    _assert_rebuilt_exact_reply_brief(text)
+    recommendation = _section(text, "Рекомендуемое действие:", "Черновик на русском:")
+    for unresolved in (
+        "точную цену за единицу",
+        "количество товара для расчёта",
+        "возможность прямой отправки в Казахстан",
+    ):
+        assert unresolved in recommendation
+    assert len(saved_checks) == 1
+    assert len(saved_pending) == 1
+    assert saved_pending[0]["suggested_reply_text"] == exact_draft
+    assert saved_checks[0]["check_result"]["supplier_reply_summary_ru"] == outcome.summary_ru
+    assert saved_checks[0]["check_result"]["recommended_next_step_ru"] == outcome.recommended_next_step_ru
 
 
 def test_no_new_reply_shows_same_rebuilt_saved_deal_brief_without_writes() -> None:

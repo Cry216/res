@@ -196,6 +196,43 @@ def _format_carton_quantity_ru(value: object) -> str:
     return text
 
 
+def build_fresh_deal_brief_view(
+    *,
+    task_id: int,
+    supplier_reply_text: object,
+    negotiation_memory: NegotiationMemory | Mapping[str, Any] | str | None,
+    translation_ru: object,
+    summary_ru: object,
+    analysis_facts: Mapping[str, object] | None,
+    missing_fields: Sequence[str],
+    risk_notes: Sequence[str],
+    reasoning_summary: object,
+    suggested_reply_zh: object,
+    read_only_note: str | None = None,
+) -> SavedDealBriefView:
+    """Build a fresh reply brief through the same contradiction-safe read model as saved replies."""
+
+    supplier_text = str(supplier_reply_text or "").strip()
+    extracted_memory = extract_negotiation_memory(
+        [{"text": supplier_text, "source": "supplier_message"}] if supplier_text else []
+    )
+    memory = merge_negotiation_memory(extracted_memory, negotiation_memory)
+    view, _ = _build_contradiction_safe_deal_brief_view(
+        task_id=task_id,
+        supplier_texts=(supplier_text,) if supplier_text else (),
+        memory=memory,
+        translation_ru=translation_ru,
+        summary_ru=summary_ru,
+        analysis_facts=analysis_facts,
+        fallback_missing_fields=missing_fields,
+        risk_notes=risk_notes,
+        reasoning_summary=reasoning_summary,
+        suggested_reply_zh=suggested_reply_zh,
+        read_only_note=read_only_note,
+    )
+    return view
+
+
 def build_saved_deal_brief_view(
     *,
     task_id: int,
@@ -228,54 +265,25 @@ def build_saved_deal_brief_view(
         memory,
         parse_negotiation_memory(_mapping(saved_memory_context.get("known_facts"))),
     )
-    memory_context = negotiation_memory_prompt_context(memory)
-    known_facts = dict(_mapping(memory_context.get("known_facts")))
-
-    plan = plan_missing_negotiation_fields(memory)
-    missing_fields = plan.missing_fields
-    if not known_facts and not _memory_has_fact(memory):
-        missing_fields = tuple(_strings(check_context.get("negotiation_memory_missing_fields")))
-
-    unresolved_fields = tuple(question.field for question in plan.questions) or missing_fields
-    explanation = _build_draft_meaning_ru(unresolved_fields)
-    risk_notes = tuple(_strings(check_context.get("risk_notes")))
-    supplier_reply_text = "\n".join(supplier_texts)
-    deterministic_summary_ru = build_deterministic_supplier_meaning_ru(supplier_reply_text)
-    translation_ru = prefer_deterministic_supplier_meaning_ru(
-        supplier_reply_text,
-        check_context.get("translation_ru"),
-    )
     suggested_reply_zh = _optional_text(
         pending_payload.get("suggested_reply_text")
         or check_context.get("chinese_draft_reply")
         or check_context.get("chinese_draft_from_check")
     )
-    if suggested_reply_zh and disallowed_suggested_reply_fields(
-        suggested_reply_zh,
-        memory=memory,
-        plan=plan,
-    ):
-        suggested_reply_zh = build_safe_missing_fields_draft(plan)
 
     if not supplier_texts and not _memory_has_fact(memory):
         return None
 
-    rebuilt = SavedDealBriefView(
+    rebuilt, plan = _build_contradiction_safe_deal_brief_view(
         task_id=task_id,
-        translation_ru=_optional_text(translation_ru),
-        summary_ru=_optional_text(
-            deterministic_summary_ru
-            or check_context.get("supplier_reply_summary_ru")
-            or check_context.get("ai_summary")
-        ),
-        known_facts=known_facts,
-        analysis_facts=dict(_mapping(check_context.get("extracted_facts"))),
-        missing_fields=missing_fields,
-        risk_notes=risk_notes,
-        recommended_next_step_ru=_build_recommended_next_step_ru(unresolved_fields),
-        reasoning_summary=_optional_text(check_context.get("reasoning_summary")),
-        draft_explanation_fields=unresolved_fields,
-        draft_explanation_ru=explanation,
+        supplier_texts=supplier_texts,
+        memory=memory,
+        translation_ru=check_context.get("translation_ru"),
+        summary_ru=check_context.get("supplier_reply_summary_ru") or check_context.get("ai_summary"),
+        analysis_facts=_mapping(check_context.get("extracted_facts")),
+        fallback_missing_fields=_strings(check_context.get("negotiation_memory_missing_fields")),
+        risk_notes=_strings(check_context.get("risk_notes")),
+        reasoning_summary=check_context.get("reasoning_summary"),
         suggested_reply_zh=suggested_reply_zh,
         read_only_note=read_only_note,
     )
@@ -294,6 +302,59 @@ def build_saved_deal_brief_view(
     ):
         return saved
     return rebuilt
+
+
+def _build_contradiction_safe_deal_brief_view(
+    *,
+    task_id: int,
+    supplier_texts: Sequence[str],
+    memory: NegotiationMemory,
+    translation_ru: object,
+    summary_ru: object,
+    analysis_facts: Mapping[str, object] | None,
+    fallback_missing_fields: Sequence[str],
+    risk_notes: Sequence[str],
+    reasoning_summary: object,
+    suggested_reply_zh: object,
+    read_only_note: str | None,
+) -> tuple[SavedDealBriefView, NegotiationMemoryPlan]:
+    memory_context = negotiation_memory_prompt_context(memory)
+    known_facts = dict(_mapping(memory_context.get("known_facts")))
+    plan = plan_missing_negotiation_fields(memory)
+    missing_fields = plan.missing_fields
+    if not known_facts and not _memory_has_fact(memory):
+        missing_fields = tuple(_strings(fallback_missing_fields))
+
+    unresolved_fields = tuple(question.field for question in plan.questions) or missing_fields
+    supplier_reply_text = "\n".join(supplier_texts)
+    safe_draft = _optional_text(suggested_reply_zh)
+    if safe_draft and disallowed_suggested_reply_fields(
+        safe_draft,
+        memory=memory,
+        plan=plan,
+    ):
+        safe_draft = build_safe_missing_fields_draft(plan)
+
+    deterministic_summary_ru = build_deterministic_supplier_meaning_ru(supplier_reply_text)
+    safe_translation_ru = prefer_deterministic_supplier_meaning_ru(supplier_reply_text, translation_ru)
+    return (
+        SavedDealBriefView(
+            task_id=task_id,
+            translation_ru=_optional_text(safe_translation_ru),
+            summary_ru=_optional_text(deterministic_summary_ru or summary_ru),
+            known_facts=known_facts,
+            analysis_facts=dict(_mapping(analysis_facts)),
+            missing_fields=missing_fields,
+            risk_notes=tuple(_strings(risk_notes)),
+            recommended_next_step_ru=_build_recommended_next_step_ru(unresolved_fields),
+            reasoning_summary=_optional_text(reasoning_summary),
+            draft_explanation_fields=unresolved_fields,
+            draft_explanation_ru=_build_draft_meaning_ru(unresolved_fields),
+            suggested_reply_zh=safe_draft,
+            read_only_note=read_only_note,
+        ),
+        plan,
+    )
 
 
 def _saved_supplier_reply_texts(

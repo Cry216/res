@@ -34,7 +34,7 @@ from app.services.negotiation_memory_service import (
     plan_missing_negotiation_fields,
 )
 from app.services.negotiation_deal_brief_service import (
-    build_missing_fields_draft_meaning_ru,
+    build_fresh_deal_brief_view,
     classify_supplier_reply_quality,
     prefer_deterministic_supplier_meaning_ru,
     risk_notes_for_reply_quality,
@@ -764,10 +764,31 @@ class Check1688ReplyService:
             if memory_fallback_used:
                 suggested_reply_status = "memory_fallback"
                 suggested_reply_failed = False
-            summary_ru = analysis.supplier_reply_summary_ru if analysis is not None else ""
-            suggested_reply_zh = analysis.chinese_draft_reply if analysis is not None else ""
-            draft_explanation_fields = tuple(question.field for question in memory_plan.questions)
-            draft_explanation_ru = build_missing_fields_draft_meaning_ru(memory_plan)
+            fresh_deal_brief = build_fresh_deal_brief_view(
+                task_id=task_id,
+                supplier_reply_text=supplier_reply_text,
+                negotiation_memory=negotiation_memory,
+                translation_ru=translation_ru,
+                summary_ru=analysis.supplier_reply_summary_ru if analysis is not None else None,
+                analysis_facts=analysis.extracted_facts if analysis is not None else None,
+                missing_fields=memory_plan.missing_fields,
+                risk_notes=analysis.risk_notes if analysis is not None else quality_risk_notes,
+                reasoning_summary=analysis.reasoning_summary if analysis is not None else None,
+                suggested_reply_zh=analysis.chinese_draft_reply if analysis is not None else None,
+            )
+            summary_ru = fresh_deal_brief.summary_ru or ""
+            suggested_reply_zh = fresh_deal_brief.suggested_reply_zh or ""
+            draft_explanation_fields = fresh_deal_brief.draft_explanation_fields
+            draft_explanation_ru = fresh_deal_brief.draft_explanation_ru
+            if analysis is not None:
+                analysis = replace(
+                    analysis,
+                    supplier_reply_summary_ru=summary_ru,
+                    recommended_next_step_ru=(
+                        fresh_deal_brief.recommended_next_step_ru or analysis.recommended_next_step_ru
+                    ),
+                    chinese_draft_reply=suggested_reply_zh,
+                )
             audit.update(
                 {
                     "translation_status": translation_status,
@@ -846,16 +867,12 @@ class Check1688ReplyService:
                 suggested_reply_saved=suggested_reply_saved,
                 browser_started=bool(getattr(read_result, "browser_started", False)),
                 force_reanalyze=force_reanalyze,
-                known_facts=dict(memory_context.get("known_facts", {})),
-                analysis_facts=dict(analysis.extracted_facts) if analysis is not None else {},
-                missing_fields=tuple(memory_plan.missing_fields),
-                risk_notes=(
-                    tuple(analysis.risk_notes)
-                    if analysis is not None
-                    else quality_risk_notes
-                ),
-                recommended_next_step_ru=(analysis.recommended_next_step_ru if analysis is not None else None),
-                reasoning_summary=analysis.reasoning_summary if analysis is not None else None,
+                known_facts=fresh_deal_brief.known_facts,
+                analysis_facts=fresh_deal_brief.analysis_facts,
+                missing_fields=fresh_deal_brief.missing_fields,
+                risk_notes=fresh_deal_brief.risk_notes,
+                recommended_next_step_ru=fresh_deal_brief.recommended_next_step_ru,
+                reasoning_summary=fresh_deal_brief.reasoning_summary,
                 draft_explanation_fields=draft_explanation_fields,
                 draft_explanation_ru=draft_explanation_ru,
                 supplier_reply_quality=supplier_reply_quality,

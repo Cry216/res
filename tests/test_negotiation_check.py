@@ -919,7 +919,7 @@ def test_latest_supplier_selection_uses_real_central_bubble_not_live_ui_text() -
 
     latest = _latest_supplier_messages_after_own(messages, last_sent_message_zh=None)
 
-    assert _chat_reader_candidate_rejection_reason(messages[0]) == "left_contact_list"
+    assert _chat_reader_candidate_rejection_reason(messages[0]) == "left_sidebar"
     assert _chat_reader_candidate_rejection_reason(central_reply) is None
     assert [message.text for message in latest] == [real_reply]
 

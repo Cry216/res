@@ -1768,6 +1768,38 @@ CHAT_READER_MESSAGE_SCAN_JS = r"""
     return lines.join('\n');
   }
 
+  function messageBodyForRow(row, panelRect, composerRect) {
+    const selectors = [
+      '.editBox',
+      '.FastTextView',
+      '.message-content',
+      '.msg-content',
+      '.message-text',
+      '.msg-text',
+      '.text-content',
+      '.content'
+    ].join(',');
+    const systemFooterRe = /^(?:\u667a\u80fd\u5ba2\u6237\u4e13\u5458|\u667a\u80fd\u5ba2\u670d|\u5ba2\u670d\u52a9\u624b)$/i;
+    const metadataRe = /(nick|nickname|sender-name|user-name|timestamp|time-label|unread|read-status|system-footer|service-footer|product-card|recommendation-card)/i;
+    let best = null;
+    const candidates = Array.from(row.querySelectorAll ? row.querySelectorAll(selectors) : []).slice(0, 200);
+    for (const el of candidates) {
+      if (!visible(el)) continue;
+      const text = textForElement(el);
+      if (!text || systemFooterRe.test(text)) continue;
+      const rect = rectPayload(el);
+      if (!rectInside(rect, panelRect) || rectOverlaps(rect, composerRect)) continue;
+      if (rect.width < 4 || rect.height < 4 || rect.width > panelRect.width * 0.88 || rect.height > 240) continue;
+      const marker = `${String(el.className || '')} ${String(el.id || '')} ${attr(el, 'role')}`;
+      if (metadataRe.test(marker)) continue;
+      const preferred = /(editBox|FastTextView|message-content|msg-content|message-text|msg-text|text-content)/i.test(marker);
+      const childBodyCount = el.querySelectorAll ? el.querySelectorAll(selectors).length : 0;
+      const score = (preferred ? 1000000 : 0) - childBodyCount * 100000 + Math.min(500, text.length) * 100 - (rect.width * rect.height);
+      if (!best || score > best.score) best = {el, rect, text, score};
+    }
+    return best;
+  }
+
   function bubbleForRow(row, panelRect, composerRect) {
     const bubbleRe = /(bubble|message-content|msg-content|message-text|msg-text|text-content|content|message-item-line|im-message|ww-message)/i;
     const timestampRe = /^(?:(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\s+)?\d{1,2}:\d{2}(?::\d{2})?$/;
@@ -1823,19 +1855,21 @@ CHAT_READER_MESSAGE_SCAN_JS = r"""
       if (!row || !visible(row)) continue;
       const rowRect = rectPayload(row);
       const rawText = String(('innerText' in row ? row.innerText : '') || row.textContent || '');
-      const text = visibleRowText(row, panelRect, composerRect);
+      const body = messageBodyForRow(row, panelRect, composerRect);
+      const text = body ? body.text : visibleRowText(row, panelRect, composerRect);
       if (!text || text.length > 2000) continue;
-      const bubble = bubbleForRow(row, panelRect, composerRect);
+      const bubble = body || bubbleForRow(row, panelRect, composerRect);
       const direction = directionFromGeometry(bubble.rect, rowRect, panelRect);
-      const selector = selectorPath(row);
+      const contentElement = body ? body.el : row;
+      const selector = selectorPath(contentElement);
       rows.push({
         text,
         raw_text: rawText.slice(0, 3000),
-        tagName: row.tagName ? row.tagName.toLowerCase() : '',
-        className: String(row.className || ''),
-        id: String(row.id || ''),
-        role: attr(row, 'role'),
-        ancestor_class_names: ancestorClassNames(row),
+        tagName: contentElement.tagName ? contentElement.tagName.toLowerCase() : '',
+        className: String(contentElement.className || ''),
+        id: String(contentElement.id || ''),
+        role: attr(contentElement, 'role'),
+        ancestor_class_names: ancestorClassNames(contentElement),
         sender_guess: direction.guess,
         sender_reason: direction.reason,
         timestamp: '',
@@ -1881,6 +1915,10 @@ CHAT_READER_MESSAGE_SCAN_JS = r"""
     const className = String(el.className || '');
     const centralPanel = centralPanelFor(el, composerRect) || pageCentralPanel;
     const centralPanelRect = centralPanel ? rectPayload(centralPanel) : pageCentralPanelRect;
+    const cleanChildBody = /\u667a\u80fd\u5ba2\u6237\u4e13\u5458|\u667a\u80fd\u5ba2\u670d|\u5ba2\u670d\u52a9\u624b/i.test(text)
+      ? messageBodyForRow(el, centralPanelRect, composerRect)
+      : null;
+    if (cleanChildBody && cleanChildBody.text !== text) continue;
     const insideCentralPanel = rectInside(rect, centralPanelRect);
     const zone = candidateZone(el, rect, insideCentralPanel, centralPanelRect, composerRect);
     if (!looksInsideConversation(el, rect, text, zone, composerRect)) continue;
@@ -3693,6 +3731,14 @@ def _consume_raw_chat_candidates(
         for cleaned_candidate in cleaned_candidates:
             reject_reason = _chat_reader_candidate_rejection_reason(cleaned_candidate)
             if reject_reason:
+                if reject_reason == "own_message":
+                    candidates.append(
+                        replace(
+                            cleaned_candidate,
+                            sender_guess="user",
+                            sender_reason=(cleaned_candidate.sender_reason + "|own_message_context").strip("|"),
+                        )
+                    )
                 if reject_reason != "message_metadata":
                     translation_fallback_blocked = True
                 _record_rejected_chat_candidate(
@@ -3866,6 +3912,17 @@ def clean_chat_message_candidate_lines(
             line = stripped_line
             line_candidate = replace(line_candidate, text=line)
 
+        stripped_line, system_footer = _strip_system_footer_tail(line)
+        if system_footer:
+            ignored.append(
+                (
+                    replace(line_candidate, text=system_footer),
+                    "system_footer",
+                )
+            )
+            line = stripped_line
+            line_candidate = replace(line_candidate, text=line)
+
         reject_reason = _chat_reader_line_rejection_reason(
             line,
             metadata_names=metadata_names,
@@ -3890,6 +3947,14 @@ def _chat_reader_line_rejection_reason(
         return "feedback_rating_marker"
     if _chat_reader_history_load_more_marker(line):
         return "history_load_more_marker"
+    if _chat_reader_system_footer_marker(line):
+        return "system_footer"
+    if _chat_reader_unread_marker(line):
+        return "unread_marker"
+    if _chat_reader_supplier_name_only_marker(line):
+        return "supplier_name_only"
+    if _chat_reader_product_ui_text_marker(line):
+        return "ui_text_marker"
     if _chat_reader_message_metadata_marker(line, metadata_names=metadata_names):
         return "message_metadata"
     return None
@@ -3921,8 +3986,10 @@ def _should_keep_browser_translation_fallback(
     reject_reason = _chat_reader_candidate_rejection_reason(candidate)
     if reject_reason is None:
         return True
+    ui_marker = _chat_reader_ui_text_marker(text.lower())
     return (
-        reject_reason == "ui_text_marker:\u043e\u0442\u043f\u0440\u0430\u0432\u0438\u0442\u044c"
+        reject_reason == "ui_text_marker"
+        and ui_marker == "\u043e\u0442\u043f\u0440\u0430\u0432\u0438\u0442\u044c"
         and _normalize_message_for_match(text)
         != _normalize_message_for_match("\u043e\u0442\u043f\u0440\u0430\u0432\u0438\u0442\u044c")
     )
@@ -3948,7 +4015,7 @@ def _correct_chat_candidate_zone(candidate: BrowserChatMessageCandidate) -> Brow
 
 def _infer_unknown_chat_candidate_sender(candidate: BrowserChatMessageCandidate) -> BrowserChatMessageCandidate:
     geometry = _chat_candidate_sender_from_geometry(candidate)
-    if geometry is not None and (candidate.sender_guess == "unknown" or candidate.candidate_source == "central_row"):
+    if geometry is not None and candidate.sender_guess == "unknown":
         return replace(candidate, sender_guess=geometry[0], sender_reason=geometry[1])
     if candidate.sender_guess != "unknown":
         return candidate
@@ -4139,6 +4206,24 @@ CHAT_READER_READ_STATUS_MARKERS = {
     "\u0434\u043e\u0441\u0442\u0430\u0432\u043b\u0435\u043d\u043e",
 }
 
+CHAT_READER_UNREAD_MARKERS = {
+    "\u672a\u8bfb",
+    "unread",
+    "\u043d\u0435\u043f\u0440\u043e\u0447\u0438\u0442\u0430\u043d\u043d\u043e\u0435",
+    "\u043d\u0435 \u043f\u0440\u043e\u0447\u0438\u0442\u0430\u043d\u043e",
+}
+
+CHAT_READER_SYSTEM_FOOTER_MARKERS = {
+    "\u667a\u80fd\u5ba2\u6237\u4e13\u5458",
+    "\u667a\u80fd\u5ba2\u670d",
+    "\u5ba2\u670d\u52a9\u624b",
+}
+
+CHAT_READER_PRODUCT_UI_EXACT_MARKERS = {
+    "7\u5929\u65e0\u7406\u7531",
+    "\u5148\u91c7\u540e\u4ed8",
+}
+
 CHAT_READER_SHORT_SUPPLIER_REPLIES = {
     "\u5728\u7684\u4eb2",
     "\u5728\u7684",
@@ -4165,12 +4250,27 @@ def _chat_reader_candidate_rejection_reason(candidate: BrowserChatMessageCandida
     text_lower = text.lower()
     zone = _coerce_candidate_zone(candidate.candidate_zone)
 
+    if _chat_reader_own_message_marker(candidate, marker_lower):
+        return "own_message"
+    if _chat_reader_system_footer_marker(text):
+        return "system_footer"
+    if zone == "right_ai_panel" or _contains_any_lower(
+        marker_lower,
+        ("right-column", "rightoperate", "right-operate", "ai-panel", "aibuy", "smart-finding"),
+    ):
+        return "right_ai"
+    if zone == "left_contact_list" and _candidate_is_visibly_inside_left_sidebar(candidate):
+        return "left_sidebar"
+    if zone == "header":
+        return "message_metadata"
+    if _chat_reader_product_recommendation_marker(marker_lower) or candidate.message_type == "product_card":
+        return "product_recommendation_card"
+    if _chat_reader_product_panel_marker(marker_lower):
+        return "product_panel"
     if _contains_any_lower(marker_lower, ("maxlength-current", "maxlength-total")):
         return "message_metadata"
     if candidate.is_displayed is False:
         return "not_displayed"
-    if candidate.message_type == "product_card":
-        return "product_card"
     if candidate.message_type == "system":
         return "system_message"
     if _contains_any_lower(marker_lower, CHAT_READER_EMPTY_STATE_CONTAINER_MARKERS):
@@ -4179,32 +4279,34 @@ def _chat_reader_candidate_rejection_reason(candidate: BrowserChatMessageCandida
         return "feedback_rating_marker"
     if _chat_reader_history_load_more_marker(text):
         return "history_load_more_marker"
+    if _chat_reader_unread_marker(text):
+        return "unread_marker"
+    if _chat_reader_supplier_name_only_marker(text):
+        return "supplier_name_only"
     if _chat_reader_message_metadata_marker(text, metadata_names=set()):
         return "message_metadata"
+    if _chat_reader_product_ui_text_marker(text) or _chat_reader_isolated_ui_value(candidate, marker_lower):
+        return "ui_text_marker"
     ui_marker = _chat_reader_ui_text_marker(text_lower)
     if ui_marker:
-        return f"ui_text_marker:{ui_marker}"
+        return "ui_text_marker"
     if text_lower.startswith("1688 aibuy"):
-        return "ui_text_marker:1688_aibuy_prefix"
+        return "ui_text_marker"
     if _looks_like_multi_ui_label_text(text):
         return "multi_ui_label_text"
 
-    if zone in {"right_ai_panel", "input_composer", "header"}:
+    if zone == "input_composer":
         return zone
-    if zone == "left_contact_list" and _candidate_is_visibly_inside_left_sidebar(candidate):
-        return "left_contact_list"
     if _looks_like_composer_counter(text):
         return "input_composer_counter"
 
-    if _contains_any_lower(marker_lower, ("right-column", "rightoperate", "ai-panel", "aibuy", "smart-finding")):
-        return "right_ai_or_floating_panel"
     if _contains_any_lower(marker_lower, ("ww_user_panel", "ww_user ", "contact-list", "conversation-list", "session-list", "recent-list")):
         if (
             "message-list" not in marker_lower
             and "ww_message" not in marker_lower
             and _candidate_is_visibly_inside_left_sidebar(candidate)
         ):
-            return "sidebar_or_contact_list"
+            return "left_sidebar"
     if _candidate_overlaps_composer(candidate):
         return "input_composer"
     if "next-shell" in marker_lower and not _has_strong_chat_marker(marker_lower):
@@ -4246,6 +4348,94 @@ def _chat_reader_candidate_rejection_reason(candidate: BrowserChatMessageCandida
 def _chat_reader_ui_text_marker(text_lower: str) -> str | None:
     normalized = re.sub(r"\s+", " ", text_lower)
     return next((marker for marker in CHAT_READER_UI_TEXT_MARKERS if marker in normalized), None)
+
+
+def _chat_reader_own_message_marker(candidate: BrowserChatMessageCandidate, marker_lower: str) -> bool:
+    if candidate.candidate_zone != "central_chat":
+        return False
+    return bool(
+        re.search(
+            r"(?:message-item|content-row|content|item|message-body|message-text|nick|nickname|sender-name|user-name)"
+            r"(?:[.\s_-]+)self\b"
+            r"|\bself(?:[.\s_-]+)"
+            r"(?:message-item|content-row|content|item|message-body|message-text|nick|nickname|sender-name|user-name)"
+            r"\b",
+            marker_lower,
+        )
+    )
+
+
+def _chat_reader_unread_marker(text: str) -> bool:
+    return _clean_text(text).casefold() in CHAT_READER_UNREAD_MARKERS
+
+
+def _chat_reader_system_footer_marker(text: str) -> bool:
+    return _clean_text(text).casefold() in CHAT_READER_SYSTEM_FOOTER_MARKERS
+
+
+def _chat_reader_supplier_name_only_marker(text: str) -> bool:
+    clean = _clean_text(text)
+    if not clean or len(clean) > 80 or re.search(r"[\u3002\uff01\uff1f!?]", clean):
+        return False
+    if re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9_.@\-]{2,50}[:\uff1a][\u4e00-\u9fffA-Za-z0-9_.@\-]{1,30}", clean):
+        return True
+    return _chat_reader_shop_name_marker(clean)
+
+
+def _chat_reader_product_recommendation_marker(marker_lower: str) -> bool:
+    return _contains_any_lower(
+        marker_lower,
+        (
+            "product-recommendation",
+            "product-card",
+            "recommendation-card",
+            "recommend-card",
+            "recommend_product",
+            "offer-card",
+            "goods-card",
+            "sku-card",
+            "item-card",
+        ),
+    )
+
+
+def _chat_reader_product_panel_marker(marker_lower: str) -> bool:
+    return _contains_any_lower(
+        marker_lower,
+        (
+            "product-panel",
+            "product-title",
+            "goods-title",
+            "offer-title",
+            "sku-title",
+            "product-list",
+            "goods-list",
+        ),
+    )
+
+
+def _chat_reader_product_ui_text_marker(text: str) -> bool:
+    clean = re.sub(r"\s+", "", _clean_text(text).casefold())
+    if clean in CHAT_READER_PRODUCT_UI_EXACT_MARKERS:
+        return True
+    return bool(re.fullmatch(r"\d{1,2}[./-]\d{1,2}\u4e0a\u65b0", clean))
+
+
+def _chat_reader_isolated_ui_value(candidate: BrowserChatMessageCandidate, marker_lower: str) -> bool:
+    text = _clean_text(candidate.text)
+    if candidate.candidate_source == "central_row" and _contains_any_lower(
+        marker_lower,
+        ("editbox", "fasttextview", "message-content", "msg-content", "message-text", "msg-text", "text-content"),
+    ):
+        return False
+    return bool(
+        re.fullmatch(r"\d+(?:[.,]\d+)?", text)
+        or re.fullmatch(
+            r"(?:[\u00a5\uffe5$]\s*\d+(?:[.,]\d+)?|\d+(?:[.,]\d+)?\s*(?:\u5143|rmb|cny))",
+            text,
+            flags=re.IGNORECASE,
+        )
+    )
 
 
 def _chat_reader_feedback_rating_marker(text: str) -> bool:
@@ -4332,6 +4522,20 @@ def _strip_browser_translation_duplicate_tail(text: str) -> tuple[str, str | Non
     return clean, None
 
 
+def _strip_system_footer_tail(text: str) -> tuple[str, str | None]:
+    clean = _clean_text(text)
+    folded = clean.casefold()
+    for footer in sorted(CHAT_READER_SYSTEM_FOOTER_MARKERS, key=len, reverse=True):
+        if folded == footer:
+            return clean, None
+        if not folded.endswith(footer):
+            continue
+        prefix = clean[: len(clean) - len(footer)].rstrip(" \t-:：|｜")
+        if prefix:
+            return prefix, clean[len(prefix):].strip(" \t-:：|｜")
+    return clean, None
+
+
 def _chat_reader_metadata_names_from_lines(lines: list[str]) -> set[str]:
     metadata_names: set[str] = set()
     for line in lines:
@@ -4381,6 +4585,8 @@ def _chat_reader_timestamp_pattern() -> re.Pattern[str]:
 
 def _chat_reader_contact_id_marker(text: str) -> bool:
     lowered = text.casefold()
+    if re.fullmatch(r"\d{6,30}", lowered):
+        return True
     if re.fullmatch(r"(?:id|loginid|login id|member id|contact id|wwid|旺旺|会员名|联系人)[:：]?\s*[\w@.\-]{2,80}", lowered):
         return True
     if not _contains_chinese(text) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.@\-]{5,60}", text):
