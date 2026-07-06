@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import getpass
 import hashlib
 import json
 import logging
+import os
 import random
 import re
+import shutil
+import signal
 import subprocess
 import time
 from dataclasses import dataclass, replace
@@ -232,6 +236,7 @@ FIRST_CONTACT_AUTOMATION_TIMEOUT_ENV = "VISIBLE_1688_AUTOMATION_TIMEOUT_SECONDS"
 SEND_STEP_MIN_TIMEOUT_SECONDS = 40.0
 SEND_CLICK_VERIFY_MIN_TIMEOUT_SECONDS = 20.0
 UC_PROFILE_LOCK_FILE_NAMES = (
+    "LOCK",
     "SingletonLock",
     "SingletonCookie",
     "SingletonSocket",
@@ -570,6 +575,7 @@ class BrowserProfileProcess:
     process_id: int
     name: str
     command_line: str
+    parent_process_id: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -577,6 +583,7 @@ class BrowserStartupCleanupResult:
     attempted: bool = False
     killed_process_ids: tuple[int, ...] = ()
     matching_profile_processes: tuple[str, ...] = ()
+    removed_lock_files: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -693,6 +700,20 @@ async def read_1688_chat_messages_with_uc(
     )
 
 
+def _read_only_browser_should_close(
+    *,
+    requested_close_after_read: bool,
+    success: bool,
+) -> bool:
+    if requested_close_after_read or _env_bool("WATCH_1688_CLOSE_BROWSER_AFTER_CHECK", False):
+        return True
+    if getenv("KEEP_1688_BROWSER_OPEN") is not None:
+        return not _env_bool("KEEP_1688_BROWSER_OPEN", True)
+    if success:
+        return _env_bool("CLOSE_1688_BROWSER_ON_SUCCESS", True)
+    return True
+
+
 def _sync_read_1688_chat_messages_with_uc(
     chat_url: str,
     profile_dir: str,
@@ -714,13 +735,22 @@ def _sync_read_1688_chat_messages_with_uc(
     navigation_error: str | None = None
     open_state = SavedChatOpenState()
     open_wait_duration_ms = 0
+    read_completed_successfully = False
     visible_debug = _visible_1688_automation_enabled() if visible_debug_override is None else bool(visible_debug_override)
     headless = _uc_headless_enabled(visible_debug)
+    requested_close_after_read = bool(close_after_read)
+    close_after_read_on_success = _read_only_browser_should_close(
+        requested_close_after_read=requested_close_after_read,
+        success=True,
+    )
     if visible_debug:
         _visible_1688_log("read_only_reply_check=true", enabled=True)
         _visible_1688_log(f"headless={str(headless).lower()}", enabled=True)
         _visible_1688_log(f"raw_chat_url_for_navigation={chat_url}", enabled=True)
-        _visible_1688_log(f"watch_close_browser_after_check={str(bool(close_after_read)).lower()}", enabled=True)
+        _visible_1688_log(
+            f"watch_close_browser_after_check={str(close_after_read_on_success).lower()}",
+            enabled=True,
+        )
     requested_offer_id = requested_offer_id or _offer_id_from_1688_url(chat_url)
 
     def result(
@@ -982,6 +1012,7 @@ def _sync_read_1688_chat_messages_with_uc(
             f"read_only_result={'reply_found' if latest_supplier_messages else 'no_new_reply'}",
             enabled=visible_debug,
         )
+        read_completed_successfully = True
         return result(
             success=True,
             messages=messages,
@@ -1017,14 +1048,20 @@ def _sync_read_1688_chat_messages_with_uc(
                     visible_debug=visible_debug,
                 )
         if driver is not None:
-            if visible_debug and not close_after_read:
-                _OPEN_MANUAL_AUTH_DRIVERS.append(driver)
+            if _read_only_browser_should_close(
+                requested_close_after_read=requested_close_after_read,
+                success=read_completed_successfully,
+            ):
+                _cleanup_1688_browser_lifecycle(
+                    driver,
+                    profile_dir,
+                    cleanup_context="read_only_reply_check",
+                    visible_debug=visible_debug,
+                )
             else:
-                _unregister_manual_auth_driver(driver)
-                try:
-                    driver.quit()
-                except Exception:
-                    logger.debug("hello_1688_read_only_driver_quit_failed", exc_info=True)
+                if driver not in _OPEN_MANUAL_AUTH_DRIVERS:
+                    _OPEN_MANUAL_AUTH_DRIVERS.append(driver)
+                _visible_1688_log("browser_cleanup_skipped_keep_open=true", enabled=visible_debug)
 
 
 def _sync_send_saved_1688_chat_message_with_uc(
@@ -1195,7 +1232,7 @@ def _sync_send_saved_1688_chat_message_with_uc(
                 browser_left_open=keep_browser_open,
             )
 
-        keep_browser_open = not _close_browser_on_success()
+        keep_browser_open = not _close_browser_on_success() and _keep_browser_open_for_manual_auth()
         return finish(
             "sent",
             success=True,
@@ -1205,7 +1242,9 @@ def _sync_send_saved_1688_chat_message_with_uc(
         )
     except FirstContactAutomationTimeout:
         logger.info("send_1688_reply_automation_timeout chat_url=%s", _safe_url(chat_url))
-        keep_browser_open = driver is not None
+        keep_browser_open = bool(
+            driver is not None and _keep_browser_open_for_failure("automation_timeout", visible_debug)
+        )
         return finish(
             "automation_timeout",
             success=False,
@@ -1278,11 +1317,12 @@ def _sync_send_saved_1688_chat_message_with_uc(
             if keep_browser_open:
                 _OPEN_MANUAL_AUTH_DRIVERS.append(driver)
             else:
-                _unregister_manual_auth_driver(driver)
-                try:
-                    driver.quit()
-                except Exception:
-                    logger.debug("send_1688_reply_driver_quit_failed", exc_info=True)
+                _cleanup_1688_browser_lifecycle(
+                    driver,
+                    profile_dir,
+                    cleanup_context="send_1688_reply",
+                    visible_debug=visible_debug,
+                )
 
 
 def _sync_run_hello_1688(
@@ -1405,10 +1445,12 @@ def _sync_run_hello_1688(
 
                 early_invalid_session_retry_attempted = True
                 _visible_1688_log("early_invalid_session_retry_started=true", enabled=visible_debug)
-                try:
-                    driver.quit()
-                except Exception:
-                    logger.debug("hello_1688_early_invalid_session_quit_failed", exc_info=True)
+                _cleanup_1688_browser_lifecycle(
+                    driver,
+                    profile_dir,
+                    cleanup_context="first_contact_early_invalid_session_retry",
+                    visible_debug=visible_debug,
+                )
                 driver = None
 
                 retry_startup = _start_uc_driver_with_startup_retry(
@@ -1611,7 +1653,7 @@ def _sync_run_hello_1688(
             )
         mark_timeout_stage("after_chat_click_before_send")
         if not allow_unverified_chat_send:
-            keep_browser_open = visible_debug
+            keep_browser_open = not _close_browser_on_success() and _keep_browser_open_for_manual_auth()
             return finish(
                 "chat_opened",
                 success=True,
@@ -1637,7 +1679,7 @@ def _sync_run_hello_1688(
                 browser_left_open=keep_browser_open,
             )
 
-        keep_browser_open = not _close_browser_on_success()
+        keep_browser_open = not _close_browser_on_success() and _keep_browser_open_for_manual_auth()
         return finish(
             "sent",
             success=True,
@@ -1660,7 +1702,9 @@ def _sync_run_hello_1688(
         _update_1688_send_audit(driver, timeout_stage=audit_timeout_stage)
         _visible_1688_log(f"timeout_stage={audit_timeout_stage}", enabled=visible_debug)
         logger.info("hello_1688_automation_timeout url=%s stage=%s", _safe_url(url), audit_timeout_stage)
-        keep_browser_open = driver is not None
+        keep_browser_open = bool(
+            driver is not None and _keep_browser_open_for_failure("automation_timeout", visible_debug)
+        )
         timeout_result = (
             "chat_opened_but_send_timeout"
             if audit_timeout_stage == "after_chat_click_before_send"
@@ -1748,10 +1792,12 @@ def _sync_run_hello_1688(
             if keep_browser_open:
                 _OPEN_MANUAL_AUTH_DRIVERS.append(driver)
             else:
-                try:
-                    driver.quit()
-                except Exception:
-                    logger.debug("hello_1688_driver_quit_failed", exc_info=True)
+                _cleanup_1688_browser_lifecycle(
+                    driver,
+                    profile_dir,
+                    cleanup_context="first_contact",
+                    visible_debug=visible_debug,
+                )
 
 
 def _ensure_selenium_available() -> None:
@@ -1782,6 +1828,36 @@ def _start_uc_driver_with_startup_retry(
     profile_path.mkdir(parents=True, exist_ok=True)
     profile_directory = getenv("SUPPLIER_1688_PROFILE_DIRECTORY", "").strip()
     profile_busy = _browser_profile_busy_state(profile_path, profile_directory)
+    cleanup_result = BrowserStartupCleanupResult()
+    if (
+        profile_busy.browser_profile_busy
+        and profile_busy.profile_dir_lock_files
+        and profile_busy.matching_profile_process_count == 0
+    ):
+        logger.info(
+            "1688_uc_stale_profile_busy_recovery context=%s profile_dir=%s lock_files=%s",
+            startup_context,
+            profile_path,
+            json.dumps(list(profile_busy.profile_dir_lock_files), ensure_ascii=False),
+        )
+        _visible_1688_log("stale_profile_busy_recovery=true", enabled=visible_debug)
+        process_cleanup = _cleanup_stale_uc_profile_processes(
+            profile_path,
+            startup_context=startup_context,
+            visible_debug=visible_debug,
+        )
+        removed_lock_files = _remove_profile_lock_files(profile_path, profile_directory)
+        cleanup_result = BrowserStartupCleanupResult(
+            attempted=True,
+            killed_process_ids=process_cleanup.killed_process_ids,
+            matching_profile_processes=process_cleanup.matching_profile_processes,
+            removed_lock_files=removed_lock_files,
+        )
+        profile_busy = _browser_profile_busy_state(profile_path, profile_directory)
+        _visible_1688_log(
+            f"stale_profile_busy_recovered={str(not profile_busy.browser_profile_busy).lower()}",
+            enabled=visible_debug,
+        )
     if profile_busy.browser_profile_busy:
         _log_uc_profile_busy_diagnostics(
             startup_context=startup_context,
@@ -1839,7 +1915,8 @@ def _start_uc_driver_with_startup_retry(
 
     attempted_names: list[str] = []
     startup_errors: dict[str, str] = {}
-    cleanup_result = BrowserStartupCleanupResult()
+    cleanup_killed_process_ids = list(cleanup_result.killed_process_ids)
+    cleanup_removed_lock_files = list(cleanup_result.removed_lock_files)
     for index, (attempt_name, options, kwargs) in enumerate(attempts, start=1):
         attempted_names.append(attempt_name)
         _log_uc_startup_diagnostics(
@@ -1856,9 +1933,8 @@ def _start_uc_driver_with_startup_retry(
         )
         try:
             driver = uc.Chrome(**kwargs)
-        except (SessionNotCreatedException, TimeoutException, WebDriverException) as exc:
-            if _is_browser_version_mismatch_error(exc):
-                raise
+        except Exception as exc:
+            version_mismatch = _is_browser_version_mismatch_error(exc)
             startup_error = _uc_startup_error_name(exc)
             startup_errors[attempt_name] = startup_error
             logger.warning(
@@ -1870,12 +1946,32 @@ def _start_uc_driver_with_startup_retry(
             )
             _visible_1688_log(f"uc_startup_failed_attempt={attempt_name}", enabled=visible_debug)
             _visible_1688_log(f"uc_startup_failure_error={startup_error}", enabled=visible_debug)
+            attempt_cleanup = _cleanup_stale_uc_profile_processes(
+                profile_path,
+                startup_context=startup_context,
+                visible_debug=visible_debug,
+                exclude_process_ids=tuple(cleanup_killed_process_ids),
+            )
+            for process_id in attempt_cleanup.killed_process_ids:
+                if process_id not in cleanup_killed_process_ids:
+                    cleanup_killed_process_ids.append(process_id)
+            for lock_file in _remove_profile_lock_files(profile_path, profile_directory):
+                if lock_file not in cleanup_removed_lock_files:
+                    cleanup_removed_lock_files.append(lock_file)
+            cleanup_result = BrowserStartupCleanupResult(
+                attempted=True,
+                killed_process_ids=tuple(cleanup_killed_process_ids),
+                matching_profile_processes=attempt_cleanup.matching_profile_processes,
+                removed_lock_files=tuple(cleanup_removed_lock_files),
+            )
+            logger.info(
+                "browser_cleanup_removed_lock_files context=%s files=%s",
+                startup_context,
+                json.dumps(list(cleanup_result.removed_lock_files), ensure_ascii=False),
+            )
+            if version_mismatch:
+                raise
             if index < len(attempts):
-                cleanup_result = _cleanup_stale_uc_profile_processes(
-                    profile_path,
-                    startup_context=startup_context,
-                    visible_debug=visible_debug,
-                )
                 _visible_1688_log("uc_startup_retrying=true", enabled=visible_debug)
                 continue
             failure = _build_uc_startup_failure(
@@ -1958,8 +2054,12 @@ def _uc_version_main_for_startup() -> tuple[int | None, str, str | None]:
 
 def _build_uc_chrome_options(*, headless: bool, profile_directory: str, smoke_style: bool) -> Any:
     options = uc.ChromeOptions()
+    options.add_argument("--disable-dev-shm-usage")
+    options.add_argument("--disable-gpu")
     options.add_argument("--no-first-run")
     options.add_argument("--no-default-browser-check")
+    if _running_as_root():
+        options.add_argument("--no-sandbox")
     if not smoke_style:
         options.add_argument("--start-maximized")
         if headless:
@@ -1985,7 +2085,8 @@ def _log_uc_startup_diagnostics(
 ) -> None:
     arguments = _chrome_options_arguments(options)
     profile_lock_files = busy_state.profile_dir_lock_files
-    chrome_binary = _chrome_binary_location(options)
+    environment = _browser_startup_environment_diagnostics(profile_dir, options)
+    chrome_binary = str(environment["chrome_binary"] or "")
     use_subprocess_passed = startup_kwargs.get("use_subprocess") is True
     version_main_passed = "version_main" in startup_kwargs
     version_main = startup_kwargs.get("version_main")
@@ -2008,6 +2109,7 @@ def _log_uc_startup_diagnostics(
         "version_main_invalid_value": version_main_invalid_value,
         "use_subprocess_passed": use_subprocess_passed,
         "driver_executable_path": driver_executable_path,
+        **environment,
     }
     logger.info("1688_uc_startup_diagnostics %s", json.dumps(diagnostics, ensure_ascii=False, sort_keys=True))
     _visible_1688_log(f"uc_startup_attempt={attempt_name}", enabled=visible_debug)
@@ -2042,6 +2144,38 @@ def _log_uc_startup_diagnostics(
         f"driver_executable_path={'' if driver_executable_path is None else driver_executable_path}",
         enabled=visible_debug,
     )
+    logger.info(
+        "browser_startup_display display=%s display_set=%s xvfb_reachable=%s",
+        environment["display"],
+        environment["display_set"],
+        environment["xvfb_reachable"],
+    )
+    logger.info(
+        "browser_startup_linux_user user=%s uid=%s",
+        environment["linux_user"],
+        environment["linux_uid"],
+    )
+    logger.info(
+        "browser_startup_profile_permissions path=%s owner=%s group=%s mode=%s writable=%s",
+        profile_dir,
+        environment["profile_owner"],
+        environment["profile_group"],
+        environment["profile_mode"],
+        environment["profile_writable"],
+    )
+    _visible_1688_log(
+        "browser_startup_display="
+        f"{environment['display']} xvfb_reachable={str(bool(environment['xvfb_reachable'])).lower()}",
+        enabled=visible_debug,
+    )
+    _visible_1688_log(f"browser_startup_linux_user={environment['linux_user']}", enabled=visible_debug)
+    _visible_1688_log(
+        "browser_startup_profile_permissions="
+        f"owner={environment['profile_owner']} group={environment['profile_group']} "
+        f"mode={environment['profile_mode']} writable={str(bool(environment['profile_writable'])).lower()}",
+        enabled=visible_debug,
+    )
+    _visible_1688_log(f"chrome_version={environment['chrome_version']}", enabled=visible_debug)
 
 
 def _log_uc_startup_final_diagnostics(
@@ -2103,17 +2237,131 @@ def _chrome_binary_location(options: Any) -> str:
         return ""
 
 
-def _profile_lock_files(profile_dir: Path, profile_directory: str = "") -> tuple[str, ...]:
-    candidates: list[Path] = []
-    for name in UC_PROFILE_LOCK_FILE_NAMES:
-        candidates.append(profile_dir / name)
+def _running_as_root() -> bool:
+    try:
+        return not _is_windows_runtime() and os.geteuid() == 0
+    except (AttributeError, OSError):
+        return False
+
+
+def _resolve_chrome_binary(options: Any) -> str:
+    configured = (
+        _chrome_binary_location(options)
+        or getenv("CHROME_BINARY", "").strip()
+        or getenv("GOOGLE_CHROME_BIN", "").strip()
+        or getenv("SUPPLIER_1688_BROWSER_EXECUTABLE_PATH", "").strip()
+    )
+    if configured:
+        return configured
+    for candidate in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome"):
+        resolved = shutil.which(candidate)
+        if resolved:
+            return resolved
+    return ""
+
+
+def _chrome_version(chrome_binary: str) -> str:
+    if not chrome_binary:
+        return "unknown"
+    try:
+        completed = subprocess.run(
+            [chrome_binary, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except Exception:
+        return "unknown"
+    version = (completed.stdout or completed.stderr or "").strip()
+    return _compact_process_command_line(version) or "unknown"
+
+
+def _xvfb_display_reachable(display: str) -> bool:
+    if not display:
+        return False
+    match = re.fullmatch(r"(?:(?:localhost)?):(?P<number>\d+)(?:\.\d+)?", display.strip())
+    if match and not _is_windows_runtime():
+        socket_path = Path("/tmp/.X11-unix") / f"X{match.group('number')}"
+        try:
+            if socket_path.exists():
+                return True
+        except OSError:
+            pass
+    xdpyinfo = shutil.which("xdpyinfo")
+    if not xdpyinfo:
+        return False
+    try:
+        completed = subprocess.run(
+            [xdpyinfo, "-display", display],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except Exception:
+        return False
+    return completed.returncode == 0
+
+
+def _profile_permission_diagnostics(profile_dir: Path) -> dict[str, Any]:
+    owner = "unknown"
+    group = "unknown"
+    mode = "unknown"
+    try:
+        profile_stat = profile_dir.stat()
+        mode = oct(profile_stat.st_mode & 0o777)
+        if not _is_windows_runtime():
+            try:
+                import grp
+                import pwd
+
+                owner = pwd.getpwuid(profile_stat.st_uid).pw_name
+                group = grp.getgrgid(profile_stat.st_gid).gr_name
+            except (ImportError, KeyError, OSError):
+                owner = str(profile_stat.st_uid)
+                group = str(profile_stat.st_gid)
+    except OSError:
+        pass
+    return {
+        "profile_owner": owner,
+        "profile_group": group,
+        "profile_mode": mode,
+        "profile_writable": os.access(profile_dir, os.W_OK),
+    }
+
+
+def _browser_startup_environment_diagnostics(profile_dir: Path, options: Any) -> dict[str, Any]:
+    display = getenv("DISPLAY", "").strip()
+    chrome_binary = _resolve_chrome_binary(options)
+    try:
+        linux_uid: int | str = os.geteuid() if not _is_windows_runtime() else "n/a"
+    except (AttributeError, OSError):
+        linux_uid = "unknown"
+    diagnostics: dict[str, Any] = {
+        "display": display,
+        "display_set": bool(display),
+        "xvfb_reachable": _xvfb_display_reachable(display),
+        "linux_user": getpass.getuser(),
+        "linux_uid": linux_uid,
+        "chrome_binary": chrome_binary,
+        "chrome_version": _chrome_version(chrome_binary),
+    }
+    diagnostics.update(_profile_permission_diagnostics(profile_dir))
+    return diagnostics
+
+
+def _profile_lock_candidates(profile_dir: Path, profile_directory: str = "") -> tuple[Path, ...]:
+    candidates = [profile_dir / name for name in UC_PROFILE_LOCK_FILE_NAMES]
     if profile_directory:
         nested = profile_dir / profile_directory
-        for name in UC_PROFILE_LOCK_FILE_NAMES:
-            candidates.append(nested / name)
+        candidates.extend(nested / name for name in UC_PROFILE_LOCK_FILE_NAMES)
+    return tuple(candidates)
 
+
+def _profile_lock_files(profile_dir: Path, profile_directory: str = "") -> tuple[str, ...]:
     found: list[str] = []
-    for candidate in candidates:
+    for candidate in _profile_lock_candidates(profile_dir, profile_directory):
         try:
             if candidate.exists() or candidate.is_symlink():
                 found.append(str(candidate))
@@ -2152,7 +2400,7 @@ def _matching_profile_processes(profile_dir: Path) -> tuple[str, ...]:
 
 def _browser_process_command_lines() -> tuple[str, ...]:
     if not _is_windows_runtime():
-        return ()
+        return tuple(process.command_line for process in _browser_process_records())
     now = time.monotonic()
     cached = getattr(_browser_process_command_lines, "_cache", None)
     if isinstance(cached, tuple) and len(cached) == 2:
@@ -2208,6 +2456,7 @@ def _cleanup_stale_uc_profile_processes(
     *,
     startup_context: str,
     visible_debug: bool,
+    exclude_process_ids: tuple[int, ...] = (),
 ) -> BrowserStartupCleanupResult:
     expected = _normalized_user_data_dir_for_compare(profile_dir)
     if not expected:
@@ -2216,7 +2465,8 @@ def _cleanup_stale_uc_profile_processes(
     cleanup_candidates = tuple(
         process
         for process in matching_processes
-        if _is_safe_uc_cleanup_candidate(process, expected)
+        if process.process_id not in exclude_process_ids
+        and _is_safe_uc_cleanup_candidate(process, expected)
     )
     killed_process_ids = _terminate_browser_profile_processes(cleanup_candidates)
     diagnostics = {
@@ -2256,25 +2506,120 @@ def _cleanup_stale_uc_profile_processes(
     )
 
 
+def _remove_profile_lock_files(profile_dir: Path, profile_directory: str = "") -> tuple[str, ...]:
+    removed: list[str] = []
+    for candidate in _profile_lock_candidates(profile_dir, profile_directory):
+        try:
+            if not (candidate.exists() or candidate.is_symlink()):
+                continue
+            candidate.unlink()
+            removed.append(str(candidate))
+        except OSError:
+            logger.warning("browser_cleanup_lock_file_remove_failed path=%s", candidate, exc_info=True)
+    return tuple(removed)
+
+
+def _cleanup_1688_browser_lifecycle(
+    driver: Any | None,
+    profile_dir: str | Path,
+    *,
+    cleanup_context: str,
+    visible_debug: bool,
+) -> BrowserStartupCleanupResult:
+    profile_path = Path(profile_dir).expanduser()
+    profile_directory = getenv("SUPPLIER_1688_PROFILE_DIRECTORY", "").strip()
+    logger.info(
+        "browser_cleanup_started context=%s profile_dir=%s driver_exists=%s",
+        cleanup_context,
+        profile_path,
+        driver is not None,
+    )
+    _visible_1688_log("browser_cleanup_started", enabled=visible_debug)
+    if driver is not None:
+        _unregister_manual_auth_driver(driver)
+        try:
+            driver.quit()
+        except Exception:
+            logger.warning("browser_cleanup_driver_quit_failed context=%s", cleanup_context, exc_info=True)
+            _visible_1688_log("browser_cleanup_driver_quit_failed", enabled=visible_debug)
+        else:
+            logger.info("browser_cleanup_driver_quit_ok context=%s", cleanup_context)
+            _visible_1688_log("browser_cleanup_driver_quit_ok", enabled=visible_debug)
+
+    process_cleanup = _cleanup_stale_uc_profile_processes(
+        profile_path,
+        startup_context=cleanup_context,
+        visible_debug=visible_debug,
+    )
+    removed_lock_files = _remove_profile_lock_files(profile_path, profile_directory)
+    logger.info(
+        "browser_cleanup_killed_process_count context=%s count=%s",
+        cleanup_context,
+        len(process_cleanup.killed_process_ids),
+    )
+    logger.info(
+        "browser_cleanup_removed_lock_files context=%s files=%s",
+        cleanup_context,
+        json.dumps(list(removed_lock_files), ensure_ascii=False),
+    )
+    logger.info("browser_cleanup_finished context=%s profile_dir=%s", cleanup_context, profile_path)
+    _visible_1688_log(
+        f"browser_cleanup_killed_process_count={len(process_cleanup.killed_process_ids)}",
+        enabled=visible_debug,
+    )
+    _visible_1688_log(
+        f"browser_cleanup_removed_lock_files={json.dumps(list(removed_lock_files), ensure_ascii=False)}",
+        enabled=visible_debug,
+    )
+    _visible_1688_log("browser_cleanup_finished", enabled=visible_debug)
+    return BrowserStartupCleanupResult(
+        attempted=True,
+        killed_process_ids=process_cleanup.killed_process_ids,
+        matching_profile_processes=process_cleanup.matching_profile_processes,
+        removed_lock_files=removed_lock_files,
+    )
+
+
 def _browser_profile_processes(profile_dir: Path) -> tuple[BrowserProfileProcess, ...]:
     expected = _normalized_user_data_dir_for_compare(profile_dir)
     if not expected:
         return ()
-    return tuple(
-        process
-        for process in _browser_process_records()
+    processes = _browser_process_records()
+    direct_ids = {
+        process.process_id
+        for process in processes
         if _command_line_uses_user_data_dir(process.command_line, expected)
-    )
+    }
+    related_ids = set(direct_ids)
+    changed = True
+    while changed:
+        changed = False
+        related_parent_ids = {
+            candidate.parent_process_id
+            for candidate in processes
+            if candidate.process_id in related_ids and candidate.parent_process_id > 0
+        }
+        for process in processes:
+            if process.process_id in related_ids:
+                continue
+            if (
+                process.parent_process_id > 0
+                and process.parent_process_id in related_ids
+            ) or process.process_id in related_parent_ids:
+                related_ids.add(process.process_id)
+                changed = True
+    return tuple(process for process in processes if process.process_id in related_ids)
 
 
 def _browser_process_records() -> tuple[BrowserProfileProcess, ...]:
     if not _is_windows_runtime():
-        return ()
+        return _linux_browser_process_records()
     command = (
         "$ErrorActionPreference='SilentlyContinue'; "
         "Get-CimInstance Win32_Process | "
         "Where-Object { $_.Name -match '^(chrome|brave|chromium|msedge|chromedriver|undetected_chromedriver)' } | "
         "Select-Object @{Name='process_id';Expression={$_.ProcessId}},"
+        "@{Name='parent_process_id';Expression={$_.ParentProcessId}},"
         "@{Name='name';Expression={$_.Name}},"
         "@{Name='command_line';Expression={$_.CommandLine}} | "
         "Where-Object { $_.command_line } | "
@@ -2312,6 +2657,10 @@ def _browser_process_records() -> tuple[BrowserProfileProcess, ...]:
             process_id = int(row.get("process_id") or 0)
         except (TypeError, ValueError):
             process_id = 0
+        try:
+            parent_process_id = int(row.get("parent_process_id") or 0)
+        except (TypeError, ValueError):
+            parent_process_id = 0
         name = str(row.get("name") or "").strip()
         command_line = str(row.get("command_line") or "").strip()
         if process_id > 0 and name and command_line:
@@ -2320,21 +2669,64 @@ def _browser_process_records() -> tuple[BrowserProfileProcess, ...]:
                     process_id=process_id,
                     name=name,
                     command_line=command_line,
+                    parent_process_id=parent_process_id,
                 )
             )
     return tuple(processes)
 
 
+def _linux_browser_process_records() -> tuple[BrowserProfileProcess, ...]:
+    try:
+        completed = subprocess.run(
+            ["ps", "-eo", "pid=,ppid=,comm=,args="],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except Exception:
+        logger.debug("1688_profile_process_record_scan_failed", exc_info=True)
+        return ()
+    if completed.returncode != 0:
+        return ()
+    processes: list[BrowserProfileProcess] = []
+    for raw_line in (completed.stdout or "").splitlines():
+        parts = raw_line.strip().split(None, 3)
+        if len(parts) != 4:
+            continue
+        raw_pid, raw_ppid, name, command_line = parts
+        name_folded = name.casefold()
+        if not any(marker in name_folded for marker in ("chrome", "chromium", "brave", "chromedriver", "undetected")):
+            continue
+        try:
+            process_id = int(raw_pid)
+            parent_process_id = int(raw_ppid)
+        except ValueError:
+            continue
+        processes.append(
+            BrowserProfileProcess(
+                process_id=process_id,
+                parent_process_id=parent_process_id,
+                name=name,
+                command_line=command_line,
+            )
+        )
+    return tuple(processes)
+
+
 def _is_safe_uc_cleanup_candidate(process: BrowserProfileProcess, expected_user_data_dir: str) -> bool:
-    if not _command_line_uses_user_data_dir(process.command_line, expected_user_data_dir):
-        return False
     name = process.name.casefold()
     command_line = process.command_line.casefold()
     if "chromedriver" in name or "undetected_chromedriver" in name:
+        # Driver records without --user-data-dir are admitted only after
+        # _browser_profile_processes has linked them to a matching Chrome child.
         return True
     browser_names = ("chrome", "brave", "chromium", "msedge")
     if any(name.startswith(browser_name) for browser_name in browser_names):
-        return "--remote-debugging-port" in command_line
+        return (
+            _command_line_uses_user_data_dir(process.command_line, expected_user_data_dir)
+            and "--remote-debugging-port" in command_line
+        )
     return False
 
 
@@ -2346,6 +2738,32 @@ def _terminate_browser_profile_processes(processes: tuple[BrowserProfileProcess,
     )
     if not process_ids:
         return ()
+    if not _is_windows_runtime():
+        terminated: list[int] = []
+        for process_id in process_ids:
+            try:
+                os.kill(process_id, signal.SIGTERM)
+                terminated.append(process_id)
+            except ProcessLookupError:
+                terminated.append(process_id)
+            except (OSError, PermissionError):
+                logger.debug("1688_profile_process_cleanup_failed pid=%s", process_id, exc_info=True)
+        if terminated:
+            time.sleep(0.1)
+        for process_id in terminated:
+            try:
+                os.kill(process_id, 0)
+            except ProcessLookupError:
+                continue
+            except (OSError, PermissionError):
+                continue
+            try:
+                os.kill(process_id, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except (OSError, PermissionError):
+                logger.debug("1688_profile_process_force_cleanup_failed pid=%s", process_id, exc_info=True)
+        return tuple(terminated)
     joined_ids = ",".join(str(process_id) for process_id in process_ids)
     command = f"Stop-Process -Id {joined_ids} -Force -ErrorAction SilentlyContinue"
     try:
@@ -3337,8 +3755,6 @@ return { domAccessible: true, usable: false };
 
 
 def _keep_browser_open_for_failure(reason: str, visible_debug: bool) -> bool:
-    if visible_debug:
-        return True
     if reason == "login_required":
         return _keep_browser_open_for_manual_auth()
     return False

@@ -19,6 +19,8 @@ def _default_visible_automation_off(monkeypatch) -> None:
     monkeypatch.delenv("UC_CHROME_VERSION_MAIN", raising=False)
     monkeypatch.setattr(hello_module, "CHAT_WEB_VERSION_POPUP_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setattr(hello_module, "WEB_VERSION_EXACT_POPUP_CLICK_VERIFY_SECONDS", 0.01)
+    monkeypatch.setattr(hello_module, "_browser_process_command_lines", lambda: ())
+    monkeypatch.setattr(hello_module, "_browser_process_records", lambda: ())
 
 
 def test_run_hello_1688_wrapper_success(tmp_path: Path) -> None:
@@ -305,7 +307,9 @@ def test_sync_run_hello_1688_uses_uc_and_sends_message(monkeypatch, tmp_path: Pa
     assert result.message_sent is True
     assert result.supplier_chat_url == "https://air.1688.com/app/ocms-fusion-components-1688/def_cbu_web_im/?offerId=123"
     assert result.duration_seconds is not None
-    assert fake_options.arguments[:3] == [
+    assert fake_options.arguments[:5] == [
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
         "--no-first-run",
         "--no-default-browser-check",
         "--start-maximized",
@@ -560,13 +564,13 @@ def test_sync_run_hello_1688_visible_debug_stops_after_chat_open(
     assert result.success is True
     assert result.message_sent is False
     assert result.supplier_chat_url == "https://air.1688.com/app/ocms-fusion-components-1688/def_cbu_web_im/?offerId=123"
-    assert result.browser_left_open is True
+    assert result.browser_left_open is False
     assert fake_driver.chat_input.clicked is False
     assert fake_driver.send_button.clicked is False
     assert fake_driver.product_tab_count == 0
     assert fake_driver.closed_handles == []
-    assert fake_driver.quit_called is False
-    assert hello_module._OPEN_MANUAL_AUTH_DRIVERS == [fake_driver]
+    assert fake_driver.quit_called is True
+    assert hello_module._OPEN_MANUAL_AUTH_DRIVERS == []
     assert "--headless=new" not in fake_options.arguments
     assert "[VISIBLE_1688] enabled=true" in output
     assert "[VISIBLE_1688] headless=false" in output
@@ -645,11 +649,11 @@ def test_sync_run_hello_1688_does_not_send_when_unverified_override_is_false(
     assert result.success is True
     assert result.message_sent is False
     assert result.supplier_chat_url == "https://air.1688.com/app/ocms-fusion-components-1688/def_cbu_web_im/?offerId=123"
-    assert result.browser_left_open is True
+    assert result.browser_left_open is False
     assert fake_driver.chat_input.clicked is False
     assert fake_driver.send_button.clicked is False
-    assert fake_driver.quit_called is False
-    assert hello_module._OPEN_MANUAL_AUTH_DRIVERS == [fake_driver]
+    assert fake_driver.quit_called is True
+    assert hello_module._OPEN_MANUAL_AUTH_DRIVERS == []
     assert "[VISIBLE_1688] fast_help_button_found=true" in output
     assert "[VISIBLE_1688] generic_chat_fallback_used=false" in output
     assert "[VISIBLE_1688] clicking_chat_candidate" not in output
@@ -1742,10 +1746,10 @@ def test_sync_run_hello_1688_reports_send_button_not_found(
     output = capsys.readouterr().out
     assert result.success is False
     assert result.error == "send_button_not_found"
-    assert result.browser_left_open is True
+    assert result.browser_left_open is False
     assert fake_driver.chat_input.value == "planned Chinese message"
-    assert fake_driver.quit_called is False
-    assert hello_module._OPEN_MANUAL_AUTH_DRIVERS == [fake_driver]
+    assert fake_driver.quit_called is True
+    assert hello_module._OPEN_MANUAL_AUTH_DRIVERS == []
     assert "[VISIBLE_1688] send_button_found=false" in output
     assert "[VISIBLE_1688] result=send_button_not_found" in output
     assert (tmp_path / "data" / "diagnostics" / "1688_send_failed.png").exists()
@@ -1951,7 +1955,7 @@ def test_sync_run_hello_1688_reports_message_insert_failed(
     diagnostics = json.loads(diagnostics_path.read_text(encoding="utf-8"))
     assert result.success is False
     assert result.error == "message_insert_failed"
-    assert result.browser_left_open is True
+    assert result.browser_left_open is False
     assert "[VISIBLE_1688] message_inserted=false" in output
     assert "[VISIBLE_1688] composer_text_verified=false" in output
     assert "[VISIBLE_1688] result=message_insert_failed" in output
@@ -2376,7 +2380,7 @@ def test_sync_run_hello_1688_reports_input_not_found(
     output = capsys.readouterr().out
     assert result.success is False
     assert result.error == "input_not_found"
-    assert result.browser_left_open is True
+    assert result.browser_left_open is False
     assert fake_driver.send_button.clicked is False
     assert "[VISIBLE_1688] input_found=false" in output
     assert "[VISIBLE_1688] input_method=none" in output
@@ -3075,10 +3079,11 @@ def test_sync_run_hello_1688_uses_floating_customer_service_fallback(
     assert result.error is None
     assert result.message_sent is False
     assert result.supplier_chat_url == expected_chat_url
-    assert result.browser_left_open is True
+    assert result.browser_left_open is False
     assert fake_driver.chat_button.clicked is True
     assert fake_driver.chat_input.clicked is False
     assert fake_driver.send_button.clicked is False
+    assert fake_driver.quit_called is True
     assert "[VISIBLE_1688] seller_card_detected=false" in output
     assert "[VISIBLE_1688] seller_card_contact_found=false" in output
     assert "[VISIBLE_1688] floating_customer_service_candidate_found=true" in output
@@ -3186,9 +3191,9 @@ def test_sync_run_hello_1688_maps_lost_window_to_window_closed(
     output = capsys.readouterr().out
     assert result.success is False
     assert result.error == "window_closed"
-    assert result.browser_left_open is True
-    assert fake_driver.quit_called is False
-    assert hello_module._OPEN_MANUAL_AUTH_DRIVERS == [fake_driver]
+    assert result.browser_left_open is False
+    assert fake_driver.quit_called is True
+    assert hello_module._OPEN_MANUAL_AUTH_DRIVERS == []
     assert "[VISIBLE_1688] result=window_closed" in output
     hello_module._OPEN_MANUAL_AUTH_DRIVERS.clear()
 
@@ -3226,11 +3231,11 @@ def test_sync_run_hello_1688_product_load_timeout_still_attempts_fast_help(
     assert result.message_sent is False
     assert result.error is None
     assert result.supplier_chat_url == "https://air.1688.com/app/ocms-fusion-components-1688/def_cbu_web_im/?offerId=123"
-    assert result.browser_left_open is True
+    assert result.browser_left_open is False
     assert result.duration_seconds is not None
     assert fake_driver.page_load_timeout_seconds == hello_module.PRODUCT_LOAD_TIMEOUT_SECONDS
-    assert fake_driver.quit_called is False
-    assert hello_module._OPEN_MANUAL_AUTH_DRIVERS == [fake_driver]
+    assert fake_driver.quit_called is True
+    assert hello_module._OPEN_MANUAL_AUTH_DRIVERS == []
     assert "[VISIBLE_1688] driver_get_started" in output
     assert "[VISIBLE_1688] driver_get_timeout=true" in output
     assert "[VISIBLE_1688] current_url_after_get=https://detail.1688.com/offer/123.html" in output
@@ -3281,8 +3286,8 @@ def test_sync_run_hello_1688_product_not_usable_returns_specific_result(
     output = capsys.readouterr().out
     assert result.success is False
     assert result.error == "product_not_usable"
-    assert result.browser_left_open is True
-    assert fake_driver.quit_called is False
+    assert result.browser_left_open is False
+    assert fake_driver.quit_called is True
     assert "[VISIBLE_1688] driver_get_timeout=false" in output
     assert "[VISIBLE_1688] current_url_after_get=about:blank" in output
     assert "[VISIBLE_1688] product_usable=false" in output
@@ -3406,12 +3411,16 @@ def test_sync_run_hello_1688_retries_startup_once_and_continues(
     assert chrome_calls[1]["use_subprocess"] is True
     assert chrome_calls[1]["headless"] is False
     assert chrome_calls[1]["version_main"] == 149
-    assert created_options[0].arguments[:3] == [
+    assert created_options[0].arguments[:5] == [
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
         "--no-first-run",
         "--no-default-browser-check",
         "--start-maximized",
     ]
     assert created_options[1].arguments == [
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
         "--no-first-run",
         "--no-default-browser-check",
     ]
@@ -3680,7 +3689,161 @@ def test_cleanup_stale_uc_profile_processes_does_not_kill_unrelated_normal_chrom
     assert terminated == []
 
 
-def test_sync_run_hello_1688_profile_lockfile_is_browser_profile_busy(
+def test_failed_startup_without_driver_runs_cleanup_and_removes_locks(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    profile_dir = tmp_path / "profile"
+    cleanup_calls: list[str] = []
+
+    def failing_chrome(**kwargs: object) -> None:
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        (profile_dir / "LOCK").write_text("stale", encoding="utf-8")
+        raise RuntimeError("startup exploded before driver assignment")
+
+    def fake_process_cleanup(
+        profile_path: Path,
+        *,
+        startup_context: str,
+        visible_debug: bool,
+        exclude_process_ids: tuple[int, ...] = (),
+    ) -> hello_module.BrowserStartupCleanupResult:
+        cleanup_calls.append(startup_context)
+        return hello_module.BrowserStartupCleanupResult(attempted=True)
+
+    monkeypatch.setattr(hello_module, "SELENIUM_IMPORT_ERROR", None)
+    monkeypatch.setattr(hello_module, "SessionNotCreatedException", FakeSessionNotCreatedException)
+    monkeypatch.setattr(hello_module, "TimeoutException", FakeTimeoutException)
+    monkeypatch.setattr(hello_module, "WebDriverException", FakeWebDriverException)
+    monkeypatch.setattr(hello_module, "_browser_process_command_lines", lambda: ())
+    monkeypatch.setattr(hello_module, "_cleanup_stale_uc_profile_processes", fake_process_cleanup)
+    monkeypatch.setattr(
+        hello_module,
+        "uc",
+        SimpleNamespace(ChromeOptions=FakeChromeOptions, Chrome=failing_chrome),
+    )
+
+    result = hello_module._sync_read_1688_chat_messages_with_uc(
+        "https://air.1688.com/app/ocms-fusion-components-1688/def_cbu_web_im/?offerId=123",
+        str(profile_dir),
+        "123",
+    )
+
+    assert result.success is False
+    assert result.error == "browser_start_failed"
+    assert cleanup_calls == ["read_only_reply_check", "read_only_reply_check"]
+    assert not (profile_dir / "LOCK").exists()
+
+
+def test_browser_lifecycle_cleanup_does_not_kill_other_profile_processes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    profile_dir = tmp_path / "profile"
+    other_profile_dir = tmp_path / "other"
+    terminated: list[int] = []
+    profile_dir.mkdir()
+    for name in ("LOCK", "SingletonLock", "SingletonCookie", "SingletonSocket"):
+        (profile_dir / name).write_text("stale", encoding="utf-8")
+    monkeypatch.setattr(
+        hello_module,
+        "_browser_process_records",
+        lambda: (
+            hello_module.BrowserProfileProcess(
+                process_id=901,
+                name="chrome",
+                command_line=(
+                    f"/usr/bin/google-chrome --remote-debugging-port=43210 "
+                    f"--user-data-dir={other_profile_dir}"
+                ),
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        hello_module,
+        "_terminate_browser_profile_processes",
+        lambda processes: tuple(terminated.append(process.process_id) for process in processes),
+    )
+
+    cleanup = hello_module._cleanup_1688_browser_lifecycle(
+        None,
+        profile_dir,
+        cleanup_context="test",
+        visible_debug=False,
+    )
+
+    assert cleanup.killed_process_ids == ()
+    assert terminated == []
+    assert {Path(path).name for path in cleanup.removed_lock_files} == {
+        "LOCK",
+        "SingletonLock",
+        "SingletonCookie",
+        "SingletonSocket",
+    }
+    assert not any((profile_dir / name).exists() for name in hello_module.UC_PROFILE_LOCK_FILE_NAMES)
+
+
+def test_cleanup_links_profile_chrome_to_its_chromedriver_parent_only(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    profile_dir = tmp_path / "profile"
+    other_profile_dir = tmp_path / "other"
+    terminated: list[int] = []
+    monkeypatch.setattr(
+        hello_module,
+        "_browser_process_records",
+        lambda: (
+            hello_module.BrowserProfileProcess(
+                process_id=1001,
+                parent_process_id=1002,
+                name="chrome",
+                command_line=(
+                    f"/usr/bin/google-chrome --remote-debugging-port=43210 "
+                    f"--user-data-dir={profile_dir}"
+                ),
+            ),
+            hello_module.BrowserProfileProcess(
+                process_id=1002,
+                parent_process_id=500,
+                name="chromedriver",
+                command_line="/tmp/undetected_chromedriver --port=43210",
+            ),
+            hello_module.BrowserProfileProcess(
+                process_id=2001,
+                parent_process_id=2002,
+                name="chrome",
+                command_line=(
+                    f"/usr/bin/google-chrome --remote-debugging-port=54321 "
+                    f"--user-data-dir={other_profile_dir}"
+                ),
+            ),
+            hello_module.BrowserProfileProcess(
+                process_id=2002,
+                parent_process_id=500,
+                name="chromedriver",
+                command_line="/tmp/undetected_chromedriver --port=54321",
+            ),
+        ),
+    )
+
+    def fake_terminate(processes: tuple[hello_module.BrowserProfileProcess, ...]) -> tuple[int, ...]:
+        terminated.extend(process.process_id for process in processes)
+        return tuple(terminated)
+
+    monkeypatch.setattr(hello_module, "_terminate_browser_profile_processes", fake_terminate)
+
+    cleanup = hello_module._cleanup_stale_uc_profile_processes(
+        profile_dir,
+        startup_context="test",
+        visible_debug=False,
+    )
+
+    assert cleanup.killed_process_ids == (1001, 1002)
+    assert terminated == [1001, 1002]
+
+
+def test_sync_run_hello_1688_stale_profile_lockfile_is_cleaned_before_startup(
     monkeypatch,
     tmp_path: Path,
     capsys,
@@ -3690,10 +3853,11 @@ def test_sync_run_hello_1688_profile_lockfile_is_browser_profile_busy(
     profile_dir.mkdir()
     lockfile = profile_dir / "lockfile"
     lockfile.write_text("", encoding="utf-8")
+    fake_driver = FakeDriver()
 
-    def blocked_chrome(**kwargs):
+    def chrome(**kwargs):
         chrome_calls.append(kwargs)
-        raise AssertionError("uc.Chrome must not be called when profile is busy")
+        return fake_driver.start(**kwargs)
 
     monkeypatch.setattr(hello_module, "SELENIUM_IMPORT_ERROR", None)
     monkeypatch.setattr(hello_module, "_browser_process_command_lines", lambda: ())
@@ -3702,31 +3866,25 @@ def test_sync_run_hello_1688_profile_lockfile_is_browser_profile_busy(
         "uc",
         SimpleNamespace(
             ChromeOptions=FakeChromeOptions,
-            Chrome=blocked_chrome,
+            Chrome=chrome,
         ),
     )
     monkeypatch.setenv("VISIBLE_1688_AUTOMATION", "true")
 
-    result = hello_module._sync_run_hello_1688(
-        "https://detail.1688.com/offer/123.html",
+    result = hello_module._start_uc_driver_with_startup_retry(
         str(profile_dir),
-        "hello",
-        True,
+        headless=False,
+        visible_debug=True,
+        startup_context="test",
     )
 
     output = capsys.readouterr().out
-    assert result.success is False
-    assert result.error == "browser_profile_busy"
-    assert result.browser_start_reason == "profile_already_open"
-    assert result.browser_profile_busy is True
-    assert result.user_data_dir == str(profile_dir)
-    assert result.profile_dir_lock_files == (str(lockfile),)
-    assert result.matching_profile_process_count == 0
-    assert result.startup_attempts == ()
-    assert chrome_calls == []
-    assert "[VISIBLE_1688] browser_profile_busy=true" in output
-    assert "[VISIBLE_1688] no_message_sent=true" in output
-    assert "[VISIBLE_1688] final_result=browser_profile_busy" in output
+    assert result.driver is fake_driver
+    assert result.failure is None
+    assert len(chrome_calls) == 1
+    assert not lockfile.exists()
+    assert "[VISIBLE_1688] stale_profile_busy_recovery=true" in output
+    assert "[VISIBLE_1688] stale_profile_busy_recovered=true" in output
 
 
 def test_sync_run_hello_1688_matching_profile_process_is_browser_profile_busy(
@@ -3734,6 +3892,7 @@ def test_sync_run_hello_1688_matching_profile_process_is_browser_profile_busy(
     tmp_path: Path,
 ) -> None:
     chrome_calls: list[dict[str, object]] = []
+    terminated: list[int] = []
     profile_dir = tmp_path / "profile with spaces"
     profile_dir.mkdir()
     command_line = f'"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --user-data-dir="{profile_dir}"'
@@ -3744,6 +3903,11 @@ def test_sync_run_hello_1688_matching_profile_process_is_browser_profile_busy(
 
     monkeypatch.setattr(hello_module, "SELENIUM_IMPORT_ERROR", None)
     monkeypatch.setattr(hello_module, "_browser_process_command_lines", lambda: (command_line,))
+    monkeypatch.setattr(
+        hello_module,
+        "_terminate_browser_profile_processes",
+        lambda processes: tuple(terminated.extend(process.process_id for process in processes) or ()),
+    )
     monkeypatch.setattr(
         hello_module,
         "uc",
@@ -3766,9 +3930,10 @@ def test_sync_run_hello_1688_matching_profile_process_is_browser_profile_busy(
     assert result.profile_dir_lock_files == ()
     assert result.matching_profile_process_count == 1
     assert chrome_calls == []
+    assert terminated == []
 
 
-def test_sync_read_1688_chat_messages_profile_busy_does_not_start_browser(
+def test_sync_read_1688_chat_messages_stale_lock_is_cleaned_and_startup_retried(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
@@ -3777,10 +3942,11 @@ def test_sync_read_1688_chat_messages_profile_busy_does_not_start_browser(
     profile_dir.mkdir()
     lockfile = profile_dir / "SingletonLock"
     lockfile.write_text("", encoding="utf-8")
+    fake_driver = FakeDriver(incoming_messages=[{"text": "\u53ef\u4ee5", "sender_guess": "supplier"}])
 
-    def blocked_chrome(**kwargs):
+    def chrome(**kwargs):
         chrome_calls.append(kwargs)
-        raise AssertionError("uc.Chrome must not be called when profile is busy")
+        return fake_driver.start(**kwargs)
 
     monkeypatch.setattr(hello_module, "SELENIUM_IMPORT_ERROR", None)
     monkeypatch.setattr(hello_module, "_browser_process_command_lines", lambda: ())
@@ -3789,9 +3955,14 @@ def test_sync_read_1688_chat_messages_profile_busy_does_not_start_browser(
         "uc",
         SimpleNamespace(
             ChromeOptions=FakeChromeOptions,
-            Chrome=blocked_chrome,
+            Chrome=chrome,
         ),
     )
+    monkeypatch.setattr(hello_module, "WebDriverWait", FakeWebDriverWait)
+    monkeypatch.setattr(hello_module, "EC", FakeExpectedConditions)
+    monkeypatch.setattr(hello_module, "ActionChains", FakeActionChains)
+    monkeypatch.setattr(hello_module.time, "sleep", lambda _: None)
+    monkeypatch.setenv("WATCH_1688_CLOSE_BROWSER_AFTER_CHECK", "true")
 
     result = hello_module._sync_read_1688_chat_messages_with_uc(
         "https://air.1688.com/app/ocms-fusion-components-1688/def_cbu_web_im/?offerId=123",
@@ -3801,14 +3972,10 @@ def test_sync_read_1688_chat_messages_profile_busy_does_not_start_browser(
         80,
     )
 
-    assert result.success is False
-    assert result.browser_started is False
-    assert result.error == "browser_profile_busy"
-    assert result.browser_profile_busy is True
-    assert result.user_data_dir == str(profile_dir)
-    assert result.profile_dir_lock_files == (str(lockfile),)
-    assert result.matching_profile_process_count == 0
-    assert chrome_calls == []
+    assert result.success is True
+    assert result.browser_started is True
+    assert len(chrome_calls) == 1
+    assert not lockfile.exists()
 
 
 def test_browser_profile_dir_uses_existing_user_data_dir(monkeypatch, tmp_path: Path) -> None:
@@ -5134,6 +5301,7 @@ def test_read_only_1688_reply_checker_navigates_to_raw_chat_url(
     )
     fake_driver = FakeDriver(incoming_messages=[{"text": "\u53ef\u4ee5", "sender_guess": "supplier"}])
     _patch_fake_selenium(monkeypatch, fake_driver)
+    monkeypatch.setenv("WATCH_1688_CLOSE_BROWSER_AFTER_CHECK", "true")
 
     result = hello_module._sync_read_1688_chat_messages_with_uc(
         raw_chat_url,
@@ -5253,6 +5421,9 @@ def test_read_only_1688_reply_checker_visible_close_after_read_quits_driver(
         "_terminate_browser_profile_processes",
         lambda processes: tuple(terminated.extend(process.process_id for process in processes) or ()),
     )
+    monkeypatch.setenv("WATCH_1688_CLOSE_BROWSER_AFTER_CHECK", "true")
+    monkeypatch.setenv("KEEP_1688_BROWSER_OPEN", "true")
+    monkeypatch.setenv("CLOSE_1688_BROWSER_ON_SUCCESS", "false")
     hello_module._OPEN_MANUAL_AUTH_DRIVERS.clear()
 
     result = hello_module._sync_read_1688_chat_messages_with_uc(
@@ -5265,13 +5436,77 @@ def test_read_only_1688_reply_checker_visible_close_after_read_quits_driver(
         0.01,
         0.01,
         True,
-        True,
+        False,
     )
 
     assert result.success is True
     assert fake_driver.quit_called is True
     assert fake_driver not in hello_module._OPEN_MANUAL_AUTH_DRIVERS
     assert terminated == []
+
+
+def test_read_only_1688_reply_checker_keeps_browser_open_when_configured(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    chat_url = "https://air.1688.com/app/ocms-fusion-components-1688/def_cbu_web_im/?offerId=123&touid=SupplierX"
+    fake_driver = FakeDriver(incoming_messages=[{"text": "\u53ef\u4ee5", "sender_guess": "supplier"}])
+    _patch_fake_selenium(monkeypatch, fake_driver)
+    monkeypatch.setenv("WATCH_1688_CLOSE_BROWSER_AFTER_CHECK", "false")
+    monkeypatch.setenv("KEEP_1688_BROWSER_OPEN", "true")
+    monkeypatch.setenv("CLOSE_1688_BROWSER_ON_SUCCESS", "true")
+    hello_module._OPEN_MANUAL_AUTH_DRIVERS.clear()
+
+    result = hello_module._sync_read_1688_chat_messages_with_uc(
+        chat_url,
+        str(tmp_path / "profile"),
+        "123",
+        None,
+        80,
+        1.0,
+        0.01,
+        0.01,
+        True,
+        False,
+    )
+
+    assert result.success is True
+    assert fake_driver.quit_called is False
+    assert hello_module._OPEN_MANUAL_AUTH_DRIVERS == [fake_driver]
+    hello_module._OPEN_MANUAL_AUTH_DRIVERS.clear()
+
+
+def test_read_only_1688_reply_checker_failure_after_driver_creation_quits_driver(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    chat_url = "https://air.1688.com/app/ocms-fusion-components-1688/def_cbu_web_im/?offerId=123"
+    fake_driver = FakeDriver()
+    _patch_fake_selenium(monkeypatch, fake_driver)
+    monkeypatch.setenv("WATCH_1688_CLOSE_BROWSER_AFTER_CHECK", "false")
+    monkeypatch.delenv("KEEP_1688_BROWSER_OPEN", raising=False)
+    monkeypatch.setenv("CLOSE_1688_BROWSER_ON_SUCCESS", "true")
+    monkeypatch.setattr(hello_module, "_browser_process_records", lambda: ())
+    monkeypatch.setattr(
+        hello_module,
+        "_open_read_only_chat_in_dedicated_tab",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("chat open exploded")),
+    )
+
+    result = hello_module._sync_read_1688_chat_messages_with_uc(
+        chat_url,
+        str(tmp_path / "profile"),
+        "123",
+        None,
+        80,
+        1.0,
+        0.01,
+        0.01,
+    )
+
+    assert result.success is False
+    assert result.error == "RuntimeError"
+    assert fake_driver.quit_called is True
 
 
 def test_read_only_1688_reply_checker_close_after_read_uses_fresh_driver_each_tick(

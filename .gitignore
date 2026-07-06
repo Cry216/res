@@ -14,6 +14,7 @@ app.db-wal
 *.sqlite3
 
 # Temporary / local runtime files
+.runtime/
 dump.rdb
 *.log
 browser_profiles/
