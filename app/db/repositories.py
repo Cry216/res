@@ -13,7 +13,10 @@ from sqlalchemy import desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.core.config import get_max_active_1688_watch_per_user as _read_max_active_1688_watch_per_user
+from app.core.config import (
+    get_max_active_1688_watch_per_user as _read_max_active_1688_watch_per_user,
+    get_supplier_1688_profile_root,
+)
 from app.db.models import (
     Analysis,
     ApiUsage,
@@ -76,7 +79,7 @@ async def get_or_create_user(
 
 def resolve_user_1688_profile_dir(telegram_user_id: int) -> str:
     normalized_id = _normalize_telegram_user_id(telegram_user_id)
-    return f"browser_profiles/client_{normalized_id}"
+    return str(get_supplier_1688_profile_root() / f"client_{normalized_id}")
 
 
 async def get_user_1688_session(

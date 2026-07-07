@@ -13,7 +13,12 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from app.browser.controller_1688 import CONTACT_INFO_BLOCKER_ERROR, CONTACT_INFO_BLOCKER_MANUAL_MESSAGE
 from app.bot.deal_brief import format_1688_deal_brief
-from app.core.config import get_public_1688_auth_base_url
+from app.core.config import (
+    PUBLIC_1688_AUTH_CONFIG_ERROR,
+    Public1688AuthBaseUrlConfigurationError,
+    get_public_1688_auth_base_url,
+    require_public_1688_auth_base_url,
+)
 from app.db.repositories import (
     get_pending_1688_reply_suggestion,
     get_negotiation_task,
@@ -177,6 +182,11 @@ _NEGOTIATE_1688_BROWSER_LOCK = asyncio.Lock()
 
 @router.message(Command("connect_1688"))
 async def connect_1688_handler(message: Message) -> None:
+    try:
+        require_public_1688_auth_base_url()
+    except Public1688AuthBaseUrlConfigurationError:
+        await message.answer(PUBLIC_1688_AUTH_CONFIG_ERROR, disable_web_page_preview=True)
+        return
     session = await user_1688_session_service.prepare_connection(_telegram_id(message))
     text = format_connect_1688_result(session)
     reply_markup = build_connect_1688_keyboard(session.latest_auth_link)
@@ -1294,17 +1304,19 @@ def format_check_1688_reply_result(outcome: Check1688ReplyOutcome) -> str:
 
 
 def format_connect_1688_result(session: User1688SessionView) -> str:
-    auth_link = session.latest_auth_link or "http://localhost:8000/auth/1688/<token>"
-    lines = [
-        "Ваш личный профиль 1688 подготовлен.",
-        "Временная ссылка для входа:",
-        auth_link,
-        "",
-        "Ссылка действует 15 минут.",
-    ]
-    if _is_local_auth_link(auth_link):
-        lines.extend(LOCAL_1688_AUTH_LINK_WARNING_LINES)
-    return "\n".join(lines)
+    auth_link = str(session.latest_auth_link or "").strip() or "(auth link unavailable)"
+    expires_at = _datetime_short_text(session.latest_auth_session_expires_at) or "unknown"
+    return "\n".join(
+        (
+            "Your personal 1688 profile is prepared",
+            "Login link:",
+            auth_link,
+            "",
+            f"Expiration time: {expires_at} UTC",
+            "Warning: open this link only through a reachable public VPS/domain URL.",
+            "Check status: /browser_status_1688",
+        )
+    )
 
 
 def build_connect_1688_keyboard(auth_link: str | None) -> InlineKeyboardMarkup | None:

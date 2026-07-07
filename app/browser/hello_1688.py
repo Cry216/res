@@ -84,6 +84,12 @@ CAPTCHA_OR_LOGIN_LOCATORS = (
     (By.CSS_SELECTOR, ".baxia-dialog"),
     (By.CSS_SELECTOR, ".nc-container"),
 )
+_READ_ONLY_LOGIN_UI_MARKERS = (
+    "\u5bc6\u7801\u767b\u5f55",  # password login
+    "\u77ed\u4fe1\u767b\u5f55",  # SMS login
+    "\u8d26\u53f7\u540d/\u90ae\u7bb1/\u624b\u673a\u53f7",  # account/email/mobile
+    "\u4f7f\u75281688/\u6dd8\u5b9dapp\u626b\u7801\u767b\u5f55",  # 1688/Taobao app QR login
+)
 CHAT_ENTRY_LOCATORS = (
     (
         By.XPATH,
@@ -870,7 +876,8 @@ def _sync_read_1688_chat_messages_with_uc(
         _visible_1688_log(f"read_only_chat_ui_ready={str(open_state.chat_ui_ready).lower()}", enabled=visible_debug)
         _visible_1688_log(f"read_only_open_wait_duration_ms={open_wait_duration_ms}", enabled=visible_debug)
 
-        if _looks_like_auth_url(open_state.current_url):
+        if _looks_like_auth_url(open_state.current_url) or _read_only_login_ui_detected(driver):
+            _visible_1688_log("read_only_result=login_required", enabled=visible_debug)
             return result(
                 success=False,
                 browser_started=True,
@@ -903,6 +910,20 @@ def _sync_read_1688_chat_messages_with_uc(
             timeout_seconds=read_timeout_seconds,
             retry_interval_seconds=read_retry_interval_seconds,
         )
+        if _read_only_login_ui_detected(driver, messages=messages):
+            readiness = replace(readiness, ready=False, reason="login_required")
+            _visible_1688_log("read_only_result=login_required", enabled=visible_debug)
+            return result(
+                success=False,
+                messages=[],
+                latest_supplier_messages=[],
+                browser_started=True,
+                chat_opened=False,
+                error="login_required",
+                manual_required=True,
+                counts={},
+                readiness=readiness,
+            )
         retry_attempted = False
         if not _read_only_conversation_is_usable(readiness, counts=counts):
             retry_attempted = True
@@ -13183,6 +13204,20 @@ def _should_close_stale_1688_chat_tab(url: str | None, requested_offer_id: str |
 def _looks_like_auth_url(url: str) -> bool:
     lowered = url.lower()
     return "login.1688.com" in lowered or "login.taobao.com" in lowered
+
+
+def _read_only_login_ui_detected(driver: Any, *, messages: list[Any] | None = None) -> bool:
+    text_parts = [str(getattr(message, "text", "") or "") for message in messages or ()]
+    try:
+        body_text = driver.execute_script(
+            "return document.body ? (document.body.innerText || document.body.textContent || '') : '';"
+        )
+    except (NoSuchWindowException, WebDriverException):
+        body_text = ""
+    text_parts.append(str(body_text or ""))
+    compact_text = re.sub(r"\s+", "", "\n".join(text_parts)).casefold()
+    matched = sum(marker in compact_text for marker in _READ_ONLY_LOGIN_UI_MARKERS)
+    return _READ_ONLY_LOGIN_UI_MARKERS[-1] in compact_text or matched >= 2
 
 
 def _looks_like_chat_candidate(text_or_attrs: str, href: str | None = None) -> bool:

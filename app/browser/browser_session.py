@@ -253,6 +253,27 @@ async def open_persistent_1688_context(telegram_user_id: int) -> AsyncIterator[B
         await _stop_playwright(playwright)
 
 
+@asynccontextmanager
+async def open_persistent_1688_context_for_profile(profile_dir: Path) -> AsyncIterator[BrowserContext]:
+    """Open exactly one managed profile without shared-profile fallback."""
+    from playwright.async_api import async_playwright
+
+    exact_profile_dir = Path(profile_dir).expanduser().resolve(strict=False)
+    exact_profile_dir.mkdir(parents=True, exist_ok=True)
+    playwright = await async_playwright().start()
+    context: BrowserContext | None = None
+    try:
+        context = await _launch_persistent_1688_context(playwright, exact_profile_dir)
+        _configure_context(context)
+        await _restore_storage_state(context, exact_profile_dir)
+        yield context
+    finally:
+        if context is not None:
+            await _snapshot_storage_state(context, exact_profile_dir, trigger="auth_broker_close")
+            await _close_context_safely(context)
+        await _stop_playwright(playwright)
+
+
 def browser_error_message(kind: str) -> str:
     if kind in {"missing_playwright", "missing_browser"}:
         return (

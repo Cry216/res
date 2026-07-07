@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from app.bot import admin_logs
 from app.browser import hello_1688 as hello_module
@@ -34,6 +37,14 @@ class FakeAdminService:
 
     def is_admin(self, telegram_user_id: int | None) -> bool:
         return self.allowed
+
+
+class FakeUser1688SessionService:
+    def __init__(self, auth_status: str) -> None:
+        self.auth_status = auth_status
+
+    async def get_status(self, telegram_user_id: int):
+        return SimpleNamespace(telegram_user_id=telegram_user_id, auth_status=self.auth_status)
 
 
 def _process(
@@ -76,8 +87,28 @@ def test_non_admin_cannot_use_browser_profile_commands(monkeypatch) -> None:
     asyncio.run(run())
 
 
-def test_admin_can_get_status_without_launching_browser(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("auth_status", "expected_login_status"),
+    (
+        ("connected", "connected"),
+        ("waiting_for_login", "waiting for login"),
+        ("expired", "expired"),
+        ("failed", "failed"),
+        ("not_connected", "login required / not connected"),
+    ),
+)
+def test_admin_can_get_status_without_launching_browser(
+    auth_status: str,
+    expected_login_status: str,
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
     monkeypatch.setattr(admin_logs, "local_owner_log_service", FakeAdminService(True))
+    monkeypatch.setattr(
+        admin_logs,
+        "user_1688_session_service",
+        FakeUser1688SessionService(auth_status),
+    )
     status = BrowserProfileAdminStatus(
         profile_root=str(tmp_path),
         profile_dir=str(tmp_path / "client_42"),
@@ -100,6 +131,8 @@ def test_admin_can_get_status_without_launching_browser(monkeypatch, tmp_path: P
         assert len(message.answers) == 1
         assert "current user id: 42" in message.answers[0]
         assert "admin allowed: yes" in message.answers[0]
+        assert f"auth status from DB: {auth_status}" in message.answers[0]
+        assert f"1688 login status: {expected_login_status}" in message.answers[0]
         assert "bot would consider profile busy: no" in message.answers[0]
         assert admin_logs.NO_1688_ACTION_TEXT in message.answers[0]
 

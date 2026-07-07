@@ -4187,6 +4187,7 @@ class FakeDriver:
         read_only_central_message_area_found: bool = True,
         read_only_chat_history_loaded: bool = True,
         read_only_active_contact_text: str = "current supplier",
+        page_body_text: str = "",
         initial_url: str = "",
         initial_title: str = "1688 product",
         web_version_popup_available: bool = False,
@@ -4238,6 +4239,7 @@ class FakeDriver:
         self.read_only_central_message_area_found = read_only_central_message_area_found
         self.read_only_chat_history_loaded = read_only_chat_history_loaded
         self.read_only_active_contact_text = read_only_active_contact_text
+        self.page_body_text = page_body_text
         self.web_version_popup_available = web_version_popup_available
         self.web_version_popup_buttons = (
             list(web_version_popup_buttons)
@@ -4472,6 +4474,8 @@ class FakeDriver:
         recorded_script = "visible_1688_fast_supplier_help_button" if "visible_1688_fast_supplier_help_button" in script else script
         self.scripts.append(recorded_script)
         element = args[0] if args else None
+        if script.startswith("return document.body ?"):
+            return self.page_body_text
         if "return document.readyState" in script:
             return "interactive"
         if "visible_1688_product_usable" in script:
@@ -5794,6 +5798,47 @@ def test_read_only_1688_reply_checker_reports_chat_not_loaded_when_no_contact_se
     assert "read_only_result=reply_found" not in output
     assert fake_driver.contact_click_count == 0
     assert fake_driver.reconnect_click_count == 0
+    assert fake_driver.chat_input.send_keys_calls == []
+    assert fake_driver.send_button.clicked is False
+
+
+def test_read_only_1688_reply_checker_treats_login_ui_as_login_required(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    login_ui_text = (
+        "\u5bc6\u7801\u767b\u5f55 \u77ed\u4fe1\u767b\u5f55 "
+        "\u8d26\u53f7\u540d/\u90ae\u7bb1/\u624b\u673a\u53f7 \u767b\u5f55 "
+        "\u4f7f\u7528 1688 / \u6dd8\u5b9dApp \u626b\u7801\u767b\u5f55"
+    )
+    fake_driver = FakeDriver(
+        iframe_count=1,
+        page_body_text=login_ui_text,
+        incoming_messages=[{"text": login_ui_text, "sender_guess": "supplier"}],
+    )
+    _patch_fake_selenium(monkeypatch, fake_driver)
+
+    result = hello_module._sync_read_1688_chat_messages_with_uc(
+        "https://air.1688.com/app/ocms-fusion-components-1688/def_cbu_web_im/?offerId=123",
+        str(tmp_path / "profile"),
+        "123",
+        None,
+        80,
+        1.0,
+        0.01,
+        0.01,
+    )
+
+    output = capsys.readouterr().out
+    assert result.success is False
+    assert result.error == "login_required"
+    assert result.manual_required is True
+    assert result.messages == []
+    assert result.latest_supplier_messages == []
+    assert result.supplier_messages_count == 0
+    assert "read_only_result=login_required" in output
+    assert "read_only_result=reply_found" not in output
     assert fake_driver.chat_input.send_keys_calls == []
     assert fake_driver.send_button.clicked is False
 

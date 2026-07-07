@@ -55,7 +55,7 @@ Required commercial deployment settings:
 | `SUPPLIER_1688_PROFILE_ROOT` | Absolute or repo-relative path to `browser_profiles_commercial` |
 | `LOCAL_OWNER_LOG_DB_PATH` | `data_commercial/local_owner_logs.db` |
 | `EXPORTS_DIR` | `exports_commercial` |
-| `PUBLIC_1688_AUTH_BASE_URL` | Public HTTPS base URL used by the existing 1688 auth flow |
+| `PUBLIC_1688_AUTH_BASE_URL` | Reachable public base URL ending in `/auth/1688`; placeholders, localhost, and private addresses are rejected |
 | `ENV` / `ENVIRONMENT` | `production` |
 | `UC_CHROME_VERSION_MAIN` | Leave empty for existing auto-detection, or set only to the installed Chrome major version when required |
 
@@ -70,6 +70,66 @@ Telegram setup checks:
 - [ ] Set `ADMIN_TELEGRAM_IDS` to the comma-separated Telegram user IDs allowed to run admin diagnostics and cleanup.
 
 Never commit `.env`, `commercial_app.db`, or a browser profile.
+
+### Commercial Linux VPS auth endpoint
+
+For the current VPS layout, use the same profile root for the bot and auth-session metadata:
+
+```text
+SUPPLIER_1688_PROFILE_ROOT=/opt/techno1688/Research-products-commercial/browser_profiles_commercial
+```
+
+For a temporary direct-IP test on the stated VPS, configure:
+
+```text
+PUBLIC_1688_AUTH_BASE_URL=http://93.170.73.239:8000/auth/1688
+```
+
+For the real domain behind TLS, configure:
+
+```text
+PUBLIC_1688_AUTH_BASE_URL=https://<domain>/auth/1688
+```
+
+`run_auth_server.py` currently binds `127.0.0.1:8000`. This is the correct command when an HTTPS reverse proxy on the same VPS forwards `/auth/1688` to that loopback listener:
+
+```bash
+cd /opt/techno1688/Research-products-commercial
+source .venv/bin/activate
+python -B run_auth_server.py
+```
+
+For the temporary direct-IP test only, bind Uvicorn publicly instead:
+
+```bash
+cd /opt/techno1688/Research-products-commercial
+source .venv/bin/activate
+python -B -m uvicorn app.api.main:app --host 0.0.0.0 --port 8000
+```
+
+Open TCP port 8000 only for the direct-IP test and restrict it at the VPS firewall where possible. For production, use the HTTPS domain and reverse proxy; do not expose raw VNC or browser-debugging ports.
+
+Test the existing flow in this order:
+
+1. Send `/connect_1688` in Telegram.
+2. Confirm the link host is the configured public IP/domain and open the link before its expiration time.
+3. Wait for the auth page status to become `waiting_for_scan` and scan the VPS Chrome screenshot QR code with the 1688/Taobao app.
+4. Wait for the page status to become `connected`.
+5. Send `/browser_status_1688` and confirm both `auth status from DB: connected` and `1688 login status: connected`.
+
+The auth server exposes only token-bound routes:
+
+- `GET /auth/1688/<token>` starts or resumes the exact per-user VPS Chrome auth browser.
+- `GET /auth/1688/<token>/status` returns the broker status.
+- `GET /auth/1688/<token>/screenshot` returns the latest in-memory PNG screenshot.
+
+The screenshot route does not accept or serve filesystem paths. Invalid, revoked, or expired tokens cannot read status or screenshots. Run one Uvicorn worker for this MVP because browser ownership and screenshots are held in the auth-server process. The broker holds the existing per-profile lock, never types or sends supplier messages, and closes/cleans the exact profile after connection, failure, cancellation, or token expiration.
+
+Ensure Playwright and its browser dependency are installed in the same virtual environment used by the auth server:
+
+```bash
+python -m playwright install chromium
+```
 
 ## 4. Protect SQLite and runtime directories
 

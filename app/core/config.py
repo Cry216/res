@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+from ipaddress import ip_address
 from os import getenv
 from pathlib import Path
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
@@ -18,6 +20,14 @@ TOKEN_PLACEHOLDERS = {
     "paste_your_real_telegram_bot_token_here",
     "your_telegram_bot_token_here",
 }
+
+PUBLIC_1688_AUTH_CONFIG_ERROR = (
+    "1688 auth link is not configured. Set PUBLIC_1688_AUTH_BASE_URL to your VPS domain or public IP auth endpoint."
+)
+
+
+class Public1688AuthBaseUrlConfigurationError(RuntimeError):
+    pass
 
 DEFAULT_MAX_ACTIVE_1688_WATCH_PER_USER = 3
 DEFAULT_WATCH_1688_REPLY_INTERVAL_SECONDS = 1200
@@ -201,6 +211,39 @@ def _env_path(name: str, default: Path) -> Path:
 
 def get_public_1688_auth_base_url() -> str:
     return getenv("PUBLIC_1688_AUTH_BASE_URL", "").strip().rstrip("/")
+
+
+def require_public_1688_auth_base_url() -> str:
+    value = get_public_1688_auth_base_url()
+    if not _is_reachable_public_1688_auth_base_url(value):
+        raise Public1688AuthBaseUrlConfigurationError(PUBLIC_1688_AUTH_CONFIG_ERROR)
+    return value
+
+
+def get_supplier_1688_profile_root() -> Path:
+    configured = (
+        getenv("SUPPLIER_1688_PROFILE_ROOT")
+        or getenv("NEGOTIATOR_USER_PROFILE_ROOT")
+        or ""
+    ).strip()
+    return Path(configured).expanduser() if configured else Path("browser_profiles")
+
+
+def _is_reachable_public_1688_auth_base_url(value: str) -> bool:
+    parsed = urlparse(str(value or "").strip())
+    host = (parsed.hostname or "").strip().lower()
+    if parsed.scheme.lower() not in {"http", "https"} or not host:
+        return False
+    if host == "your-commercial-domain.example" or host.endswith(
+        (".example", ".localhost", ".local", ".test", ".invalid")
+    ):
+        return False
+    if host in {"localhost", "host.docker.internal"}:
+        return False
+    try:
+        return ip_address(host).is_global
+    except ValueError:
+        return "." in host
 
 
 def get_max_active_1688_watch_per_user() -> int:

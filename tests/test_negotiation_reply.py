@@ -2627,10 +2627,11 @@ def test_connect_1688_handler_prepares_personal_session_without_browser_or_send(
                 latest_auth_session_status="created",
                 latest_auth_session_expires_at=datetime(2026, 6, 21, 10, 15, tzinfo=timezone.utc),
                 latest_auth_session_public_id="public-42",
-                latest_auth_link="http://localhost:8000/auth/1688/raw-token-42",
+                latest_auth_link="http://93.170.73.239:8000/auth/1688/raw-token-42",
             )
 
     async def run() -> None:
+        monkeypatch.setenv("PUBLIC_1688_AUTH_BASE_URL", "http://93.170.73.239:8000/auth/1688")
         service = FakeUser1688SessionService()
         monkeypatch.setattr(bot_module, "user_1688_session_service", service)
         _install_exploding_1688_side_effects(monkeypatch, bot_module)
@@ -2647,19 +2648,19 @@ def test_connect_1688_handler_prepares_personal_session_without_browser_or_send(
                 latest_auth_session_status="created",
                 latest_auth_session_expires_at=datetime(2026, 6, 21, 10, 15, tzinfo=timezone.utc),
                 latest_auth_session_public_id="public-42",
-                latest_auth_link="http://localhost:8000/auth/1688/raw-token-42",
+                latest_auth_link="http://93.170.73.239:8000/auth/1688/raw-token-42",
             )
         )
         text, kwargs = msg.answers[0]
         assert text == expected_text
         assert kwargs["disable_web_page_preview"] is True
         assert kwargs["reply_markup"] is None
-        assert "Ваш личный профиль 1688 подготовлен." in text
-        assert "Временная ссылка для входа:" in text
-        assert "\nhttp://localhost:8000/auth/1688/raw-token-42" in text
-        assert "Локальная ссылка не может быть кнопкой Telegram." in text
-        assert "Откройте ссылку на этом же компьютере, где запущен auth-server." in text
-        assert "С телефона localhost не откроется до подключения VPS/домена." in text
+        assert "Your personal 1688 profile is prepared" in text
+        assert "Login link:" in text
+        assert "\nhttp://93.170.73.239:8000/auth/1688/raw-token-42" in text
+        assert "Expiration time: 2026-06-21 10:15 UTC" in text
+        assert "reachable public VPS/domain URL" in text
+        assert "Check status: /browser_status_1688" in text
         assert "token_hash" not in text
         assert hashlib.sha256(b"raw-token-42").hexdigest() not in text
 
@@ -2686,6 +2687,7 @@ def test_connect_1688_handler_attaches_keyboard_for_public_https_link(monkeypatc
             )
 
     async def run() -> None:
+        monkeypatch.setenv("PUBLIC_1688_AUTH_BASE_URL", "https://auth.example.com/auth/1688")
         service = FakeUser1688SessionService()
         monkeypatch.setattr(bot_module, "user_1688_session_service", service)
         _install_exploding_1688_side_effects(monkeypatch, bot_module)
@@ -2746,6 +2748,7 @@ def test_connect_1688_button_bad_request_falls_back_without_second_session(monke
             await super().answer(text, **kwargs)
 
     async def run() -> None:
+        monkeypatch.setenv("PUBLIC_1688_AUTH_BASE_URL", "https://auth.example.com/auth/1688")
         service = FakeUser1688SessionService()
         monkeypatch.setattr(bot_module, "user_1688_session_service", service)
         _install_exploding_1688_side_effects(monkeypatch, bot_module)
@@ -2765,6 +2768,44 @@ def test_connect_1688_button_bad_request_falls_back_without_second_session(monke
         assert raw_token not in caplog.text
         assert token_hash not in caplog.text
         assert "connect_1688_inline_keyboard_invalid_url_fallback host=auth.example.com" in caplog.text
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "configured_value",
+    (
+        None,
+        "https://your-commercial-domain.example/auth/1688",
+        "http://localhost:8000/auth/1688",
+    ),
+)
+def test_connect_1688_rejects_missing_or_placeholder_public_auth_base(
+    configured_value: str | None,
+    monkeypatch,
+) -> None:
+    import app.bot.negotiation_1688 as bot_module
+
+    class ExplodingSessionService:
+        async def prepare_connection(self, telegram_user_id: int) -> User1688SessionView:
+            raise AssertionError(f"auth session must not be created for {telegram_user_id}")
+
+    async def run() -> None:
+        if configured_value is None:
+            monkeypatch.delenv("PUBLIC_1688_AUTH_BASE_URL", raising=False)
+        else:
+            monkeypatch.setenv("PUBLIC_1688_AUTH_BASE_URL", configured_value)
+        monkeypatch.setattr(bot_module, "user_1688_session_service", ExplodingSessionService())
+
+        msg = FakeMessage("/connect_1688", user_id=42)
+        await connect_1688_handler(msg)
+
+        assert msg.answers == [
+            (
+                "1688 auth link is not configured. Set PUBLIC_1688_AUTH_BASE_URL to your VPS domain or public IP auth endpoint.",
+                {"disable_web_page_preview": True},
+            )
+        ]
 
     asyncio.run(run())
 

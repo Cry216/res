@@ -11,6 +11,7 @@ from app.browser.profile_1688_admin import (
     get_browser_profile_status_1688,
 )
 from app.services.local_owner_log_service import local_owner_log_service
+from app.services.user_1688_session_service import user_1688_session_service
 
 router = Router()
 
@@ -111,6 +112,14 @@ async def browser_status_1688_handler(message: Message) -> None:
         )
         return
 
+    try:
+        user_session = await user_1688_session_service.get_status(telegram_user_id)
+        db_auth_status = str(user_session.auth_status or "not_connected").strip()
+        login_status = _login_status_text(db_auth_status)
+    except Exception:
+        db_auth_status = "unavailable"
+        login_status = "login required / not connected"
+
     process_ids = (
         ", ".join(str(process_id) for process_id in status.matching_process_ids[:10])
         or "none"
@@ -123,6 +132,8 @@ async def browser_status_1688_handler(message: Message) -> None:
         f"- profile root: {status.profile_root}\n"
         f"- profile dir: {status.profile_dir}\n"
         f"- profile dir exists: {_yes_no(status.profile_dir_exists)}\n"
+        f"- auth status from DB: {db_auth_status}\n"
+        f"- 1688 login status: {login_status}\n"
         f"- lock files exist: {_yes_no(bool(status.lock_files))}\n"
         f"- lock files:\n{lock_files}\n"
         f"- matching Chrome process count: {status.matching_process_count}\n"
@@ -182,3 +193,16 @@ def _telegram_id_from_message(message: Message) -> int:
 
 def _yes_no(value: bool) -> str:
     return "yes" if value else "no"
+
+
+def _login_status_text(auth_status: str) -> str:
+    normalized = str(auth_status or "").strip()
+    if normalized == "connected":
+        return "connected"
+    if normalized in {"auth_link_pending", "waiting_for_login"}:
+        return "waiting for login"
+    if normalized == "expired":
+        return "expired"
+    if normalized == "failed":
+        return "failed"
+    return "login required / not connected"

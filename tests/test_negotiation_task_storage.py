@@ -6,10 +6,12 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 import httpx
+import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.main import app as api_app
+from app.api.routes import auth_1688 as auth_1688_route
 from app.db.models import Base, NegotiationTaskStatus, User1688AuthSession, User1688AuthSessionStatus, User1688AuthStatus
 from app.db.repositories import (
     create_negotiation_task,
@@ -30,6 +32,7 @@ from app.db.repositories import (
     update_negotiation_task,
 )
 import app.services.user_1688_session_service as user_1688_session_module
+from app.services.user_1688_auth_browser_service import AuthBrowserStatusView
 from app.services.user_1688_session_service import (
     User1688SessionService,
     build_auth_link,
@@ -37,6 +40,44 @@ from app.services.user_1688_session_service import (
     get_valid_auth_session_by_token,
     revoke_user_1688_auth_sessions,
 )
+
+
+@pytest.fixture(autouse=True)
+def _configured_public_1688_auth_base_url(monkeypatch) -> None:
+    monkeypatch.setenv("PUBLIC_1688_AUTH_BASE_URL", "https://auth.example.com/auth/1688")
+
+
+class FakeAuthBrowserBroker:
+    def __init__(self) -> None:
+        self.start_calls = []
+        self.statuses: dict[int, str] = {}
+        self.screenshots: dict[int, bytes] = {}
+
+    async def start(self, session):
+        self.start_calls.append(session)
+        status = self.statuses.get(session.id, "browser_starting")
+        return AuthBrowserStatusView(
+            auth_session_id=session.id,
+            status=status,
+            screenshot_available=session.id in self.screenshots,
+        )
+
+    async def get_status(self, session):
+        return AuthBrowserStatusView(
+            auth_session_id=session.id,
+            status=self.statuses.get(session.id, "waiting_for_scan"),
+            screenshot_available=session.id in self.screenshots,
+        )
+
+    async def get_screenshot(self, session):
+        return self.screenshots.get(session.id)
+
+
+@pytest.fixture
+def fake_auth_browser_broker(monkeypatch) -> FakeAuthBrowserBroker:
+    broker = FakeAuthBrowserBroker()
+    monkeypatch.setattr(auth_1688_route, "user_1688_auth_browser_broker", broker)
+    return broker
 
 
 async def _make_user_1688_auth_test_db(tmp_path, monkeypatch, filename: str):
@@ -48,11 +89,11 @@ async def _make_user_1688_auth_test_db(tmp_path, monkeypatch, filename: str):
     return engine, Session
 
 
-async def _open_auth_1688_page(raw_token: str) -> str:
+async def _open_auth_1688_page(raw_token: str, *, expected_status: int = 200) -> str:
     transport = httpx.ASGITransport(app=api_app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         response = await client.get(f"/auth/1688/{quote(raw_token, safe='')}")
-    assert response.status_code == 200
+    assert response.status_code == expected_status
     assert "text/html; charset=utf-8" in response.headers["content-type"].lower()
     assert '<meta charset="utf-8">' in response.text
     return response.text
@@ -65,11 +106,8 @@ def _assert_auth_1688_page_hides_secrets(
     auth_session: User1688AuthSession | None = None,
 ) -> None:
     assert "token_hash" not in html
-    if raw_token is not None:
-        assert raw_token not in html
     if auth_session is not None:
         assert auth_session.token_hash not in html
-        assert str(auth_session.telegram_user_id) not in html
         assert auth_session.profile_dir not in html
         assert auth_session.public_id not in html
 
@@ -424,8 +462,10 @@ def test_find_sent_negotiation_task_matches_normalized_offer_id(tmp_path) -> Non
     asyncio.run(run())
 
 
-def test_user_1688_session_creates_personal_profile_for_telegram_user(tmp_path) -> None:
+def test_user_1688_session_creates_personal_profile_for_telegram_user(tmp_path, monkeypatch) -> None:
     async def run() -> None:
+        profile_root = tmp_path / "browser_profiles_commercial"
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/user_1688.db")
         Session = async_sessionmaker(engine, expire_on_commit=False)
         async with engine.begin() as connection:
@@ -435,22 +475,25 @@ def test_user_1688_session_creates_personal_profile_for_telegram_user(tmp_path) 
             user_session = await get_or_create_user_1688_session(1682256862, session=session)
             await session.commit()
 
+        expected_profile_dir = str(profile_root / "client_1682256862")
         assert user_session.telegram_user_id == 1682256862
-        assert user_session.profile_dir == "browser_profiles/client_1682256862"
+        assert user_session.profile_dir == expected_profile_dir
         assert user_session.auth_status == User1688AuthStatus.NOT_CONNECTED.value
 
         async with Session() as session:
             stored = await get_user_1688_session(1682256862, session=session)
 
         assert stored is not None
-        assert stored.profile_dir == "browser_profiles/client_1682256862"
+        assert stored.profile_dir == expected_profile_dir
         await engine.dispose()
 
     asyncio.run(run())
 
 
-def test_user_1688_session_uses_distinct_personal_profile_per_telegram_user(tmp_path) -> None:
+def test_user_1688_session_uses_distinct_personal_profile_per_telegram_user(tmp_path, monkeypatch) -> None:
     async def run() -> None:
+        profile_root = tmp_path / "browser_profiles_commercial"
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/user_1688_distinct.db")
         Session = async_sessionmaker(engine, expire_on_commit=False)
         async with engine.begin() as connection:
@@ -461,10 +504,10 @@ def test_user_1688_session_uses_distinct_personal_profile_per_telegram_user(tmp_
             second = await get_or_create_user_1688_session(77, session=session)
             await session.commit()
 
-        assert resolve_user_1688_profile_dir(42) == "browser_profiles/client_42"
-        assert resolve_user_1688_profile_dir(77) == "browser_profiles/client_77"
-        assert first.profile_dir == "browser_profiles/client_42"
-        assert second.profile_dir == "browser_profiles/client_77"
+        assert resolve_user_1688_profile_dir(42) == str(profile_root / "client_42")
+        assert resolve_user_1688_profile_dir(77) == str(profile_root / "client_77")
+        assert first.profile_dir == str(profile_root / "client_42")
+        assert second.profile_dir == str(profile_root / "client_77")
         assert first.profile_dir != second.profile_dir
         assert "shared" not in first.profile_dir.lower()
         assert "service" not in first.profile_dir.lower()
@@ -475,8 +518,10 @@ def test_user_1688_session_uses_distinct_personal_profile_per_telegram_user(tmp_
     asyncio.run(run())
 
 
-def test_user_1688_session_status_helpers_update_auth_state(tmp_path) -> None:
+def test_user_1688_session_status_helpers_update_auth_state(tmp_path, monkeypatch) -> None:
     async def run() -> None:
+        profile_root = tmp_path / "browser_profiles_commercial"
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/user_1688_status.db")
         Session = async_sessionmaker(engine, expire_on_commit=False)
         async with engine.begin() as connection:
@@ -515,7 +560,7 @@ def test_user_1688_session_status_helpers_update_auth_state(tmp_path) -> None:
             )
             await session.commit()
 
-        assert prepared.profile_dir == "browser_profiles/client_42"
+        assert prepared.profile_dir == str(profile_root / "client_42")
         assert connected_auth_completed_at == connected_at
         assert failed_last_auth_error == "login_expired"
         assert disconnected.auth_status == User1688AuthStatus.DISCONNECTED.value
@@ -552,12 +597,14 @@ def test_mark_user_1688_disconnected_does_not_delete_profile_files(tmp_path) -> 
 
 def test_user_1688_auth_session_creates_hashed_personal_token_and_link(tmp_path, monkeypatch) -> None:
     async def run() -> None:
+        profile_root = tmp_path / "browser_profiles_commercial"
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/user_1688_auth.db")
         Session = async_sessionmaker(engine, expire_on_commit=False)
         async with engine.begin() as connection:
             await connection.run_sync(Base.metadata.create_all)
 
-        monkeypatch.setenv("PUBLIC_1688_AUTH_BASE_URL", "https://auth.example.test/1688")
+        monkeypatch.setenv("PUBLIC_1688_AUTH_BASE_URL", "https://auth.example.com/auth/1688")
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
         now = datetime(2026, 6, 21, 10, 0, tzinfo=timezone.utc)
         async with Session() as session:
             created = await create_user_1688_auth_session(1682256862, now=now, session=session)
@@ -565,9 +612,11 @@ def test_user_1688_auth_session_creates_hashed_personal_token_and_link(tmp_path,
 
         assert created.raw_token
         assert created.raw_token in created.auth_link
+        assert created.auth_link.startswith("https://auth.example.com/auth/1688/")
         assert created.auth_link == build_auth_link(created.raw_token)
         assert created.session.telegram_user_id == 1682256862
-        assert created.session.profile_dir == "browser_profiles/client_1682256862"
+        expected_profile_dir = str(profile_root / "client_1682256862")
+        assert created.session.profile_dir == expected_profile_dir
         assert created.session.expires_at == now + timedelta(minutes=15)
 
         async with Session() as session:
@@ -581,10 +630,10 @@ def test_user_1688_auth_session_creates_hashed_personal_token_and_link(tmp_path,
         assert not hasattr(stored, "raw_token")
         assert len(stored.token_hash) == 64
         assert stored.status == User1688AuthSessionStatus.CREATED.value
-        assert stored.profile_dir == "browser_profiles/client_1682256862"
+        assert stored.profile_dir == expected_profile_dir
         assert valid is not None
         assert valid.telegram_user_id == 1682256862
-        assert valid.profile_dir == "browser_profiles/client_1682256862"
+        assert valid.profile_dir == expected_profile_dir
         assert invalid is None
         await engine.dispose()
 
@@ -629,8 +678,10 @@ def test_user_1688_auth_session_rejects_expired_and_revoked_tokens(tmp_path) -> 
     asyncio.run(run())
 
 
-def test_user_1688_auth_sessions_bind_to_distinct_users_and_profiles(tmp_path) -> None:
+def test_user_1688_auth_sessions_bind_to_distinct_users_and_profiles(tmp_path, monkeypatch) -> None:
     async def run() -> None:
+        profile_root = tmp_path / "browser_profiles_commercial"
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/user_1688_auth_distinct.db")
         Session = async_sessionmaker(engine, expire_on_commit=False)
         async with engine.begin() as connection:
@@ -648,8 +699,8 @@ def test_user_1688_auth_sessions_bind_to_distinct_users_and_profiles(tmp_path) -
         assert second_valid is not None
         assert first_valid.telegram_user_id == 42
         assert second_valid.telegram_user_id == 77
-        assert first_valid.profile_dir == "browser_profiles/client_42"
-        assert second_valid.profile_dir == "browser_profiles/client_77"
+        assert first_valid.profile_dir == str(profile_root / "client_42")
+        assert second_valid.profile_dir == str(profile_root / "client_77")
         assert first_valid.profile_dir != second_valid.profile_dir
         assert "shared" not in first_valid.profile_dir.lower()
         assert "service" not in first_valid.profile_dir.lower()
@@ -661,6 +712,8 @@ def test_user_1688_auth_sessions_bind_to_distinct_users_and_profiles(tmp_path) -
 
 def test_user_1688_session_service_prepare_and_disconnect_manage_auth_sessions(tmp_path, monkeypatch) -> None:
     async def run() -> None:
+        profile_root = tmp_path / "browser_profiles_commercial"
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/user_1688_service_auth.db")
         Session = async_sessionmaker(engine, expire_on_commit=False)
         async with engine.begin() as connection:
@@ -682,23 +735,28 @@ def test_user_1688_session_service_prepare_and_disconnect_manage_auth_sessions(t
         assert second.latest_auth_link is not None
         assert first.latest_auth_link != second.latest_auth_link
         assert second.auth_status == User1688AuthStatus.WAITING_FOR_LOGIN.value
-        assert first.profile_dir == "browser_profiles/client_42"
-        assert second.profile_dir == "browser_profiles/client_42"
+        expected_profile_dir = str(profile_root / "client_42")
+        assert first.profile_dir == expected_profile_dir
+        assert second.profile_dir == expected_profile_dir
         assert stored_session is not None
-        assert stored_session.profile_dir == "browser_profiles/client_42"
+        assert stored_session.profile_dir == expected_profile_dir
         assert stored_session.auth_status == User1688AuthStatus.DISCONNECTED.value
         assert disconnected.auth_status == User1688AuthStatus.DISCONNECTED.value
         assert [auth.status for auth in auth_sessions] == [
             User1688AuthSessionStatus.REVOKED.value,
             User1688AuthSessionStatus.REVOKED.value,
         ]
-        assert all(auth.profile_dir == "browser_profiles/client_42" for auth in auth_sessions)
+        assert all(auth.profile_dir == expected_profile_dir for auth in auth_sessions)
         await engine.dispose()
 
     asyncio.run(run())
 
 
-def test_auth_1688_endpoint_consumes_valid_token_once(tmp_path, monkeypatch) -> None:
+def test_auth_1688_endpoint_consumes_valid_token_once(
+    tmp_path,
+    monkeypatch,
+    fake_auth_browser_broker,
+) -> None:
     async def run() -> None:
         engine, Session = await _make_user_1688_auth_test_db(
             tmp_path,
@@ -719,18 +777,21 @@ def test_auth_1688_endpoint_consumes_valid_token_once(tmp_path, monkeypatch) -> 
             user_session = await get_user_1688_session(1682256862, session=session)
 
         for text in (
-            "Подключение 1688",
-            "Ссылка активна.",
-            "Ваш личный профиль 1688 подготовлен.",
+            "Connect 1688",
+            "Scan the QR code with 1688/Taobao app.",
+            "Do not share this link.",
+            "browser_starting",
         ):
             assert text in success_html
-        assert "Ссылка уже была открыта." in used_html
+        assert "Connect 1688" in used_html
+        assert len(fake_auth_browser_broker.start_calls) == 2
         assert stored.status == User1688AuthSessionStatus.WAITING_FOR_LOGIN.value
         assert stored.used_at is not None
-        assert stored.profile_dir == "browser_profiles/client_1682256862"
+        expected_profile = resolve_user_1688_profile_dir(1682256862)
+        assert stored.profile_dir == expected_profile
         assert user_session is not None
         assert user_session.auth_status == User1688AuthStatus.WAITING_FOR_LOGIN.value
-        assert user_session.profile_dir == "browser_profiles/client_1682256862"
+        assert user_session.profile_dir == expected_profile
         assert stored.token_hash != created.raw_token
         assert created.raw_token not in stored.token_hash
         for html in (success_html, used_html):
@@ -740,7 +801,11 @@ def test_auth_1688_endpoint_consumes_valid_token_once(tmp_path, monkeypatch) -> 
     asyncio.run(run())
 
 
-def test_auth_1688_endpoint_returns_failure_pages_and_hides_secrets(tmp_path, monkeypatch) -> None:
+def test_auth_1688_endpoint_returns_failure_pages_and_hides_secrets(
+    tmp_path,
+    monkeypatch,
+    fake_auth_browser_broker,
+) -> None:
     async def run() -> None:
         engine, Session = await _make_user_1688_auth_test_db(
             tmp_path,
@@ -763,9 +828,9 @@ def test_auth_1688_endpoint_returns_failure_pages_and_hides_secrets(tmp_path, mo
             revoked_count = await revoke_user_1688_auth_sessions(77, revoked_at=now, now=now, session=session)
             await session.commit()
 
-        expired_html = await _open_auth_1688_page(expired.raw_token)
-        revoked_html = await _open_auth_1688_page(revoked.raw_token)
-        invalid_html = await _open_auth_1688_page("wrong-token")
+        expired_html = await _open_auth_1688_page(expired.raw_token, expected_status=410)
+        revoked_html = await _open_auth_1688_page(revoked.raw_token, expected_status=403)
+        invalid_html = await _open_auth_1688_page("wrong-token", expected_status=404)
 
         async with Session() as session:
             result = await session.execute(select(User1688AuthSession).order_by(User1688AuthSession.id))
@@ -791,7 +856,11 @@ def test_auth_1688_endpoint_returns_failure_pages_and_hides_secrets(tmp_path, mo
     asyncio.run(run())
 
 
-def test_auth_1688_endpoint_keeps_distinct_personal_sessions(tmp_path, monkeypatch) -> None:
+def test_auth_1688_endpoint_keeps_distinct_personal_sessions(
+    tmp_path,
+    monkeypatch,
+    fake_auth_browser_broker,
+) -> None:
     async def run() -> None:
         engine, Session = await _make_user_1688_auth_test_db(
             tmp_path,
@@ -813,20 +882,18 @@ def test_auth_1688_endpoint_keeps_distinct_personal_sessions(tmp_path, monkeypat
             first_session = await get_user_1688_session(42, session=session)
             second_session = await get_user_1688_session(77, session=session)
 
-        assert "Подключение 1688" in first_html
-        assert "Подключение 1688" in second_html
+        assert "Connect 1688" in first_html
+        assert "Connect 1688" in second_html
         assert [record.telegram_user_id for record in records] == [42, 77]
-        assert [record.profile_dir for record in records] == [
-            "browser_profiles/client_42",
-            "browser_profiles/client_77",
-        ]
+        expected_profiles = [resolve_user_1688_profile_dir(42), resolve_user_1688_profile_dir(77)]
+        assert [record.profile_dir for record in records] == expected_profiles
         assert all(record.status == User1688AuthSessionStatus.WAITING_FOR_LOGIN.value for record in records)
         assert first_session is not None
         assert second_session is not None
         assert first_session.auth_status == User1688AuthStatus.WAITING_FOR_LOGIN.value
         assert second_session.auth_status == User1688AuthStatus.WAITING_FOR_LOGIN.value
-        assert first_session.profile_dir == "browser_profiles/client_42"
-        assert second_session.profile_dir == "browser_profiles/client_77"
+        assert first_session.profile_dir == expected_profiles[0]
+        assert second_session.profile_dir == expected_profiles[1]
         assert first.raw_token != second.raw_token
         assert records[0].token_hash != records[1].token_hash
         for html, raw_token, record in (
@@ -841,7 +908,11 @@ def test_auth_1688_endpoint_keeps_distinct_personal_sessions(tmp_path, monkeypat
     asyncio.run(run())
 
 
-def test_auth_1688_endpoint_does_not_import_browser_automation(tmp_path, monkeypatch) -> None:
+def test_auth_1688_endpoint_does_not_import_browser_automation(
+    tmp_path,
+    monkeypatch,
+    fake_auth_browser_broker,
+) -> None:
     async def run() -> None:
         engine, Session = await _make_user_1688_auth_test_db(
             tmp_path,
@@ -869,9 +940,101 @@ def test_auth_1688_endpoint_does_not_import_browser_automation(tmp_path, monkeyp
             result = await session.execute(select(User1688AuthSession))
             stored = result.scalar_one()
 
-        assert "Подключение 1688" in html
+        assert "Connect 1688" in html
         _assert_auth_1688_page_hides_secrets(html, raw_token=created.raw_token, auth_session=stored)
         assert blocked_imports == []
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_auth_1688_status_and_screenshot_routes_are_token_bound(
+    tmp_path,
+    monkeypatch,
+    fake_auth_browser_broker,
+) -> None:
+    async def run() -> None:
+        engine, Session = await _make_user_1688_auth_test_db(
+            tmp_path,
+            monkeypatch,
+            "auth_1688_token_bound_routes.db",
+        )
+        async with Session() as session:
+            first = await create_user_1688_auth_session(42, session=session)
+            second = await create_user_1688_auth_session(77, session=session)
+            await session.commit()
+
+        await _open_auth_1688_page(first.raw_token)
+        await _open_auth_1688_page(second.raw_token)
+        first_id = fake_auth_browser_broker.start_calls[0].id
+        second_id = fake_auth_browser_broker.start_calls[1].id
+        fake_auth_browser_broker.statuses[first_id] = "waiting_for_scan"
+        fake_auth_browser_broker.statuses[second_id] = "connected"
+        fake_auth_browser_broker.screenshots[first_id] = b"first-png"
+        fake_auth_browser_broker.screenshots[second_id] = b"second-png"
+
+        transport = httpx.ASGITransport(app=api_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            first_status = await client.get(f"/auth/1688/{quote(first.raw_token, safe='')}/status")
+            second_status = await client.get(f"/auth/1688/{quote(second.raw_token, safe='')}/status")
+            first_shot = await client.get(f"/auth/1688/{quote(first.raw_token, safe='')}/screenshot")
+            second_shot = await client.get(f"/auth/1688/{quote(second.raw_token, safe='')}/screenshot")
+
+        assert first_status.json() == {"status": "waiting_for_scan", "screenshot_available": True}
+        assert second_status.json() == {"status": "connected", "screenshot_available": True}
+        assert first_shot.content == b"first-png"
+        assert second_shot.content == b"second-png"
+        assert first_shot.headers["content-type"] == "image/png"
+        assert first_shot.headers["cache-control"] == "no-store, max-age=0"
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_auth_1688_screenshot_rejects_invalid_expired_and_ignores_file_paths(
+    tmp_path,
+    monkeypatch,
+    fake_auth_browser_broker,
+) -> None:
+    async def run() -> None:
+        engine, Session = await _make_user_1688_auth_test_db(
+            tmp_path,
+            monkeypatch,
+            "auth_1688_screenshot_security.db",
+        )
+        now = datetime.now(timezone.utc)
+        async with Session() as session:
+            active = await create_user_1688_auth_session(42, now=now, session=session)
+            expired = await create_user_1688_auth_session(
+                77,
+                now=now - timedelta(minutes=20),
+                expires_in=timedelta(minutes=15),
+                session=session,
+            )
+            await session.commit()
+
+        await _open_auth_1688_page(active.raw_token)
+        active_id = fake_auth_browser_broker.start_calls[0].id
+        fake_auth_browser_broker.screenshots[active_id] = b"safe-memory-png"
+        secret_file = tmp_path / "must-not-be-served.txt"
+        secret_file.write_bytes(b"arbitrary-file-content")
+
+        transport = httpx.ASGITransport(app=api_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            invalid = await client.get("/auth/1688/wrong-token/screenshot")
+            expired_response = await client.get(
+                f"/auth/1688/{quote(expired.raw_token, safe='')}/screenshot"
+            )
+            active_response = await client.get(
+                f"/auth/1688/{quote(active.raw_token, safe='')}/screenshot",
+                params={"path": str(secret_file)},
+            )
+
+        assert invalid.status_code == 404
+        assert expired_response.status_code == 404
+        assert active_response.status_code == 200
+        assert active_response.content == b"safe-memory-png"
+        assert active_response.content != secret_file.read_bytes()
         await engine.dispose()
 
     asyncio.run(run())

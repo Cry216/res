@@ -4,6 +4,7 @@ from fastapi import FastAPI
 
 from app.api.routes import analyses, auth_1688, health
 from app.db.session import init_db
+from app.services.user_1688_auth_browser_service import user_1688_auth_browser_broker
 
 
 app = FastAPI(title="Kaspi China Product Finder AI")
@@ -12,6 +13,11 @@ app = FastAPI(title="Kaspi China Product Finder AI")
 @app.on_event("startup")
 async def startup() -> None:
     await init_db()
+
+
+@app.on_event("shutdown")
+async def shutdown() -> None:
+    await user_1688_auth_browser_broker.shutdown()
 
 
 app.include_router(health.router)

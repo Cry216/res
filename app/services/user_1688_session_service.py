@@ -9,7 +9,7 @@ from urllib.parse import quote
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_public_1688_auth_base_url
+from app.core.config import require_public_1688_auth_base_url
 from app.db.models import User1688AuthSession, User1688AuthSessionStatus, User1688AuthStatus, User1688Session
 from app.db.repositories import (
     cleanup_expired_user_1688_auth_session_records,
@@ -20,6 +20,7 @@ from app.db.repositories import (
     get_user_1688_session,
     mark_user_1688_connected,
     mark_user_1688_disconnected,
+    mark_user_1688_failed,
     resolve_user_1688_profile_dir,
     revoke_user_1688_auth_session_records,
     set_user_1688_auth_session_status,
@@ -31,7 +32,6 @@ from app.db.session import AsyncSessionLocal
 DEFAULT_USER_1688_AUTH_SESSION_TTL = timedelta(minutes=15)
 _AUTH_TOKEN_BYTES = 32
 _AUTH_PUBLIC_ID_BYTES = 8
-_DEFAULT_AUTH_BASE_URL = "http://localhost:8000/auth/1688"
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,10 +84,12 @@ class User1688AuthSessionConsumeStatus(str, Enum):
 @dataclass(frozen=True, slots=True)
 class User1688AuthSessionConsumeResult:
     status: User1688AuthSessionConsumeStatus
+    session: User1688AuthSessionView | None = None
 
 
 class User1688SessionService:
     async def prepare_connection(self, telegram_user_id: int) -> User1688SessionView:
+        require_public_1688_auth_base_url()
         now = datetime.now(timezone.utc)
         async with AsyncSessionLocal() as db_session:
             await get_or_create_user_1688_session(telegram_user_id, session=db_session)
@@ -212,6 +214,21 @@ async def consume_user_1688_auth_session_token(
     return await _consume_user_1688_auth_session_token(session, raw_token, now=now)
 
 
+async def get_accessible_auth_session_by_token(
+    raw_token: str,
+    *,
+    now: datetime | None = None,
+    session: AsyncSession | None = None,
+) -> User1688AuthSessionView | None:
+    if session is None:
+        async with AsyncSessionLocal() as local_session:
+            result = await _get_accessible_auth_session_by_token(local_session, raw_token, now=now)
+            await local_session.commit()
+            return result
+
+    return await _get_accessible_auth_session_by_token(session, raw_token, now=now)
+
+
 async def mark_auth_session_waiting_for_login(
     auth_session_id: int,
     *,
@@ -269,6 +286,32 @@ async def mark_auth_session_expired(
     return await _mark_auth_session_expired(session, auth_session_id=auth_session_id, expired_at=expired_at)
 
 
+async def mark_auth_session_failed(
+    auth_session_id: int,
+    *,
+    error: str,
+    failed_at: datetime | None = None,
+    session: AsyncSession | None = None,
+) -> User1688AuthSessionView:
+    if session is None:
+        async with AsyncSessionLocal() as local_session:
+            result = await _mark_auth_session_failed(
+                local_session,
+                auth_session_id=auth_session_id,
+                error=error,
+                failed_at=failed_at,
+            )
+            await local_session.commit()
+            return result
+
+    return await _mark_auth_session_failed(
+        session,
+        auth_session_id=auth_session_id,
+        error=error,
+        failed_at=failed_at,
+    )
+
+
 async def revoke_user_1688_auth_sessions(
     telegram_user_id: int,
     *,
@@ -318,8 +361,7 @@ async def cleanup_expired_auth_sessions(
 
 
 def build_auth_link(raw_token: str) -> str:
-    base_url = get_public_1688_auth_base_url() or _DEFAULT_AUTH_BASE_URL
-    base_url = base_url.rstrip("/") or _DEFAULT_AUTH_BASE_URL
+    base_url = require_public_1688_auth_base_url()
     return f"{base_url}/{quote(str(raw_token), safe='')}"
 
 
@@ -400,8 +442,43 @@ async def _consume_user_1688_auth_session_token(
         await _mark_auth_session_expired(session, auth_session_id=auth_session.id, expired_at=check_now)
         return User1688AuthSessionConsumeResult(status=User1688AuthSessionConsumeStatus.EXPIRED)
 
-    await _mark_auth_session_waiting_for_login(session, auth_session_id=auth_session.id, used_at=check_now)
-    return User1688AuthSessionConsumeResult(status=User1688AuthSessionConsumeStatus.VALID)
+    waiting = await _mark_auth_session_waiting_for_login(
+        session,
+        auth_session_id=auth_session.id,
+        used_at=check_now,
+    )
+    return User1688AuthSessionConsumeResult(
+        status=User1688AuthSessionConsumeStatus.VALID,
+        session=waiting,
+    )
+
+
+async def _get_accessible_auth_session_by_token(
+    session: AsyncSession,
+    raw_token: str,
+    *,
+    now: datetime | None,
+) -> User1688AuthSessionView | None:
+    token = str(raw_token or "").strip()
+    if not token:
+        return None
+    check_now = now or datetime.now(timezone.utc)
+    auth_session = await get_user_1688_auth_session_by_token_hash(_hash_auth_token(token), session=session)
+    if auth_session is None:
+        return None
+    if _auth_session_is_expired(auth_session, now=check_now):
+        if str(auth_session.status) in {
+            User1688AuthSessionStatus.CREATED.value,
+            User1688AuthSessionStatus.WAITING_FOR_LOGIN.value,
+        }:
+            await _mark_auth_session_expired(session, auth_session_id=auth_session.id, expired_at=check_now)
+        return None
+    if str(auth_session.status) in {
+        User1688AuthSessionStatus.REVOKED.value,
+        User1688AuthSessionStatus.EXPIRED.value,
+    }:
+        return None
+    return _auth_session_view(auth_session, now=check_now)
 
 
 async def _mark_auth_session_waiting_for_login(
@@ -464,6 +541,29 @@ async def _mark_auth_session_expired(
         auth_status=User1688AuthStatus.EXPIRED,
         last_check_at=expired_at or datetime.now(timezone.utc),
         last_auth_error="auth_session_expired",
+        session=session,
+    )
+    return _auth_session_view(auth_session)
+
+
+async def _mark_auth_session_failed(
+    session: AsyncSession,
+    *,
+    auth_session_id: int,
+    error: str,
+    failed_at: datetime | None,
+) -> User1688AuthSessionView:
+    failure_time = failed_at or datetime.now(timezone.utc)
+    auth_session = await set_user_1688_auth_session_status(
+        auth_session_id=auth_session_id,
+        status=User1688AuthSessionStatus.FAILED,
+        last_error=str(error or "auth_browser_failed"),
+        session=session,
+    )
+    await mark_user_1688_failed(
+        telegram_user_id=auth_session.telegram_user_id,
+        error=str(error or "auth_browser_failed"),
+        failed_at=failure_time,
         session=session,
     )
     return _auth_session_view(auth_session)
