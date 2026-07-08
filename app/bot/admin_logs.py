@@ -114,11 +114,23 @@ async def browser_status_1688_handler(message: Message) -> None:
 
     try:
         user_session = await user_1688_session_service.get_status(telegram_user_id)
+        latest_auth_session = None
+        latest_method = getattr(user_1688_session_service, "get_latest_auth_session", None)
+        if latest_method is not None:
+            latest_auth_session = await latest_method(telegram_user_id)
         db_auth_status = str(user_session.auth_status or "not_connected").strip()
         login_status = _login_status_text(db_auth_status)
     except Exception:
         db_auth_status = "unavailable"
         login_status = "login required / not connected"
+        latest_auth_session = None
+
+    exact_profile_browser_running = bool(status.matching_process_ids)
+    runtime_browser_assessment = (
+        "possible API runtime or stale auth browser"
+        if exact_profile_browser_running
+        else "runtime_missing_no_browser"
+    )
 
     process_ids = (
         ", ".join(str(process_id) for process_id in status.matching_process_ids[:10])
@@ -134,6 +146,10 @@ async def browser_status_1688_handler(message: Message) -> None:
         f"- profile dir exists: {_yes_no(status.profile_dir_exists)}\n"
         f"- auth status from DB: {db_auth_status}\n"
         f"- 1688 login status: {login_status}\n"
+        f"- latest auth session status: {getattr(latest_auth_session, 'status', None) or 'none'}\n"
+        "- auth runtime visibility: unavailable in Telegram process\n"
+        f"- exact-profile browser running: {_yes_no(exact_profile_browser_running)}\n"
+        f"- runtime/browser assessment: {runtime_browser_assessment}\n"
         f"- lock files exist: {_yes_no(bool(status.lock_files))}\n"
         f"- lock files:\n{lock_files}\n"
         f"- matching Chrome process count: {status.matching_process_count}\n"

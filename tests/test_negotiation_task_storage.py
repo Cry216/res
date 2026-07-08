@@ -50,8 +50,11 @@ def _configured_public_1688_auth_base_url(monkeypatch) -> None:
 class FakeAuthBrowserBroker:
     def __init__(self) -> None:
         self.start_calls = []
+        self.refresh_calls = []
+        self.restart_calls = []
         self.statuses: dict[int, str] = {}
         self.screenshots: dict[int, bytes] = {}
+        self.last_errors: dict[int, str] = {}
 
     async def start(self, session):
         self.start_calls.append(session)
@@ -60,6 +63,8 @@ class FakeAuthBrowserBroker:
             auth_session_id=session.id,
             status=status,
             screenshot_available=session.id in self.screenshots,
+            runtime_active=status not in {"connected", "failed"},
+            last_error=self.last_errors.get(session.id),
         )
 
     async def get_status(self, session):
@@ -67,10 +72,32 @@ class FakeAuthBrowserBroker:
             auth_session_id=session.id,
             status=self.statuses.get(session.id, "waiting_for_scan"),
             screenshot_available=session.id in self.screenshots,
+            runtime_active=self.statuses.get(session.id, "waiting_for_scan") not in {"connected", "failed"},
+            last_error=self.last_errors.get(session.id),
         )
+
+    async def get_runtime_state(self, session):
+        return await self.get_status(session)
 
     async def get_screenshot(self, session):
         return self.screenshots.get(session.id)
+
+    async def refresh_qr_for_session(self, session):
+        self.refresh_calls.append(session)
+        return AuthBrowserStatusView(
+            auth_session_id=session.id,
+            status=self.statuses.get(session.id, "waiting_for_scan"),
+            screenshot_available=session.id in self.screenshots,
+            qr_expired=False,
+            runtime_active=True,
+        )
+
+    async def refresh_qr(self, session):
+        return await self.refresh_qr_for_session(session)
+
+    async def restart_runtime_for_session(self, session):
+        self.restart_calls.append(session)
+        return AuthBrowserStatusView(session.id, "browser_starting", False, runtime_active=True)
 
 
 @pytest.fixture
@@ -720,6 +747,16 @@ def test_user_1688_session_service_prepare_and_disconnect_manage_auth_sessions(t
             await connection.run_sync(Base.metadata.create_all)
 
         monkeypatch.setattr(user_1688_session_module, "AsyncSessionLocal", Session)
+        cleanup_calls = []
+
+        async def fake_cleanup_existing_auth_runtime(*, previous_session, profile_dir):
+            cleanup_calls.append((previous_session, profile_dir))
+
+        monkeypatch.setattr(
+            user_1688_session_module,
+            "_cleanup_existing_auth_runtime",
+            fake_cleanup_existing_auth_runtime,
+        )
         service = User1688SessionService()
 
         first = await service.prepare_connection(42)
@@ -747,6 +784,10 @@ def test_user_1688_session_service_prepare_and_disconnect_manage_auth_sessions(t
             User1688AuthSessionStatus.REVOKED.value,
         ]
         assert all(auth.profile_dir == expected_profile_dir for auth in auth_sessions)
+        assert cleanup_calls[0] == (None, expected_profile_dir)
+        assert cleanup_calls[1][0] is not None
+        assert cleanup_calls[1][0].id == auth_sessions[0].id
+        assert cleanup_calls[1][1] == expected_profile_dir
         await engine.dispose()
 
     asyncio.run(run())
@@ -780,6 +821,9 @@ def test_auth_1688_endpoint_consumes_valid_token_once(
             "Connect 1688",
             "Scan the QR code with 1688/Taobao app.",
             "Do not share this link.",
+            "Refresh status",
+            "Refresh 1688 QR",
+            "Open full screenshot",
             "browser_starting",
         ):
             assert text in success_html
@@ -845,6 +889,9 @@ def test_auth_1688_endpoint_returns_failure_pages_and_hides_secrets(
         assert "Вернитесь в Telegram" in expired_html
         assert "Вернитесь в Telegram" in revoked_html
         assert "Вернитесь в Telegram" in invalid_html
+        for html in (expired_html, revoked_html, invalid_html):
+            assert "This login link expired. Go back to Telegram and run /connect_1688 again." in html
+            assert "setInterval" not in html
         for html, raw_token, record in (
             (expired_html, expired.raw_token, expired_record),
             (revoked_html, revoked.raw_token, revoked_record),
@@ -977,11 +1024,56 @@ def test_auth_1688_status_and_screenshot_routes_are_token_bound(
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
             first_status = await client.get(f"/auth/1688/{quote(first.raw_token, safe='')}/status")
             second_status = await client.get(f"/auth/1688/{quote(second.raw_token, safe='')}/status")
+            first_refresh = await client.post(
+                f"/auth/1688/{quote(first.raw_token, safe='')}/refresh-qr"
+            )
             first_shot = await client.get(f"/auth/1688/{quote(first.raw_token, safe='')}/screenshot")
             second_shot = await client.get(f"/auth/1688/{quote(second.raw_token, safe='')}/screenshot")
 
-        assert first_status.json() == {"status": "waiting_for_scan", "screenshot_available": True}
-        assert second_status.json() == {"status": "connected", "screenshot_available": True}
+        assert first_status.json() == {
+            "status": "waiting_for_scan",
+            "screenshot_available": True,
+            "qr_expired": False,
+            "runtime_active": True,
+            "browser_process_ids": [],
+            "last_error": None,
+            "current_url": None,
+            "qr_scanned": False,
+            "phone_confirmation_pending": False,
+            "login_detection_reason": None,
+            "pages_count": 0,
+            "qr_state_text": None,
+        }
+        assert second_status.json() == {
+            "status": "connected",
+            "screenshot_available": True,
+            "qr_expired": False,
+            "runtime_active": False,
+            "browser_process_ids": [],
+            "last_error": None,
+            "current_url": None,
+            "qr_scanned": False,
+            "phone_confirmation_pending": False,
+            "login_detection_reason": None,
+            "pages_count": 0,
+            "qr_state_text": None,
+        }
+        assert first_refresh.json() == {
+            "ok": True,
+            "status": "waiting_for_scan",
+            "screenshot_available": True,
+            "qr_expired": False,
+            "runtime_active": True,
+            "browser_process_ids": [],
+            "last_error": None,
+            "current_url": None,
+            "qr_scanned": False,
+            "phone_confirmation_pending": False,
+            "login_detection_reason": None,
+            "pages_count": 0,
+            "qr_state_text": None,
+        }
+        assert [session.id for session in fake_auth_browser_broker.refresh_calls] == [first_id]
         assert first_shot.content == b"first-png"
         assert second_shot.content == b"second-png"
         assert first_shot.headers["content-type"] == "image/png"
@@ -1031,7 +1123,8 @@ def test_auth_1688_screenshot_rejects_invalid_expired_and_ignores_file_paths(
             )
 
         assert invalid.status_code == 404
-        assert expired_response.status_code == 404
+        assert expired_response.status_code == 410
+        assert expired_response.json()["detail"]["code"] == "auth_token_expired"
         assert active_response.status_code == 200
         assert active_response.content == b"safe-memory-png"
         assert active_response.content != secret_file.read_bytes()

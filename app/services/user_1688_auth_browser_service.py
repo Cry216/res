@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from os import getenv
 from pathlib import Path
@@ -19,6 +19,7 @@ from app.services.user_1688_session_service import (
     mark_auth_session_connected,
     mark_auth_session_expired,
     mark_auth_session_failed,
+    mark_auth_session_waiting_for_login,
 )
 
 logger = logging.getLogger(__name__)
@@ -27,10 +28,15 @@ AuthBrowserPublicStatus = Literal[
     "waiting",
     "browser_starting",
     "waiting_for_scan",
+    "waiting_for_phone_confirm",
     "connected",
     "login_required",
+    "stale_runtime",
     "failed",
 ]
+
+_POST_CONFIRM_CHECK_ATTEMPTS = 3
+_POST_CONFIRM_CHECK_DELAY_SECONDS = 1.0
 
 _LOGIN_UI_MARKERS = (
     "\u5bc6\u7801\u767b\u5f55",
@@ -56,6 +62,43 @@ _CHAT_TEXT_MARKERS = (
     "\u8054\u7cfb\u4eba",
     "\u53d1\u9001",
 )
+_QR_EXPIRED_MARKERS = (
+    "\u4e8c\u7ef4\u7801\u5df2\u5931\u6548",
+    "\u5237\u65b0\u4e8c\u7ef4\u7801",
+)
+_QR_SCANNED_SUCCESS_MARKERS = (
+    "\u626b\u63cf\u6210\u529f",
+    "\u626b\u7801\u6210\u529f",
+    "\u5df2\u626b\u7801",
+)
+_PHONE_CONFIRMATION_MARKERS = (
+    "\u8bf7\u5728\u624b\u673a\u4e0a\u786e\u8ba4\u767b\u5f55",
+    "\u8bf7\u5728\u624b\u673a\u4e0a\u786e\u8ba4",
+    "\u8bf7\u5728\u624b\u673a\u7aef\u786e\u8ba4\u767b\u5f55",
+    "\u8bf7\u5728\u624b\u673a\u7aef\u786e\u8ba4",
+    "\u8bf7\u786e\u8ba4\u767b\u5f55",
+    "\u767b\u5f55\u786e\u8ba4",
+    "\u624b\u673a\u786e\u8ba4",
+)
+_AUTH_SUCCESS_TEXT_MARKERS = (
+    "\u767b\u5f55\u6210\u529f",
+    "\u6b22\u8fce\u60a8",
+)
+_STRONG_CONNECTED_COOKIE_NAMES = {
+    "_nk_",
+    "tracknick",
+    "unb",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class AuthPageDetection:
+    status: AuthBrowserPublicStatus
+    current_url: str
+    qr_scanned: bool
+    phone_confirmation_pending: bool
+    reason: str
+    qr_state_text: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,7 +106,36 @@ class AuthBrowserStatusView:
     auth_session_id: int
     status: AuthBrowserPublicStatus
     screenshot_available: bool
-    error: str | None = None
+    qr_expired: bool = False
+    runtime_active: bool = False
+    browser_process_ids: tuple[int, ...] = ()
+    last_error: str | None = None
+    current_url: str | None = None
+    qr_scanned: bool = False
+    phone_confirmation_pending: bool = False
+    login_detection_reason: str | None = None
+    pages_count: int = 0
+    qr_state_text: str | None = None
+
+    @property
+    def error(self) -> str | None:
+        return self.last_error
+
+
+class AuthBrowserQrRefreshError(RuntimeError):
+    def __init__(
+        self,
+        code: str,
+        *,
+        status: AuthBrowserPublicStatus | None = None,
+        last_error: str | None = None,
+        recoverable: bool = False,
+    ) -> None:
+        self.code = str(code)
+        self.status = status
+        self.last_error = last_error
+        self.recoverable = bool(recoverable)
+        super().__init__(self.code)
 
 
 @dataclass(slots=True)
@@ -74,8 +146,30 @@ class _AuthBrowserRuntime:
     expires_at: datetime
     status: AuthBrowserPublicStatus = "waiting"
     screenshot_png: bytes | None = None
+    qr_expired: bool = False
     error: str | None = None
     task: asyncio.Task[None] | None = None
+    page: Any | None = None
+    page_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    stopping: bool = False
+    current_url: str | None = None
+    qr_scanned: bool = False
+    phone_confirmation_pending: bool = False
+    login_detection_reason: str | None = None
+    pages_count: int = 0
+    qr_state_text: str | None = None
+    qr_scanned_seen: bool = False
+    qr_scanned_at: datetime | None = None
+    phone_confirm_attempted_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _AuthPageInspection:
+    page: Any
+    detection: AuthPageDetection
+    screenshot_png: bytes | None
+    qr_expired: bool
+    pages_count: int
 
 
 class User1688AuthBrowserBroker:
@@ -90,51 +184,313 @@ class User1688AuthBrowserBroker:
         self._clock = clock or _utc_now
         self._sleep = sleep or asyncio.sleep
         self._runtimes: dict[int, _AuthBrowserRuntime] = {}
+        self._profile_locks: dict[str, asyncio.Lock] = {}
         self._lock = asyncio.Lock()
 
     async def start(self, session: User1688AuthSessionView) -> AuthBrowserStatusView:
         profile_dir = _validated_profile_dir(session)
-        async with self._lock:
-            self._prune_finished_locked()
-            existing = self._runtimes.get(session.id)
-            if existing is not None:
-                return _runtime_view(existing)
+        lifecycle_lock = await self._profile_lifecycle_lock(profile_dir)
+        async with lifecycle_lock:
+            async with self._lock:
+                self._prune_finished_locked()
+                existing = self._runtimes.get(session.id)
+                if existing is not None and (
+                    _runtime_is_active(existing) or existing.status in {"connected", "failed"}
+                ):
+                    return _runtime_view(existing)
 
-            status = _status_from_db_session(session)
-            runtime = _AuthBrowserRuntime(
-                auth_session_id=session.id,
-                telegram_user_id=session.telegram_user_id,
-                profile_dir=profile_dir,
-                expires_at=_as_utc(session.expires_at) or self._clock(),
-                status=status,
-                error=session.last_error,
-            )
-            self._runtimes[session.id] = runtime
-            if status not in {"connected", "failed"}:
-                runtime.status = "browser_starting"
-                runtime.task = asyncio.create_task(
-                    self._run(runtime),
-                    name=f"user-1688-auth-browser-{session.id}",
-                )
-            return _runtime_view(runtime)
+            await self._stop_profile_runtimes(profile_dir, exclude_session_id=session.id)
+            async with self._lock:
+                stale = self._runtimes.get(session.id)
+                if stale is not None and not _runtime_is_active(stale):
+                    self._runtimes.pop(session.id, None)
+                return self._spawn_runtime_locked(session, profile_dir)
 
-    async def get_status(self, session: User1688AuthSessionView) -> AuthBrowserStatusView:
+    async def get_runtime_state(self, session: User1688AuthSessionView) -> AuthBrowserStatusView:
         async with self._lock:
             self._prune_finished_locked()
             runtime = self._runtimes.get(session.id)
+            runtime_unavailable = runtime is None or (
+                not _runtime_is_active(runtime) and runtime.status not in {"connected", "failed"}
+            )
             if runtime is not None:
-                return _runtime_view(runtime)
-        return AuthBrowserStatusView(
-            auth_session_id=session.id,
-            status=_status_from_db_session(session),
-            screenshot_available=False,
-            error=session.last_error,
+                view = _runtime_view(runtime)
+            else:
+                view = AuthBrowserStatusView(
+                    auth_session_id=session.id,
+                    status=_status_from_db_session(session),
+                    screenshot_available=False,
+                    last_error=session.last_error,
+                )
+        process_ids = await _profile_process_ids(session.telegram_user_id)
+        if runtime_unavailable and process_ids and view.status not in {"connected", "failed"}:
+            view = replace(
+                view,
+                status="stale_runtime",
+                last_error="auth_runtime_missing_profile_busy",
+                login_detection_reason="auth_runtime_missing_profile_busy",
+            )
+        return replace(view, browser_process_ids=process_ids)
+
+    async def check_login_for_session(
+        self,
+        session: User1688AuthSessionView,
+    ) -> AuthBrowserStatusView:
+        async with self._lock:
+            self._prune_finished_locked()
+            runtime = self._runtimes.get(session.id)
+            if runtime is None:
+                runtime_status = None
+            else:
+                runtime_status = runtime.status
+                runtime_active = _runtime_is_active(runtime)
+                page = runtime.page
+
+        if runtime is None or (not runtime_active and runtime_status not in {"connected", "failed"}):
+            if str(session.status) == User1688AuthSessionStatus.CONNECTED.value:
+                await mark_auth_session_connected(
+                    session.id,
+                    completed_at=getattr(session, "completed_at", None),
+                )
+            status = await self.get_runtime_state(session)
+            if status.status in {"connected", "failed", "stale_runtime"}:
+                return status
+            return await self.start(session)
+        if runtime_status == "connected":
+            await mark_auth_session_connected(
+                session.id,
+                completed_at=getattr(session, "completed_at", None),
+            )
+            return await self.get_runtime_state(session)
+        if page is None:
+            return await self.get_runtime_state(session)
+
+        async with runtime.page_lock:
+            async with self._lock:
+                runtime_matches = self._runtimes.get(session.id) is runtime and runtime.page is page
+            if not runtime_matches:
+                return await self.get_runtime_state(session)
+            inspection = await _inspect_auth_context_pages(
+                page,
+                auth_flow_started=True,
+                qr_scanned_seen=runtime.qr_scanned_seen,
+            )
+            if inspection.detection.status == "connected" and inspection.page is not page:
+                await self._set_runtime_page(runtime, inspection.page)
+            await self._apply_page_detection(
+                runtime,
+                detection=inspection.detection,
+                screenshot_png=inspection.screenshot_png,
+                qr_expired=inspection.qr_expired,
+                pages_count=inspection.pages_count,
+            )
+            if runtime.status != "connected" and runtime.qr_scanned_seen:
+                await self._verify_post_confirm_login(runtime, inspection.page)
+        return await self.get_runtime_state(session)
+
+    async def _verify_post_confirm_login(
+        self,
+        runtime: _AuthBrowserRuntime,
+        primary_page: Any,
+    ) -> None:
+        attempted_at = self._clock()
+        await self._set_runtime(
+            runtime,
+            phone_confirm_attempted_at=attempted_at,
+            login_detection_reason="post_confirm_check_pending",
         )
+        probe_page = primary_page
+        navigated = False
+        for attempt in range(_POST_CONFIRM_CHECK_ATTEMPTS):
+            inspection = await _inspect_auth_context_pages(
+                probe_page,
+                auth_flow_started=True,
+                qr_scanned_seen=True,
+            )
+            if inspection.detection.status == "connected" and inspection.page is not probe_page:
+                await self._set_runtime_page(runtime, inspection.page)
+            await self._apply_page_detection(
+                runtime,
+                detection=inspection.detection,
+                screenshot_png=inspection.screenshot_png,
+                qr_expired=inspection.qr_expired,
+                pages_count=inspection.pages_count,
+            )
+            if runtime.status == "connected":
+                return
+
+            if not navigated and _is_login_page(inspection.page):
+                try:
+                    await _navigate_to_login(inspection.page, _auth_verify_url())
+                    probe_page = inspection.page
+                    navigated = True
+                except Exception:
+                    logger.warning(
+                        "user_1688_auth_post_confirm_navigation_failed auth_session_id=%s",
+                        runtime.auth_session_id,
+                        exc_info=True,
+                    )
+            if attempt + 1 < _POST_CONFIRM_CHECK_ATTEMPTS:
+                await self._sleep(_POST_CONFIRM_CHECK_DELAY_SECONDS)
+
+        final_reason = (
+            "qr_expired_after_scan_post_confirm_check_needed"
+            if runtime.qr_expired
+            else "qr_scanned_waiting_phone_confirmation"
+            if runtime.phone_confirmation_pending
+            else "phone_confirm_not_detected"
+        )
+        await self._set_runtime(
+            runtime,
+            status="waiting_for_phone_confirm",
+            qr_scanned=True,
+            login_detection_reason=final_reason,
+        )
+
+    async def get_status(self, session: User1688AuthSessionView) -> AuthBrowserStatusView:
+        return await self.get_runtime_state(session)
 
     async def get_screenshot(self, session: User1688AuthSessionView) -> bytes | None:
         async with self._lock:
             runtime = self._runtimes.get(session.id)
             return bytes(runtime.screenshot_png) if runtime and runtime.screenshot_png else None
+
+    async def stop_runtime_for_session(self, session: User1688AuthSessionView) -> None:
+        profile_dir = _validated_profile_dir(session)
+        lifecycle_lock = await self._profile_lifecycle_lock(profile_dir)
+        async with lifecycle_lock:
+            await self._stop_profile_runtimes(profile_dir, only_session_id=session.id)
+
+    async def cleanup_profile_runtime(self, profile_dir: str | Path) -> Any:
+        normalized = Path(profile_dir).expanduser().resolve(strict=False)
+        telegram_user_id = _telegram_user_id_for_profile_dir(normalized)
+        cleanup = await _cleanup_profile(telegram_user_id)
+        if bool(getattr(cleanup, "final_busy", False)):
+            details = "; ".join(str(item) for item in (getattr(cleanup, "errors", ()) or ()))
+            suffix = f": {details}" if details else ""
+            raise AuthBrowserQrRefreshError(
+                "browser_profile_cleanup_failed",
+                last_error=f"browser_profile_cleanup_failed{suffix}",
+                recoverable=True,
+            )
+        return cleanup
+
+    async def restart_runtime_for_session(
+        self,
+        session: User1688AuthSessionView,
+    ) -> AuthBrowserStatusView:
+        profile_dir = _validated_profile_dir(session)
+        status = str(session.status or "").strip()
+        if session.is_expired or status in {
+            User1688AuthSessionStatus.EXPIRED.value,
+            User1688AuthSessionStatus.REVOKED.value,
+            User1688AuthSessionStatus.CONNECTED.value,
+        }:
+            raise AuthBrowserQrRefreshError(
+                "auth_session_not_restartable",
+                status=_status_from_db_session(session),
+                last_error=session.last_error,
+            )
+
+        lifecycle_lock = await self._profile_lifecycle_lock(profile_dir)
+        async with lifecycle_lock:
+            await self._stop_profile_runtimes(profile_dir)
+            await self.cleanup_profile_runtime(profile_dir)
+            try:
+                refreshed_session = await mark_auth_session_waiting_for_login(
+                    session.id,
+                    used_at=self._clock(),
+                )
+            except ValueError as exc:
+                raise AuthBrowserQrRefreshError(
+                    "auth_session_not_restartable",
+                    last_error=str(exc),
+                ) from exc
+            async with self._lock:
+                return self._spawn_runtime_locked(refreshed_session, profile_dir)
+
+    async def refresh_qr_for_session(
+        self,
+        session: User1688AuthSessionView,
+    ) -> AuthBrowserStatusView:
+        db_status = str(session.status or "").strip()
+        if db_status == User1688AuthSessionStatus.FAILED.value:
+            raise AuthBrowserQrRefreshError(
+                "auth_browser_failed",
+                status="failed",
+                last_error=session.last_error or "auth_browser_failed",
+                recoverable=True,
+            )
+        if db_status == User1688AuthSessionStatus.CONNECTED.value:
+            raise AuthBrowserQrRefreshError("auth_session_connected", status="connected")
+
+        async with self._lock:
+            self._prune_finished_locked()
+            runtime = self._runtimes.get(session.id)
+            runtime_active = bool(runtime and _runtime_is_active(runtime))
+
+        if not runtime_active:
+            process_ids = await _profile_process_ids(session.telegram_user_id)
+            if process_ids:
+                raise AuthBrowserQrRefreshError(
+                    "auth_runtime_missing_profile_busy",
+                    status="stale_runtime",
+                    last_error="auth_runtime_missing_profile_busy",
+                    recoverable=True,
+                )
+            return await self.restart_runtime_for_session(session)
+
+        assert runtime is not None
+        async with self._lock:
+            if runtime.status in {"connected", "failed"}:
+                raise AuthBrowserQrRefreshError(
+                    "auth_browser_failed" if runtime.status == "failed" else "auth_session_connected",
+                    status=runtime.status,
+                    last_error=runtime.error,
+                    recoverable=runtime.status == "failed",
+                )
+            page = runtime.page
+            if page is None:
+                return _runtime_view(runtime)
+
+        async with runtime.page_lock:
+            async with self._lock:
+                if self._runtimes.get(session.id) is not runtime or runtime.page is not page:
+                    raise AuthBrowserQrRefreshError("auth_browser_runtime_not_active")
+            try:
+                clicked = await _click_qr_refresh(page)
+                fallback_reason = None
+                if not clicked:
+                    fallback_reason = await _reload_or_navigate_login(page)
+                await self._sleep(1.5)
+                inspection = await _inspect_auth_context_pages(
+                    page,
+                    auth_flow_started=True,
+                    qr_scanned_seen=runtime.qr_scanned_seen,
+                )
+            except AuthBrowserQrRefreshError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "user_1688_auth_qr_refresh_failed auth_session_id=%s error=%s",
+                    runtime.auth_session_id,
+                    exc.__class__.__name__,
+                )
+                raise AuthBrowserQrRefreshError("qr_refresh_failed") from exc
+
+            await self._apply_page_detection(
+                runtime,
+                screenshot_png=inspection.screenshot_png,
+                qr_expired=inspection.qr_expired,
+                detection=inspection.detection,
+                pages_count=inspection.pages_count,
+            )
+            if fallback_reason and runtime.status != "connected":
+                await self._set_runtime(runtime, login_detection_reason=fallback_reason)
+            return _runtime_view(runtime)
+
+    async def refresh_qr(self, session: User1688AuthSessionView) -> AuthBrowserStatusView:
+        return await self.refresh_qr_for_session(session)
 
     async def wait_until_complete(self, auth_session_id: int) -> None:
         async with self._lock:
@@ -145,15 +501,69 @@ class User1688AuthBrowserBroker:
 
     async def shutdown(self) -> None:
         async with self._lock:
-            tasks = [
-                runtime.task
+            runtimes = list(self._runtimes.values())
+        await self._stop_runtime_objects(runtimes)
+
+    async def _profile_lifecycle_lock(self, profile_dir: Path) -> asyncio.Lock:
+        key = str(profile_dir)
+        async with self._lock:
+            return self._profile_locks.setdefault(key, asyncio.Lock())
+
+    def _spawn_runtime_locked(
+        self,
+        session: User1688AuthSessionView,
+        profile_dir: Path,
+    ) -> AuthBrowserStatusView:
+        status = _status_from_db_session(session)
+        runtime = _AuthBrowserRuntime(
+            auth_session_id=session.id,
+            telegram_user_id=session.telegram_user_id,
+            profile_dir=profile_dir,
+            expires_at=_as_utc(session.expires_at) or self._clock(),
+            status=status,
+            error=session.last_error,
+        )
+        self._runtimes[session.id] = runtime
+        if status not in {"connected", "failed"}:
+            runtime.status = "browser_starting"
+            runtime.task = asyncio.create_task(
+                self._run(runtime),
+                name=f"user-1688-auth-browser-{session.id}",
+            )
+        return _runtime_view(runtime)
+
+    async def _stop_profile_runtimes(
+        self,
+        profile_dir: Path,
+        *,
+        only_session_id: int | None = None,
+        exclude_session_id: int | None = None,
+    ) -> None:
+        async with self._lock:
+            runtimes = [
+                runtime
                 for runtime in self._runtimes.values()
-                if runtime.task is not None and not runtime.task.done()
+                if runtime.profile_dir == profile_dir
+                and (only_session_id is None or runtime.auth_session_id == int(only_session_id))
+                and (exclude_session_id is None or runtime.auth_session_id != int(exclude_session_id))
             ]
-            for task in tasks:
-                task.cancel()
+        await self._stop_runtime_objects(runtimes)
+
+    async def _stop_runtime_objects(self, runtimes: list[_AuthBrowserRuntime]) -> None:
+        tasks: list[asyncio.Task[None]] = []
+        async with self._lock:
+            for runtime in runtimes:
+                runtime.stopping = True
+                task = runtime.task
+                if task is not None and not task.done():
+                    task.cancel()
+                    tasks.append(task)
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        async with self._lock:
+            for runtime in runtimes:
+                if self._runtimes.get(runtime.auth_session_id) is runtime:
+                    self._runtimes.pop(runtime.auth_session_id, None)
 
     async def _run(self, runtime: _AuthBrowserRuntime) -> None:
         profile_lease = None
@@ -168,39 +578,56 @@ class User1688AuthBrowserBroker:
                 return
             cleanup_allowed = True
 
-            cleanup = await _cleanup_profile(runtime.telegram_user_id)
-            if bool(getattr(cleanup, "final_busy", False)):
-                await self._fail(runtime, "browser_profile_cleanup_failed")
+            try:
+                await self.cleanup_profile_runtime(runtime.profile_dir)
+            except AuthBrowserQrRefreshError as exc:
+                await self._fail(runtime, exc.last_error or exc.code)
                 return
 
             async with open_persistent_1688_context_for_profile(runtime.profile_dir) as context:
                 pages = list(getattr(context, "pages", ()) or ())
                 page = pages[0] if pages else await context.new_page()
-                await _navigate_to_login(page, _auth_login_url())
-                await _show_qr_login(page)
+                await self._set_runtime_page(runtime, page)
+                try:
+                    await _navigate_to_login(page, _auth_login_url())
+                    await _show_qr_login(page)
 
-                while True:
-                    now = _as_utc(self._clock()) or _utc_now()
-                    if now >= runtime.expires_at:
-                        await mark_auth_session_expired(runtime.auth_session_id, expired_at=now)
-                        await self._set_runtime(runtime, status="failed", error="auth_session_expired")
-                        return
+                    while True:
+                        now = _as_utc(self._clock()) or _utc_now()
+                        async with runtime.page_lock:
+                            inspection = await _inspect_auth_context_pages(
+                                page,
+                                auth_flow_started=True,
+                                qr_scanned_seen=runtime.qr_scanned_seen,
+                            )
+                            if inspection.detection.status == "connected" and inspection.page is not page:
+                                await self._set_runtime_page(runtime, inspection.page)
+                            await self._apply_page_detection(
+                                runtime,
+                                screenshot_png=inspection.screenshot_png,
+                                qr_expired=inspection.qr_expired,
+                                detection=inspection.detection,
+                                pages_count=inspection.pages_count,
+                            )
+                        if runtime.status == "connected":
+                            return
+                        if now >= runtime.expires_at:
+                            await mark_auth_session_expired(runtime.auth_session_id, expired_at=now)
+                            await self._set_runtime(
+                                runtime,
+                                status="failed",
+                                error="auth_session_expired",
+                                login_detection_reason="auth_session_expired",
+                            )
+                            return
 
-                    screenshot = await _capture_screenshot(page)
-                    if screenshot:
-                        await self._set_runtime(runtime, screenshot_png=screenshot)
-
-                    page_state = await detect_1688_auth_page_state(page)
-                    if page_state == "connected":
-                        await mark_auth_session_connected(runtime.auth_session_id, completed_at=now)
-                        await self._set_runtime(runtime, status="connected", error=None)
-                        return
-
-                    await self._set_runtime(runtime, status=page_state, error=None)
-                    remaining = max(0.05, (runtime.expires_at - now).total_seconds())
-                    await self._sleep(min(self._poll_interval_seconds, remaining))
+                        remaining = max(0.05, (runtime.expires_at - now).total_seconds())
+                        await self._sleep(min(self._poll_interval_seconds, remaining))
+                finally:
+                    async with runtime.page_lock:
+                        await self._set_runtime_page(runtime, None)
         except asyncio.CancelledError:
-            if runtime.status not in {"connected", "failed"}:
+            if not runtime.stopping and runtime.status not in {"connected", "failed"}:
                 await self._fail(runtime, "auth_browser_cancelled")
             raise
         except Exception as exc:
@@ -213,7 +640,7 @@ class User1688AuthBrowserBroker:
         finally:
             if cleanup_allowed:
                 try:
-                    await _cleanup_profile(runtime.telegram_user_id)
+                    await self.cleanup_profile_runtime(runtime.profile_dir)
                 except Exception:
                     logger.exception(
                         "user_1688_auth_browser_cleanup_failed auth_session_id=%s telegram_user_id=%s",
@@ -223,9 +650,71 @@ class User1688AuthBrowserBroker:
             if profile_lease is not None:
                 profile_lease.release()
 
+    async def _apply_page_detection(
+        self,
+        runtime: _AuthBrowserRuntime,
+        *,
+        detection: AuthPageDetection,
+        screenshot_png: bytes | None,
+        qr_expired: bool,
+        pages_count: int,
+    ) -> None:
+        effective = detection
+        qr_scanned_seen = runtime.qr_scanned_seen or detection.qr_scanned
+        qr_scanned_at = runtime.qr_scanned_at
+        if detection.qr_scanned and qr_scanned_at is None:
+            qr_scanned_at = self._clock()
+        if detection.status == "connected":
+            connected_session = await mark_auth_session_connected(
+                runtime.auth_session_id,
+                completed_at=self._clock(),
+            )
+            if str(connected_session.status) != User1688AuthSessionStatus.CONNECTED.value:
+                effective = replace(
+                    detection,
+                    status="failed",
+                    reason="auth_session_no_longer_active",
+                )
+        elif qr_scanned_seen and detection.status in {"waiting_for_scan", "login_required"}:
+            effective = replace(
+                detection,
+                status="waiting_for_phone_confirm",
+                qr_scanned=True,
+                phone_confirmation_pending=False,
+                reason=(
+                    "qr_expired_after_scan_post_confirm_check_needed"
+                    if qr_expired and runtime.phone_confirm_attempted_at is not None
+                    else "qr_expired_after_scan_waiting_phone_confirmation"
+                    if qr_expired
+                    else "phone_confirm_not_detected"
+                    if runtime.phone_confirm_attempted_at is not None
+                    else "qr_scanned_waiting_phone_confirmation"
+                ),
+            )
+        await self._set_runtime(
+            runtime,
+            status=effective.status,
+            screenshot_png=screenshot_png,
+            qr_expired=qr_expired,
+            error=None if effective.status != "failed" else "auth_session_no_longer_active",
+            current_url=effective.current_url,
+            qr_scanned=qr_scanned_seen,
+            qr_scanned_seen=qr_scanned_seen,
+            qr_scanned_at=qr_scanned_at,
+            phone_confirmation_pending=effective.phone_confirmation_pending,
+            login_detection_reason=effective.reason,
+            pages_count=pages_count,
+            qr_state_text=effective.qr_state_text if effective.qr_state_text is not None else ...,
+        )
+
     async def _fail(self, runtime: _AuthBrowserRuntime, error: str) -> None:
         await mark_auth_session_failed(runtime.auth_session_id, error=error, failed_at=self._clock())
-        await self._set_runtime(runtime, status="failed", error=error)
+        await self._set_runtime(
+            runtime,
+            status="failed",
+            error=error,
+            login_detection_reason=error,
+        )
 
     async def _set_runtime(
         self,
@@ -233,15 +722,50 @@ class User1688AuthBrowserBroker:
         *,
         status: AuthBrowserPublicStatus | None = None,
         screenshot_png: bytes | None = None,
+        qr_expired: bool | None = None,
         error: str | None | object = ...,
+        current_url: str | None | object = ...,
+        qr_scanned: bool | None = None,
+        phone_confirmation_pending: bool | None = None,
+        login_detection_reason: str | None | object = ...,
+        pages_count: int | None = None,
+        qr_state_text: str | None | object = ...,
+        qr_scanned_seen: bool | None = None,
+        qr_scanned_at: datetime | None | object = ...,
+        phone_confirm_attempted_at: datetime | None | object = ...,
     ) -> None:
         async with self._lock:
             if status is not None:
                 runtime.status = status
             if screenshot_png is not None:
                 runtime.screenshot_png = bytes(screenshot_png)
+            if qr_expired is not None:
+                runtime.qr_expired = bool(qr_expired)
             if error is not ...:
                 runtime.error = error  # type: ignore[assignment]
+            if current_url is not ...:
+                runtime.current_url = current_url  # type: ignore[assignment]
+            if qr_scanned is not None:
+                runtime.qr_scanned = bool(qr_scanned)
+            if phone_confirmation_pending is not None:
+                runtime.phone_confirmation_pending = bool(phone_confirmation_pending)
+            if login_detection_reason is not ...:
+                runtime.login_detection_reason = login_detection_reason  # type: ignore[assignment]
+            if pages_count is not None:
+                runtime.pages_count = max(0, int(pages_count))
+            if qr_state_text is not ...:
+                runtime.qr_state_text = qr_state_text  # type: ignore[assignment]
+            if qr_scanned_seen is not None:
+                runtime.qr_scanned_seen = bool(qr_scanned_seen)
+            if qr_scanned_at is not ...:
+                runtime.qr_scanned_at = qr_scanned_at  # type: ignore[assignment]
+            if phone_confirm_attempted_at is not ...:
+                runtime.phone_confirm_attempted_at = phone_confirm_attempted_at  # type: ignore[assignment]
+
+    async def _set_runtime_page(self, runtime: _AuthBrowserRuntime, page: Any | None) -> None:
+        async with self._lock:
+            if self._runtimes.get(runtime.auth_session_id) is runtime:
+                runtime.page = page
 
     def _prune_finished_locked(self) -> None:
         now = _as_utc(self._clock()) or _utc_now()
@@ -255,30 +779,175 @@ class User1688AuthBrowserBroker:
 
 
 async def detect_1688_auth_page_state(page: Any) -> AuthBrowserPublicStatus:
-    current_url = str(getattr(page, "url", "") or "")
-    parsed = urlparse(current_url)
+    return (await inspect_1688_auth_page(page)).status
+
+
+async def inspect_1688_auth_page(
+    page: Any,
+    *,
+    auth_flow_started: bool = False,
+    qr_scanned_seen: bool = False,
+) -> AuthPageDetection:
+    raw_current_url = str(getattr(page, "url", "") or "")
+    parsed = urlparse(raw_current_url)
+    current_url = parsed._replace(params="", query="", fragment="").geturl()
     host = (parsed.hostname or "").casefold()
     path = (parsed.path or "").casefold()
     body_text = await _safe_body_text(page)
     compact_body = re.sub(r"\s+", "", body_text).casefold()
 
     login_hits = sum(marker in compact_body for marker in _LOGIN_UI_MARKERS)
-    if host in {"login.1688.com", "login.taobao.com"} or login_hits >= 2 or _LOGIN_UI_MARKERS[-1] in compact_body:
-        return "waiting_for_scan"
-
+    login_ui_visible = login_hits >= 2 or _LOGIN_UI_MARKERS[-1] in compact_body
+    is_login_host = host in {"login.1688.com", "login.taobao.com"}
+    qr_state_text = _matched_qr_state_text(compact_body)
+    phone_confirmation_pending = any(
+        marker in compact_body for marker in _PHONE_CONFIRMATION_MARKERS
+    )
+    qr_scanned = phone_confirmation_pending or any(
+        marker in compact_body for marker in _QR_SCANNED_SUCCESS_MARKERS
+    )
+    qr_expired = any(marker in compact_body for marker in _QR_EXPIRED_MARKERS)
     cookies = await _safe_cookies(page)
-    cookie_names = {str(cookie.get("name") or "").casefold() for cookie in cookies if isinstance(cookie, dict)}
+    cookie_names = {
+        str(cookie.get("name") or "").casefold()
+        for cookie in cookies
+        if isinstance(cookie, dict) and str(cookie.get("value") or "").strip()
+    }
     has_connected_cookie = bool(cookie_names & _CONNECTED_COOKIE_NAMES)
+    has_strong_connected_cookie = bool(cookie_names & _STRONG_CONNECTED_COOKIE_NAMES)
     has_connected_text = any(marker in compact_body for marker in _CONNECTED_TEXT_MARKERS)
+    has_auth_success_text = any(marker in compact_body for marker in _AUTH_SUCCESS_TEXT_MARKERS)
     looks_like_chat = host == "air.1688.com" and (
         any(marker in compact_body for marker in _CHAT_TEXT_MARKERS)
         or "def_cbu_web_im" in path
         or "ocms-fusion-components-1688" in path
     )
     is_1688_page = host == "1688.com" or host.endswith(".1688.com")
-    if is_1688_page and (has_connected_cookie or has_connected_text or looks_like_chat):
-        return "connected"
-    return "login_required"
+
+    if has_auth_success_text or looks_like_chat:
+        return AuthPageDetection("connected", current_url, qr_scanned, False, "authenticated_page_found")
+    if (qr_scanned or qr_scanned_seen) and has_strong_connected_cookie:
+        return AuthPageDetection("connected", current_url, True, False, "authenticated_cookie_found")
+    if not is_login_host and is_1688_page and not login_ui_visible:
+        if has_connected_cookie:
+            return AuthPageDetection("connected", current_url, qr_scanned, False, "authenticated_cookie_found")
+        if has_connected_text:
+            return AuthPageDetection("connected", current_url, qr_scanned, False, "authenticated_navigation_found")
+    if not login_ui_visible and has_strong_connected_cookie:
+        return AuthPageDetection("connected", current_url, qr_scanned, False, "authenticated_cookie_found")
+    if qr_expired:
+        return AuthPageDetection(
+            "waiting_for_scan",
+            current_url,
+            False,
+            False,
+            "qr_expired",
+            qr_state_text,
+        )
+    if qr_scanned:
+        return AuthPageDetection(
+            "waiting_for_phone_confirm",
+            current_url,
+            True,
+            phone_confirmation_pending,
+            "qr_scanned_waiting_phone_confirmation",
+            qr_state_text,
+        )
+    if login_ui_visible or is_login_host:
+        return AuthPageDetection("waiting_for_scan", current_url, False, False, "login_form_visible")
+    return AuthPageDetection("login_required", current_url, False, False, "authenticated_state_not_found")
+
+
+async def detect_1688_qr_expired(page: Any) -> bool:
+    body_text = await _safe_body_text(page)
+    compact_body = re.sub(r"\s+", "", body_text)
+    return any(marker in compact_body for marker in _QR_EXPIRED_MARKERS)
+
+
+def _matched_qr_state_text(compact_body: str) -> str | None:
+    matches = [
+        marker
+        for marker in (
+            *_QR_EXPIRED_MARKERS,
+            *_QR_SCANNED_SUCCESS_MARKERS,
+            *_PHONE_CONFIRMATION_MARKERS,
+        )
+        if marker in compact_body
+    ]
+    if not matches:
+        return None
+    return " | ".join(dict.fromkeys(matches))[:160]
+
+
+async def _inspect_auth_context_pages(
+    primary_page: Any,
+    *,
+    auth_flow_started: bool,
+    qr_scanned_seen: bool = False,
+) -> _AuthPageInspection:
+    best_page = primary_page
+    best_detection: AuthPageDetection | None = None
+    best_priority = -1
+    priorities = {
+        "connected": 5,
+        "waiting_for_phone_confirm": 4,
+        "waiting_for_scan": 3,
+        "login_required": 2,
+    }
+
+    live_pages = _live_auth_context_pages(primary_page)
+    for page in live_pages:
+        detection = await inspect_1688_auth_page(
+            page,
+            auth_flow_started=auth_flow_started,
+            qr_scanned_seen=qr_scanned_seen,
+        )
+        priority = priorities.get(detection.status, 0)
+        if priority > best_priority:
+            best_page = page
+            best_detection = detection
+            best_priority = priority
+        if detection.status == "connected":
+            break
+
+    if best_detection is None:
+        best_detection = await inspect_1688_auth_page(
+            primary_page,
+            auth_flow_started=auth_flow_started,
+            qr_scanned_seen=qr_scanned_seen,
+        )
+    return _AuthPageInspection(
+        page=best_page,
+        detection=best_detection,
+        screenshot_png=await _capture_screenshot(best_page),
+        qr_expired=await detect_1688_qr_expired(best_page),
+        pages_count=len(live_pages),
+    )
+
+
+def _live_auth_context_pages(primary_page: Any) -> tuple[Any, ...]:
+    pages: list[Any] = []
+    try:
+        context = getattr(primary_page, "context", None)
+        candidates = list(getattr(context, "pages", ()) or ())
+    except Exception:
+        candidates = []
+
+    for page in (primary_page, *candidates):
+        if any(existing is page for existing in pages) or not _auth_page_is_live(page):
+            continue
+        pages.append(page)
+    return tuple(pages) or (primary_page,)
+
+
+def _auth_page_is_live(page: Any) -> bool:
+    is_closed = getattr(page, "is_closed", None)
+    if not callable(is_closed):
+        return True
+    try:
+        return not bool(is_closed())
+    except Exception:
+        return False
 
 
 def _validated_profile_dir(session: User1688AuthSessionView) -> Path:
@@ -305,8 +974,36 @@ def _runtime_view(runtime: _AuthBrowserRuntime) -> AuthBrowserStatusView:
         auth_session_id=runtime.auth_session_id,
         status=runtime.status,
         screenshot_available=bool(runtime.screenshot_png),
-        error=runtime.error,
+        qr_expired=runtime.qr_expired,
+        runtime_active=_runtime_is_active(runtime),
+        last_error=runtime.error,
+        current_url=runtime.current_url,
+        qr_scanned=runtime.qr_scanned,
+        phone_confirmation_pending=runtime.phone_confirmation_pending,
+        login_detection_reason=runtime.login_detection_reason,
+        pages_count=runtime.pages_count,
+        qr_state_text=runtime.qr_state_text,
     )
+
+
+def _runtime_is_active(runtime: _AuthBrowserRuntime) -> bool:
+    return bool(runtime.task is not None and not runtime.task.done() and not runtime.stopping)
+
+
+def _telegram_user_id_for_profile_dir(profile_dir: Path) -> int:
+    name = profile_dir.name
+    if not name.startswith("client_"):
+        raise ValueError("auth profile directory is not a per-user commercial profile")
+    try:
+        telegram_user_id = int(name.removeprefix("client_"))
+    except ValueError as exc:
+        raise ValueError("auth profile directory has an invalid user id") from exc
+    if telegram_user_id <= 0:
+        raise ValueError("auth profile directory has an invalid user id")
+    expected = Path(resolve_user_1688_profile_dir(telegram_user_id)).expanduser().resolve(strict=False)
+    if profile_dir != expected:
+        raise ValueError("auth profile directory is outside the configured per-user profile root")
+    return telegram_user_id
 
 
 async def _navigate_to_login(page: Any, url: str) -> None:
@@ -326,6 +1023,32 @@ async def _show_qr_login(page: Any) -> None:
                 return
         except Exception:
             continue
+
+
+async def _click_qr_refresh(page: Any) -> bool:
+    for marker in reversed(_QR_EXPIRED_MARKERS):
+        try:
+            locator = page.get_by_text(marker, exact=False).first
+            if await locator.is_visible(timeout=1_500):
+                await locator.click(timeout=3_000)
+                return True
+        except Exception:
+            continue
+    return False
+
+
+async def _reload_or_navigate_login(page: Any) -> str:
+    reload_page = getattr(page, "reload", None)
+    if callable(reload_page):
+        try:
+            await reload_page(wait_until="domcontentloaded", timeout=45_000)
+            await _show_qr_login(page)
+            return "qr_refresh_fallback_reload"
+        except Exception:
+            logger.debug("user_1688_auth_qr_reload_fallback_failed", exc_info=True)
+    await _navigate_to_login(page, _auth_login_url())
+    await _show_qr_login(page)
+    return "qr_refresh_fallback_navigation"
 
 
 async def _capture_screenshot(page: Any) -> bytes | None:
@@ -358,11 +1081,38 @@ async def _cleanup_profile(telegram_user_id: int) -> Any:
     return await asyncio.to_thread(cleanup_browser_profile_1688, telegram_user_id)
 
 
+async def _profile_process_ids(telegram_user_id: int) -> tuple[int, ...]:
+    try:
+        from app.browser.profile_1688_admin import get_browser_profile_status_1688
+
+        status = await asyncio.to_thread(get_browser_profile_status_1688, telegram_user_id)
+        return tuple(int(process_id) for process_id in status.matching_process_ids)
+    except Exception:
+        logger.debug(
+            "user_1688_auth_process_diagnostics_failed telegram_user_id=%s",
+            telegram_user_id,
+            exc_info=True,
+        )
+        return ()
+
+
 def _auth_login_url() -> str:
     return getenv(
         "SUPPLIER_1688_AUTH_LOGIN_URL",
         "https://login.1688.com/member/signin.htm",
     ).strip() or "https://login.1688.com/member/signin.htm"
+
+
+def _auth_verify_url() -> str:
+    return getenv(
+        "SUPPLIER_1688_AUTH_VERIFY_URL",
+        "https://www.1688.com/",
+    ).strip() or "https://www.1688.com/"
+
+
+def _is_login_page(page: Any) -> bool:
+    host = (urlparse(str(getattr(page, "url", "") or "")).hostname or "").casefold()
+    return host in {"login.1688.com", "login.taobao.com"}
 
 
 def _as_utc(value: datetime | None) -> datetime | None:

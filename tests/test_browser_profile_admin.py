@@ -133,8 +133,53 @@ def test_admin_can_get_status_without_launching_browser(
         assert "admin allowed: yes" in message.answers[0]
         assert f"auth status from DB: {auth_status}" in message.answers[0]
         assert f"1688 login status: {expected_login_status}" in message.answers[0]
+        assert "auth runtime visibility: unavailable in Telegram process" in message.answers[0]
+        assert "exact-profile browser running: no" in message.answers[0]
+        assert "runtime/browser assessment: runtime_missing_no_browser" in message.answers[0]
         assert "bot would consider profile busy: no" in message.answers[0]
         assert admin_logs.NO_1688_ACTION_TEXT in message.answers[0]
+
+    asyncio.run(run())
+
+
+def test_browser_status_reports_api_or_stale_runtime_without_using_bot_local_broker(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(admin_logs, "local_owner_log_service", FakeAdminService(True))
+    status = BrowserProfileAdminStatus(
+        profile_root=str(tmp_path),
+        profile_dir=str(tmp_path / "client_42"),
+        profile_dir_exists=True,
+        lock_files=(str(tmp_path / "client_42" / "SingletonLock"),),
+        matching_process_count=1,
+        matching_process_ids=(701,),
+        bot_would_consider_busy=True,
+    )
+    monkeypatch.setattr(admin_logs, "get_browser_profile_status_1688", lambda _user_id: status)
+
+    class WaitingSessionService:
+        async def get_status(self, telegram_user_id: int):
+            return SimpleNamespace(telegram_user_id=telegram_user_id, auth_status="waiting_for_login")
+
+        async def get_latest_auth_session(self, telegram_user_id: int):
+            return SimpleNamespace(id=9, telegram_user_id=telegram_user_id, status="waiting_for_login")
+
+    monkeypatch.setattr(admin_logs, "user_1688_session_service", WaitingSessionService())
+
+    async def run() -> None:
+        message = FakeMessage()
+        await admin_logs.browser_status_1688_handler(message)
+
+        assert len(message.answers) == 1
+        assert "auth status from DB: waiting_for_login" in message.answers[0]
+        assert "1688 login status: waiting for login" in message.answers[0]
+        assert "latest auth session status: waiting_for_login" in message.answers[0]
+        assert "auth runtime visibility: unavailable in Telegram process" in message.answers[0]
+        assert "exact-profile browser running: yes" in message.answers[0]
+        assert "runtime/browser assessment: possible API runtime or stale auth browser" in message.answers[0]
+        assert "active auth runtime: no" not in message.answers[0]
+        assert "bot would consider profile busy: yes" in message.answers[0]
 
     asyncio.run(run())
 

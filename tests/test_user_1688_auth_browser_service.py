@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -9,13 +10,19 @@ from types import SimpleNamespace
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.api.routes import auth_1688 as auth_1688_route
 from app.db.models import Base, User1688AuthSession, User1688AuthSessionStatus, User1688AuthStatus
 from app.db.repositories import get_user_1688_session
 import app.services.user_1688_auth_browser_service as broker_module
 import app.services.user_1688_session_service as session_module
 from app.services.user_1688_auth_browser_service import (
+    AuthPageDetection,
+    AuthBrowserQrRefreshError,
+    AuthBrowserStatusView,
     User1688AuthBrowserBroker,
     detect_1688_auth_page_state,
+    detect_1688_qr_expired,
+    inspect_1688_auth_page,
 )
 from app.services.user_1688_session_service import (
     consume_user_1688_auth_session_token,
@@ -32,8 +39,9 @@ class FakeBodyLocator:
 
 
 class FakeQrButton:
-    def __init__(self, page) -> None:
+    def __init__(self, page, text: str) -> None:
         self.page = page
+        self.text = text
 
     @property
     def first(self):
@@ -44,6 +52,9 @@ class FakeQrButton:
 
     async def click(self, **_kwargs) -> None:
         self.page.actions.append("qr_click")
+        if self.text in {"\u4e8c\u7ef4\u7801\u5df2\u5931\u6548", "\u5237\u65b0\u4e8c\u7ef4\u7801"}:
+            self.page.actions.append("qr_refresh_click")
+            self.page.body_text = "\u5bc6\u7801\u767b\u5f55 \u77ed\u4fe1\u767b\u5f55 \u626b\u7801\u767b\u5f55"
 
 
 class FakeCookieContext:
@@ -65,8 +76,8 @@ class FakeAuthPage:
         self.url = url
         self.actions.append(f"goto:{url}")
 
-    def get_by_text(self, _text: str, **_kwargs):
-        return FakeQrButton(self)
+    def get_by_text(self, text: str, **_kwargs):
+        return FakeQrButton(self, text)
 
     async def screenshot(self, **_kwargs) -> bytes:
         self.actions.append("screenshot")
@@ -78,8 +89,15 @@ class FakeAuthPage:
 
 
 class FakeAuthContext:
-    def __init__(self, page: FakeAuthPage) -> None:
-        self.pages = [page]
+    def __init__(self, *pages: FakeAuthPage) -> None:
+        self.pages = list(pages)
+        first_context = getattr(self.pages[0], "context", None) if self.pages else None
+        self._cookies = list(getattr(first_context, "_cookies", ()) or ())
+        for page in self.pages:
+            page.context = self
+
+    async def cookies(self):
+        return list(self._cookies)
 
     async def new_page(self) -> FakeAuthPage:
         return self.pages[0]
@@ -127,15 +145,22 @@ def test_auth_browser_uses_exact_commercial_profile_and_marks_connected(monkeypa
 
         states = iter(("waiting_for_scan", "connected"))
 
-        async def fake_detect(_page):
-            return next(states)
+        async def fake_detect(_page, **_kwargs):
+            status = next(states)
+            return AuthPageDetection(
+                status=status,
+                current_url=str(_page.url),
+                qr_scanned=False,
+                phone_confirmation_pending=False,
+                reason="test_state",
+            )
 
         async def no_delay(_seconds: float) -> None:
             return None
 
         monkeypatch.setattr(broker_module, "open_persistent_1688_context_for_profile", fake_context)
         monkeypatch.setattr(broker_module, "_cleanup_profile", fake_cleanup)
-        monkeypatch.setattr(broker_module, "detect_1688_auth_page_state", fake_detect)
+        monkeypatch.setattr(broker_module, "inspect_1688_auth_page", fake_detect)
         broker = User1688AuthBrowserBroker(poll_interval_seconds=0.05, sleep=no_delay)
 
         await broker.start(consumed.session)
@@ -166,6 +191,54 @@ def test_auth_browser_uses_exact_commercial_profile_and_marks_connected(monkeypa
     asyncio.run(run())
 
 
+def test_auth_browser_polling_detects_connected_second_page(monkeypatch, tmp_path: Path) -> None:
+    async def run() -> None:
+        profile_root = tmp_path / "browser_profiles_commercial"
+        monkeypatch.setenv("PUBLIC_1688_AUTH_BASE_URL", "https://auth.example.com/auth/1688")
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
+        engine, Session = await _make_db(tmp_path, monkeypatch, "broker_second_page.db")
+        async with Session() as db_session:
+            created = await create_user_1688_auth_session(42, session=db_session)
+            await db_session.commit()
+        consumed = await consume_user_1688_auth_session_token(created.raw_token)
+        assert consumed.session is not None
+
+        login_page = FakeAuthPage(body_text="\u5bc6\u7801\u767b\u5f55 \u77ed\u4fe1\u767b\u5f55 \u626b\u7801\u767b\u5f55")
+        connected_page = FakeAuthPage(body_text="\u4e70\u5bb6\u4e2d\u5fc3")
+        connected_page.url = "https://work.1688.com/home"
+        context = FakeAuthContext(login_page, connected_page)
+
+        @asynccontextmanager
+        async def fake_context(_profile_dir: Path):
+            yield context
+
+        async def fake_cleanup(_user_id: int):
+            return SimpleNamespace(final_busy=False)
+
+        monkeypatch.setattr(broker_module, "open_persistent_1688_context_for_profile", fake_context)
+        monkeypatch.setattr(broker_module, "_cleanup_profile", fake_cleanup)
+        broker = User1688AuthBrowserBroker(poll_interval_seconds=0.05)
+
+        await broker.start(consumed.session)
+        await broker.wait_until_complete(consumed.session.id)
+        status = await broker.get_runtime_state(consumed.session)
+
+        assert status.status == "connected"
+        assert status.current_url == connected_page.url
+        assert status.login_detection_reason == "authenticated_navigation_found"
+        assert "screenshot" in connected_page.actions
+        async with Session() as db_session:
+            auth_record = await db_session.get(User1688AuthSession, consumed.session.id)
+            user_session = await get_user_1688_session(42, session=db_session)
+        assert auth_record is not None
+        assert auth_record.status == User1688AuthSessionStatus.CONNECTED.value
+        assert user_session is not None
+        assert user_session.auth_status == User1688AuthStatus.CONNECTED.value
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
 def test_login_ui_is_waiting_for_scan_not_connected() -> None:
     async def run() -> None:
         page = FakeAuthPage(
@@ -182,6 +255,795 @@ def test_login_ui_is_waiting_for_scan_not_connected() -> None:
     asyncio.run(run())
 
 
+def test_qr_expired_detection_handles_1688_chinese_markers() -> None:
+    async def run() -> None:
+        expired = FakeAuthPage(
+            body_text=(
+                "\u5bc6\u7801\u767b\u5f55 \u77ed\u4fe1\u767b\u5f55 \u626b\u63cf\u6210\u529f "
+                "\u4e8c\u7ef4\u7801\u5df2\u5931\u6548 \u5237\u65b0\u4e8c\u7ef4\u7801"
+            )
+        )
+        expired.url = "https://login.taobao.com/"
+        active = FakeAuthPage(body_text="\u4f7f\u75281688/\u6dd8\u5b9dapp\u626b\u7801\u767b\u5f55")
+
+        assert await detect_1688_qr_expired(expired) is True
+        assert await detect_1688_qr_expired(active) is False
+        detection = await inspect_1688_auth_page(expired, auth_flow_started=True)
+        assert detection.status == "waiting_for_scan"
+        assert detection.qr_scanned is False
+        assert detection.phone_confirmation_pending is False
+        assert detection.reason == "qr_expired"
+
+    asyncio.run(run())
+
+
+def test_scanned_success_overrides_visible_login_form() -> None:
+    async def run() -> None:
+        page = FakeAuthPage(
+            body_text=(
+                "\u5bc6\u7801\u767b\u5f55 \u77ed\u4fe1\u767b\u5f55 "
+                "\u8d26\u53f7\u540d/\u90ae\u7bb1/\u624b\u673a\u53f7 \u626b\u7801\u767b\u5f55 "
+                "\u626b\u63cf\u6210\u529f"
+            )
+        )
+        page.url = "https://login.taobao.com/"
+
+        detection = await inspect_1688_auth_page(page, auth_flow_started=True)
+
+        assert detection.status == "waiting_for_phone_confirm"
+        assert detection.qr_scanned is True
+        assert detection.phone_confirmation_pending is False
+        assert detection.reason == "qr_scanned_waiting_phone_confirmation"
+        assert detection.qr_state_text == "\u626b\u63cf\u6210\u529f"
+
+    asyncio.run(run())
+
+
+def test_qr_scanned_detection_reports_waiting_for_phone_confirmation() -> None:
+    async def run() -> None:
+        page = FakeAuthPage(
+            body_text=(
+                "\u5bc6\u7801\u767b\u5f55 \u77ed\u4fe1\u767b\u5f55 \u626b\u7801\u767b\u5f55 "
+                "\u8bf7\u5728\u624b\u673a\u4e0a\u786e\u8ba4\u767b\u5f55"
+            )
+        )
+        page.url = "https://login.taobao.com/"
+
+        detection = await inspect_1688_auth_page(page, auth_flow_started=True)
+
+        assert detection.status == "waiting_for_phone_confirm"
+        assert detection.qr_scanned is True
+        assert detection.phone_confirmation_pending is True
+        assert detection.reason == "qr_scanned_waiting_phone_confirmation"
+        assert "\u8bf7\u5728\u624b\u673a\u4e0a\u786e\u8ba4\u767b\u5f55" in (detection.qr_state_text or "")
+        assert detection.current_url == page.url
+
+    asyncio.run(run())
+
+
+def test_runtime_qr_expired_before_scan_stays_waiting_for_scan() -> None:
+    async def run() -> None:
+        broker = User1688AuthBrowserBroker()
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=301,
+            telegram_user_id=42,
+            profile_dir=Path("unused"),
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+        await broker._apply_page_detection(
+            runtime,
+            detection=AuthPageDetection(
+                status="waiting_for_scan",
+                current_url="https://login.taobao.com/",
+                qr_scanned=False,
+                phone_confirmation_pending=False,
+                reason="qr_expired",
+                qr_state_text="\u4e8c\u7ef4\u7801\u5df2\u5931\u6548",
+            ),
+            screenshot_png=b"expired",
+            qr_expired=True,
+            pages_count=1,
+        )
+
+        status = broker_module._runtime_view(runtime)
+        assert status.status == "waiting_for_scan"
+        assert status.qr_expired is True
+        assert status.qr_scanned is False
+        assert status.login_detection_reason == "qr_expired"
+
+    asyncio.run(run())
+
+
+def test_runtime_qr_scan_is_sticky_when_qr_later_expires() -> None:
+    async def run() -> None:
+        broker = User1688AuthBrowserBroker()
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=302,
+            telegram_user_id=42,
+            profile_dir=Path("unused"),
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+        await broker._apply_page_detection(
+            runtime,
+            detection=AuthPageDetection(
+                status="waiting_for_phone_confirm",
+                current_url="https://login.taobao.com/",
+                qr_scanned=True,
+                phone_confirmation_pending=True,
+                reason="qr_scanned_waiting_phone_confirmation",
+                qr_state_text="\u626b\u63cf\u6210\u529f",
+            ),
+            screenshot_png=b"scanned",
+            qr_expired=False,
+            pages_count=1,
+        )
+        await broker._apply_page_detection(
+            runtime,
+            detection=AuthPageDetection(
+                status="waiting_for_scan",
+                current_url="https://login.taobao.com/",
+                qr_scanned=False,
+                phone_confirmation_pending=False,
+                reason="qr_expired",
+                qr_state_text="\u4e8c\u7ef4\u7801\u5df2\u5931\u6548",
+            ),
+            screenshot_png=b"expired",
+            qr_expired=True,
+            pages_count=1,
+        )
+
+        status = broker_module._runtime_view(runtime)
+        assert status.status == "waiting_for_phone_confirm"
+        assert status.qr_expired is True
+        assert status.qr_scanned is True
+        assert status.login_detection_reason == "qr_expired_after_scan_waiting_phone_confirmation"
+        assert runtime.qr_scanned_seen is True
+        assert runtime.qr_scanned_at is not None
+
+    asyncio.run(run())
+
+
+def test_manual_post_confirm_check_without_connected_markers_stays_pending(monkeypatch) -> None:
+    async def run() -> None:
+        broker = User1688AuthBrowserBroker(sleep=lambda _seconds: asyncio.sleep(0))
+        page = FakeAuthPage(
+            body_text="\u4e8c\u7ef4\u7801\u5df2\u5931\u6548 \u5237\u65b0\u4e8c\u7ef4\u7801"
+        )
+        page.url = "https://login.taobao.com/"
+        keep_active = asyncio.Event()
+        task = asyncio.create_task(keep_active.wait())
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=303,
+            telegram_user_id=42,
+            profile_dir=Path("unused"),
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            status="waiting_for_phone_confirm",
+            page=page,
+            task=task,
+            qr_scanned=True,
+            qr_scanned_seen=True,
+        )
+        broker._runtimes[runtime.auth_session_id] = runtime
+
+        async def no_processes(_user_id: int):
+            return ()
+
+        monkeypatch.setattr(broker_module, "_profile_process_ids", no_processes)
+        session = SimpleNamespace(
+            id=runtime.auth_session_id,
+            telegram_user_id=42,
+            status=User1688AuthSessionStatus.WAITING_FOR_LOGIN.value,
+            last_error=None,
+        )
+        try:
+            status = await broker.check_login_for_session(session)
+        finally:
+            keep_active.set()
+            await task
+
+        assert status.status == "waiting_for_phone_confirm"
+        assert status.qr_scanned is True
+        assert status.qr_expired is True
+        assert status.login_detection_reason == "qr_expired_after_scan_post_confirm_check_needed"
+        assert runtime.phone_confirm_attempted_at is not None
+        assert "goto:https://www.1688.com/" in page.actions
+
+    asyncio.run(run())
+
+
+def test_connected_markers_win_over_qr_intermediate_state() -> None:
+    async def run() -> None:
+        page = FakeAuthPage(
+            body_text=(
+                "\u5bc6\u7801\u767b\u5f55 \u77ed\u4fe1\u767b\u5f55 \u626b\u7801\u767b\u5f55 "
+                "\u626b\u63cf\u6210\u529f \u8bf7\u5728\u624b\u673a\u4e0a\u786e\u8ba4\u767b\u5f55 "
+                "\u4e8c\u7ef4\u7801\u5df2\u5931\u6548 \u767b\u5f55\u6210\u529f"
+            )
+        )
+        page.url = "https://login.taobao.com/"
+
+        detection = await inspect_1688_auth_page(page, auth_flow_started=True)
+
+        assert detection.status == "connected"
+        assert detection.reason == "authenticated_page_found"
+
+    asyncio.run(run())
+
+
+def test_status_and_check_login_reconcile_scan_success_to_connected(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        profile_root = tmp_path / "browser_profiles_commercial"
+        monkeypatch.setenv("PUBLIC_1688_AUTH_BASE_URL", "https://auth.example.com/auth/1688")
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
+        engine, Session = await _make_db(tmp_path, monkeypatch, "broker_phone_confirm.db")
+        async with Session() as db_session:
+            created = await create_user_1688_auth_session(42, session=db_session)
+            await db_session.commit()
+        consumed = await consume_user_1688_auth_session_token(created.raw_token)
+        assert consumed.session is not None
+
+        login_page = FakeAuthPage(
+            body_text="\u5bc6\u7801\u767b\u5f55 \u77ed\u4fe1\u767b\u5f55 \u626b\u7801\u767b\u5f55"
+        )
+        login_page.url = "https://login.taobao.com/"
+        connected_page = FakeAuthPage(
+            body_text="\u626b\u63cf\u6210\u529f \u8bf7\u5728\u624b\u673a\u4e0a\u786e\u8ba4\u767b\u5f55"
+        )
+        connected_page.url = "https://login.taobao.com/"
+        context = FakeAuthContext(login_page, connected_page)
+
+        @asynccontextmanager
+        async def fake_context(_profile_dir: Path):
+            yield context
+
+        async def fake_cleanup(_user_id: int):
+            return SimpleNamespace(final_busy=False)
+
+        poll_waiting = asyncio.Event()
+        release_poll = asyncio.Event()
+
+        async def controlled_sleep(seconds: float) -> None:
+            if seconds < 1:
+                poll_waiting.set()
+                await release_poll.wait()
+
+        async def require_session(_raw_token: str):
+            return consumed.session
+
+        monkeypatch.setattr(broker_module, "open_persistent_1688_context_for_profile", fake_context)
+        monkeypatch.setattr(broker_module, "_cleanup_profile", fake_cleanup)
+        broker = User1688AuthBrowserBroker(poll_interval_seconds=0.05, sleep=controlled_sleep)
+        monkeypatch.setattr(auth_1688_route, "_require_reconcilable_auth_session", require_session)
+        monkeypatch.setattr(auth_1688_route, "user_1688_auth_browser_broker", broker)
+
+        try:
+            await broker.start(consumed.session)
+            await asyncio.wait_for(poll_waiting.wait(), timeout=1)
+
+            waiting_response = await auth_1688_route.get_1688_auth_status("safe-token")
+            waiting_payload = json.loads(waiting_response.body)
+            assert waiting_payload["status"] == "waiting_for_phone_confirm"
+            assert waiting_payload["qr_scanned"] is True
+            assert waiting_payload["phone_confirmation_pending"] is True
+            assert waiting_payload["login_detection_reason"] == "qr_scanned_waiting_phone_confirmation"
+            assert waiting_payload["pages_count"] == 2
+            assert "\u626b\u63cf\u6210\u529f" in waiting_payload["qr_state_text"]
+
+            async with Session() as db_session:
+                waiting_auth_record = await db_session.get(User1688AuthSession, consumed.session.id)
+                waiting_user_session = await get_user_1688_session(42, session=db_session)
+            assert waiting_auth_record is not None
+            assert waiting_auth_record.status == User1688AuthSessionStatus.WAITING_FOR_LOGIN.value
+            assert waiting_auth_record.completed_at is None
+            assert waiting_user_session is not None
+            assert waiting_user_session.auth_status == User1688AuthStatus.WAITING_FOR_LOGIN.value
+            assert waiting_user_session.auth_completed_at is None
+
+            connected_page.body_text = "\u4e8c\u7ef4\u7801\u5df2\u5931\u6548 \u5237\u65b0\u4e8c\u7ef4\u7801"
+            context._cookies = [{"name": "tracknick", "value": "buyer42"}]
+            connected_response = await auth_1688_route.check_1688_login("safe-token")
+            connected_payload = json.loads(connected_response.body)
+
+            assert connected_payload["status"] == "connected"
+            assert connected_payload["last_error"] is None
+            assert connected_payload["login_detection_reason"] in {
+                "authenticated_cookie_found",
+                "authenticated_navigation_found",
+                "authenticated_page_found",
+            }
+            async with Session() as db_session:
+                auth_record = await db_session.get(User1688AuthSession, consumed.session.id)
+                user_session = await get_user_1688_session(42, session=db_session)
+            assert auth_record is not None
+            assert auth_record.status == User1688AuthSessionStatus.CONNECTED.value
+            assert user_session is not None
+            assert user_session.auth_status == User1688AuthStatus.CONNECTED.value
+        finally:
+            release_poll.set()
+            await broker.shutdown()
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_auth_browser_refresh_qr_clicks_live_page_and_updates_screenshot(monkeypatch, tmp_path: Path) -> None:
+    async def run() -> None:
+        profile_root = tmp_path / "browser_profiles_commercial"
+        monkeypatch.setenv("PUBLIC_1688_AUTH_BASE_URL", "https://auth.example.com/auth/1688")
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
+        engine, Session = await _make_db(tmp_path, monkeypatch, "broker_refresh_qr.db")
+        async with Session() as db_session:
+            created = await create_user_1688_auth_session(42, session=db_session)
+            await db_session.commit()
+        consumed = await consume_user_1688_auth_session_token(created.raw_token)
+        assert consumed.session is not None
+
+        page = FakeAuthPage(body_text="\u4e8c\u7ef4\u7801\u5df2\u5931\u6548 \u5237\u65b0\u4e8c\u7ef4\u7801")
+
+        @asynccontextmanager
+        async def fake_context(_profile_dir: Path):
+            yield FakeAuthContext(page)
+
+        async def fake_cleanup(_user_id: int):
+            return SimpleNamespace(final_busy=False)
+
+        poll_waiting = asyncio.Event()
+        release_poll = asyncio.Event()
+
+        async def controlled_sleep(seconds: float) -> None:
+            if seconds < 1:
+                poll_waiting.set()
+                await release_poll.wait()
+
+        monkeypatch.setattr(broker_module, "open_persistent_1688_context_for_profile", fake_context)
+        monkeypatch.setattr(broker_module, "_cleanup_profile", fake_cleanup)
+        broker = User1688AuthBrowserBroker(poll_interval_seconds=0.05, sleep=controlled_sleep)
+
+        try:
+            await broker.start(consumed.session)
+            await asyncio.wait_for(poll_waiting.wait(), timeout=1)
+            before = await broker.get_status(consumed.session)
+            assert before.qr_expired is True
+
+            refreshed = await broker.refresh_qr(consumed.session)
+
+            assert refreshed.status == "waiting_for_scan"
+            assert refreshed.screenshot_available is True
+            assert refreshed.qr_expired is False
+            assert "qr_refresh_click" in page.actions
+            assert page.actions.count("screenshot") >= 2
+        finally:
+            release_poll.set()
+            await broker.shutdown()
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_refresh_missing_control_uses_safe_navigation_fallback(monkeypatch) -> None:
+    async def run() -> None:
+        broker = User1688AuthBrowserBroker(sleep=lambda _seconds: asyncio.sleep(0))
+        page = FakeAuthPage(
+            body_text="\u4e8c\u7ef4\u7801\u5df2\u5931\u6548 \u5237\u65b0\u4e8c\u7ef4\u7801"
+        )
+        page.url = "https://login.taobao.com/"
+        keep_active = asyncio.Event()
+        task = asyncio.create_task(keep_active.wait())
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=304,
+            telegram_user_id=42,
+            profile_dir=Path("unused"),
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            status="waiting_for_scan",
+            page=page,
+            task=task,
+            qr_expired=True,
+        )
+        broker._runtimes[runtime.auth_session_id] = runtime
+
+        async def missing_refresh(_page) -> bool:
+            return False
+
+        monkeypatch.setattr(broker_module, "_click_qr_refresh", missing_refresh)
+        session = SimpleNamespace(
+            id=runtime.auth_session_id,
+            telegram_user_id=42,
+            status=User1688AuthSessionStatus.WAITING_FOR_LOGIN.value,
+            last_error=None,
+        )
+        try:
+            status = await broker.refresh_qr_for_session(session)
+        finally:
+            keep_active.set()
+            await task
+
+        assert status.status == "waiting_for_scan"
+        assert status.login_detection_reason == "qr_refresh_fallback_navigation"
+        assert "goto:https://login.1688.com/member/signin.htm" in page.actions
+
+    asyncio.run(run())
+
+
+def test_auth_status_and_refresh_routes_expose_qr_state_and_call_broker(monkeypatch) -> None:
+    async def run() -> None:
+        session = SimpleNamespace(id=17, status="waiting_for_login", is_expired=False)
+
+        async def require_session(raw_token: str):
+            assert raw_token == "safe-token"
+            return session
+
+        class FakeBroker:
+            def __init__(self) -> None:
+                self.refresh_calls = []
+
+            async def get_status(self, received_session):
+                assert received_session is session
+                return AuthBrowserStatusView(
+                    17,
+                    "waiting_for_scan",
+                    True,
+                    qr_expired=True,
+                    runtime_active=True,
+                )
+
+            async def refresh_qr(self, received_session):
+                self.refresh_calls.append(received_session)
+                return AuthBrowserStatusView(
+                    17,
+                    "waiting_for_scan",
+                    True,
+                    qr_expired=False,
+                    runtime_active=True,
+                )
+
+        broker = FakeBroker()
+        monkeypatch.setattr(auth_1688_route, "_require_accessible_auth_session", require_session)
+        monkeypatch.setattr(auth_1688_route, "_require_reconcilable_auth_session", require_session)
+        monkeypatch.setattr(auth_1688_route, "user_1688_auth_browser_broker", broker)
+
+        status_response = await auth_1688_route.get_1688_auth_status("safe-token")
+        refresh_response = await auth_1688_route.refresh_1688_qr("safe-token")
+
+        assert json.loads(status_response.body) == {
+            "status": "waiting_for_scan",
+            "screenshot_available": True,
+            "qr_expired": True,
+            "runtime_active": True,
+            "browser_process_ids": [],
+            "last_error": None,
+            "current_url": None,
+            "qr_scanned": False,
+            "phone_confirmation_pending": False,
+            "login_detection_reason": None,
+            "pages_count": 0,
+            "qr_state_text": None,
+        }
+        assert json.loads(refresh_response.body) == {
+            "ok": True,
+            "status": "waiting_for_scan",
+            "screenshot_available": True,
+            "qr_expired": False,
+            "runtime_active": True,
+            "browser_process_ids": [],
+            "last_error": None,
+            "current_url": None,
+            "qr_scanned": False,
+            "phone_confirmation_pending": False,
+            "login_detection_reason": None,
+            "pages_count": 0,
+            "qr_state_text": None,
+        }
+        assert broker.refresh_calls == [session]
+
+    asyncio.run(run())
+
+
+def test_refresh_qr_route_returns_clear_error_when_runtime_is_inactive(monkeypatch) -> None:
+    async def run() -> None:
+        session = SimpleNamespace(id=17)
+
+        async def require_session(_raw_token: str):
+            return session
+
+        class InactiveBroker:
+            async def refresh_qr(self, _session):
+                raise AuthBrowserQrRefreshError("auth_browser_runtime_not_active")
+
+        monkeypatch.setattr(auth_1688_route, "_require_accessible_auth_session", require_session)
+        monkeypatch.setattr(auth_1688_route, "user_1688_auth_browser_broker", InactiveBroker())
+
+        response = await auth_1688_route.refresh_1688_qr("safe-token")
+
+        assert response.status_code == 409
+        assert json.loads(response.body) == {
+            "ok": False,
+            "error": "auth_browser_runtime_not_active",
+            "status": None,
+            "last_error": None,
+            "recoverable": False,
+            "message": "The auth browser request could not be completed.",
+        }
+
+    asyncio.run(run())
+
+
+def test_auth_browser_html_has_separate_qr_refresh_and_full_screenshot_link() -> None:
+    html = auth_1688_route._auth_browser_page(
+        raw_token="safe-token",
+        masked_profile="client_****0017",
+        initial_status="waiting_for_scan",
+        screenshot_available=True,
+        qr_expired=True,
+    )
+
+    assert "Refresh status" in html
+    assert "Refresh 1688 QR" in html
+    assert "Open full screenshot" in html
+    assert "/auth/1688/safe-token/screenshot" in html
+    assert "/auth/1688/safe-token/refresh-qr" in html
+    assert "/auth/1688/safe-token/restart" in html
+    assert "/auth/1688/safe-token/check-login" in html
+    assert "I confirmed on phone / Check login now" in html
+    assert "Restart auth browser" in html
+    assert "runtime_active" in html
+    assert "last_error" in html
+    assert "method:'POST'" in html
+
+
+def test_status_with_missing_runtime_starts_browser_again(monkeypatch) -> None:
+    async def run() -> None:
+        session = SimpleNamespace(id=23, status="waiting_for_login", is_expired=False)
+
+        async def require_session(_raw_token: str):
+            return session
+
+        class MissingRuntimeBroker:
+            def __init__(self) -> None:
+                self.start_calls = []
+
+            async def get_runtime_state(self, received_session):
+                assert received_session is session
+                return AuthBrowserStatusView(23, "waiting", False, runtime_active=False)
+
+            async def start(self, received_session):
+                self.start_calls.append(received_session)
+                return AuthBrowserStatusView(23, "browser_starting", False, runtime_active=True)
+
+        broker = MissingRuntimeBroker()
+        monkeypatch.setattr(auth_1688_route, "_require_reconcilable_auth_session", require_session)
+        monkeypatch.setattr(auth_1688_route, "user_1688_auth_browser_broker", broker)
+
+        response = await auth_1688_route.get_1688_auth_status("safe-token")
+
+        assert response.status_code == 200
+        assert json.loads(response.body)["status"] == "browser_starting"
+        assert json.loads(response.body)["runtime_active"] is True
+        assert broker.start_calls == [session]
+
+    asyncio.run(run())
+
+
+def test_failed_session_exposes_last_error_in_status_html_and_screenshot(monkeypatch) -> None:
+    async def run() -> None:
+        session = SimpleNamespace(id=31, status="failed", is_expired=False)
+        failed = AuthBrowserStatusView(
+            31,
+            "failed",
+            False,
+            runtime_active=False,
+            last_error="browser launch failed: profile lock remained",
+        )
+
+        async def require_session(_raw_token: str):
+            return session
+
+        class FailedBroker:
+            async def get_runtime_state(self, _session):
+                return failed
+
+            async def get_screenshot(self, _session):
+                return None
+
+        monkeypatch.setattr(auth_1688_route, "_require_accessible_auth_session", require_session)
+        monkeypatch.setattr(auth_1688_route, "_require_reconcilable_auth_session", require_session)
+        monkeypatch.setattr(auth_1688_route, "user_1688_auth_browser_broker", FailedBroker())
+
+        status_response = await auth_1688_route.get_1688_auth_status("safe-token")
+        screenshot_response = await auth_1688_route.get_1688_auth_screenshot("safe-token")
+        html = auth_1688_route._auth_browser_page(
+            raw_token="safe-token",
+            masked_profile="client_****0031",
+            initial_status=failed.status,
+            screenshot_available=False,
+            runtime_active=False,
+            last_error=failed.last_error,
+        )
+
+        assert json.loads(status_response.body)["last_error"] == failed.last_error
+        assert screenshot_response.status_code == 409
+        assert json.loads(screenshot_response.body) == {
+            "ok": False,
+            "status": "failed",
+            "screenshot_available": False,
+            "qr_expired": False,
+            "runtime_active": False,
+            "browser_process_ids": [],
+            "last_error": failed.last_error,
+            "current_url": None,
+            "qr_scanned": False,
+            "phone_confirmation_pending": False,
+            "login_detection_reason": None,
+            "pages_count": 0,
+            "qr_state_text": None,
+            "error": "auth_browser_failed",
+            "message": failed.last_error,
+        }
+        assert failed.last_error in html
+        assert "Restart auth browser" in html
+
+    asyncio.run(run())
+
+
+def test_refresh_missing_runtime_restarts_valid_session(monkeypatch) -> None:
+    async def run() -> None:
+        broker = User1688AuthBrowserBroker()
+        session = SimpleNamespace(
+            id=41,
+            telegram_user_id=42,
+            profile_dir="unused",
+            status=User1688AuthSessionStatus.WAITING_FOR_LOGIN.value,
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            last_error=None,
+            is_expired=False,
+        )
+        restart_calls = []
+
+        async def fake_restart(received_session):
+            restart_calls.append(received_session)
+            return AuthBrowserStatusView(41, "browser_starting", False, runtime_active=True)
+
+        async def no_processes(_user_id: int):
+            return ()
+
+        monkeypatch.setattr(broker, "restart_runtime_for_session", fake_restart)
+        monkeypatch.setattr(broker_module, "_profile_process_ids", no_processes)
+
+        status = await broker.refresh_qr_for_session(session)
+
+        assert status.status == "browser_starting"
+        assert status.runtime_active is True
+        assert restart_calls == [session]
+
+    asyncio.run(run())
+
+
+def test_manual_check_missing_runtime_without_browser_starts_runtime(monkeypatch) -> None:
+    async def run() -> None:
+        broker = User1688AuthBrowserBroker()
+        session = SimpleNamespace(
+            id=45,
+            telegram_user_id=42,
+            status=User1688AuthSessionStatus.WAITING_FOR_LOGIN.value,
+            last_error=None,
+        )
+        start_calls = []
+
+        async def no_processes(_user_id: int):
+            return ()
+
+        async def fake_start(received_session):
+            start_calls.append(received_session)
+            return AuthBrowserStatusView(45, "browser_starting", False, runtime_active=True)
+
+        monkeypatch.setattr(broker_module, "_profile_process_ids", no_processes)
+        monkeypatch.setattr(broker, "start", fake_start)
+
+        status = await broker.check_login_for_session(session)
+
+        assert status.status == "browser_starting"
+        assert status.runtime_active is True
+        assert start_calls == [session]
+
+    asyncio.run(run())
+
+
+def test_manual_check_missing_runtime_with_profile_browser_is_explicit_and_non_destructive(
+    monkeypatch,
+) -> None:
+    async def run() -> None:
+        broker = User1688AuthBrowserBroker()
+        session = SimpleNamespace(
+            id=46,
+            telegram_user_id=42,
+            status=User1688AuthSessionStatus.WAITING_FOR_LOGIN.value,
+            last_error=None,
+        )
+
+        async def profile_processes(_user_id: int):
+            return (701, 702)
+
+        async def must_not_start(_session):
+            raise AssertionError("busy missing runtime must not start or clean the profile")
+
+        monkeypatch.setattr(broker_module, "_profile_process_ids", profile_processes)
+        monkeypatch.setattr(broker, "start", must_not_start)
+
+        status = await broker.check_login_for_session(session)
+
+        assert status.status == "stale_runtime"
+        assert status.runtime_active is False
+        assert status.browser_process_ids == (701, 702)
+        assert status.last_error == "auth_runtime_missing_profile_busy"
+        assert status.login_detection_reason == "auth_runtime_missing_profile_busy"
+
+    asyncio.run(run())
+
+
+def test_restart_endpoint_calls_broker_restart_method(monkeypatch) -> None:
+    async def run() -> None:
+        session = SimpleNamespace(id=51)
+
+        async def require_session(_raw_token: str):
+            return session
+
+        class RestartBroker:
+            def __init__(self) -> None:
+                self.calls = []
+
+            async def restart_runtime_for_session(self, received_session):
+                self.calls.append(received_session)
+                return AuthBrowserStatusView(51, "browser_starting", False, runtime_active=True)
+
+        broker = RestartBroker()
+        monkeypatch.setattr(auth_1688_route, "_require_accessible_auth_session", require_session)
+        monkeypatch.setattr(auth_1688_route, "user_1688_auth_browser_broker", broker)
+
+        response = await auth_1688_route.restart_1688_auth_browser("safe-token")
+
+        assert response.status_code == 200
+        assert json.loads(response.body)["restarted"] is True
+        assert json.loads(response.body)["runtime_active"] is True
+        assert broker.calls == [session]
+
+    asyncio.run(run())
+
+
+def test_connect_cleanup_stops_old_runtime_then_cleans_exact_profile(monkeypatch) -> None:
+    async def run() -> None:
+        previous_session = SimpleNamespace(id=61)
+        calls = []
+
+        class CleanupBroker:
+            async def stop_runtime_for_session(self, session):
+                calls.append(("stop", session))
+
+            async def cleanup_profile_runtime(self, profile_dir):
+                calls.append(("cleanup", profile_dir))
+
+        monkeypatch.setattr(
+            broker_module,
+            "user_1688_auth_browser_broker",
+            CleanupBroker(),
+        )
+
+        await session_module._cleanup_existing_auth_runtime(
+            previous_session=previous_session,
+            profile_dir="C:/profiles/client_61",
+        )
+
+        assert calls == [
+            ("stop", previous_session),
+            ("cleanup", "C:/profiles/client_61"),
+        ]
+
+    asyncio.run(run())
+
+
 def test_connected_detection_requires_authenticated_signal() -> None:
     async def run() -> None:
         public_product = FakeAuthPage(body_text="product price")
@@ -194,6 +1056,137 @@ def test_connected_detection_requires_authenticated_signal() -> None:
 
         assert await detect_1688_auth_page_state(public_product) == "login_required"
         assert await detect_1688_auth_page_state(connected_product) == "connected"
+
+    asyncio.run(run())
+
+
+def test_browser_runtime_failure_persists_useful_last_error(monkeypatch, tmp_path: Path) -> None:
+    async def run() -> None:
+        profile_root = tmp_path / "browser_profiles_commercial"
+        monkeypatch.setenv("PUBLIC_1688_AUTH_BASE_URL", "https://auth.example.com/auth/1688")
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
+        engine, Session = await _make_db(tmp_path, monkeypatch, "broker_failed.db")
+        async with Session() as db_session:
+            created = await create_user_1688_auth_session(42, session=db_session)
+            await db_session.commit()
+        consumed = await consume_user_1688_auth_session_token(created.raw_token)
+        assert consumed.session is not None
+
+        @asynccontextmanager
+        async def failing_context(_profile_dir: Path):
+            raise RuntimeError("chromium launch failed for exact profile")
+            yield  # pragma: no cover
+
+        async def fake_cleanup(_user_id: int):
+            return SimpleNamespace(final_busy=False)
+
+        monkeypatch.setattr(broker_module, "open_persistent_1688_context_for_profile", failing_context)
+        monkeypatch.setattr(broker_module, "_cleanup_profile", fake_cleanup)
+        broker = User1688AuthBrowserBroker()
+
+        await broker.start(consumed.session)
+        await broker.wait_until_complete(consumed.session.id)
+        status = await broker.get_runtime_state(consumed.session)
+
+        assert status.status == "failed"
+        assert "RuntimeError" in (status.last_error or "")
+        assert "chromium launch failed for exact profile" in (status.last_error or "")
+        async with Session() as db_session:
+            auth_record = await db_session.get(User1688AuthSession, consumed.session.id)
+        assert auth_record is not None
+        assert auth_record.status == User1688AuthSessionStatus.FAILED.value
+        assert "chromium launch failed for exact profile" in (auth_record.last_error or "")
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_stale_runtime_failure_cannot_overwrite_revoked_session(monkeypatch, tmp_path: Path) -> None:
+    async def run() -> None:
+        profile_root = tmp_path / "browser_profiles_commercial"
+        monkeypatch.setenv("PUBLIC_1688_AUTH_BASE_URL", "https://auth.example.com/auth/1688")
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
+        engine, Session = await _make_db(tmp_path, monkeypatch, "broker_stale_failure.db")
+        async with Session() as db_session:
+            old = await create_user_1688_auth_session(42, session=db_session)
+            await db_session.commit()
+        consumed_old = await consume_user_1688_auth_session_token(old.raw_token)
+        assert consumed_old.session is not None
+
+        await session_module.revoke_user_1688_auth_sessions(42)
+        async with Session() as db_session:
+            new = await create_user_1688_auth_session(42, session=db_session)
+            await db_session.commit()
+        consumed_new = await consume_user_1688_auth_session_token(new.raw_token)
+        assert consumed_new.session is not None
+
+        await session_module.mark_auth_session_failed(
+            consumed_old.session.id,
+            error="stale API runtime exited",
+        )
+
+        async with Session() as db_session:
+            old_record = await db_session.get(User1688AuthSession, consumed_old.session.id)
+            user_session = await get_user_1688_session(42, session=db_session)
+        assert old_record is not None
+        assert old_record.status == User1688AuthSessionStatus.REVOKED.value
+        assert old_record.last_error is None
+        assert user_session is not None
+        assert user_session.auth_status == User1688AuthStatus.WAITING_FOR_LOGIN.value
+        assert user_session.last_auth_error is None
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_expiring_session_checks_logged_in_page_before_marking_expired(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        profile_root = tmp_path / "browser_profiles_commercial"
+        monkeypatch.setenv("PUBLIC_1688_AUTH_BASE_URL", "https://auth.example.com/auth/1688")
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
+        engine, Session = await _make_db(tmp_path, monkeypatch, "broker_expiry_connected.db")
+        base_time = datetime(2026, 7, 8, 10, 0, tzinfo=timezone.utc)
+        async with Session() as db_session:
+            created = await create_user_1688_auth_session(
+                42,
+                now=base_time,
+                expires_in=timedelta(seconds=1),
+                session=db_session,
+            )
+            await db_session.commit()
+        consumed = await consume_user_1688_auth_session_token(created.raw_token, now=base_time)
+        assert consumed.session is not None
+
+        page = FakeAuthPage(
+            body_text="\u4e70\u5bb6\u4e2d\u5fc3",
+            cookies=[{"name": "tracknick", "value": "buyer42"}],
+        )
+
+        @asynccontextmanager
+        async def fake_context(_profile_dir: Path):
+            yield FakeAuthContext(page)
+
+        async def fake_cleanup(_user_id: int):
+            return SimpleNamespace(final_busy=False)
+
+        monkeypatch.setattr(broker_module, "open_persistent_1688_context_for_profile", fake_context)
+        monkeypatch.setattr(broker_module, "_cleanup_profile", fake_cleanup)
+        broker = User1688AuthBrowserBroker(clock=lambda: base_time + timedelta(seconds=2))
+
+        await broker.start(consumed.session)
+        await broker.wait_until_complete(consumed.session.id)
+
+        async with Session() as db_session:
+            auth_record = await db_session.get(User1688AuthSession, consumed.session.id)
+            user_session = await get_user_1688_session(42, session=db_session)
+        assert auth_record is not None
+        assert auth_record.status == User1688AuthSessionStatus.CONNECTED.value
+        assert user_session is not None
+        assert user_session.auth_status == User1688AuthStatus.CONNECTED.value
+        await engine.dispose()
 
     asyncio.run(run())
 
@@ -241,12 +1234,18 @@ def test_auth_browser_timeout_closes_context_cleans_profile_and_marks_expired(mo
         async def advance_time(_seconds: float) -> None:
             current_time[0] = base_time + timedelta(seconds=2)
 
-        async def waiting_state(_page):
-            return "waiting_for_scan"
+        async def waiting_state(_page, **_kwargs):
+            return AuthPageDetection(
+                status="waiting_for_scan",
+                current_url=str(_page.url),
+                qr_scanned=False,
+                phone_confirmation_pending=False,
+                reason="login_form_visible",
+            )
 
         monkeypatch.setattr(broker_module, "open_persistent_1688_context_for_profile", fake_context)
         monkeypatch.setattr(broker_module, "_cleanup_profile", fake_cleanup)
-        monkeypatch.setattr(broker_module, "detect_1688_auth_page_state", waiting_state)
+        monkeypatch.setattr(broker_module, "inspect_1688_auth_page", waiting_state)
         broker = User1688AuthBrowserBroker(
             poll_interval_seconds=0.05,
             clock=clock,
