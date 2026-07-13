@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -2526,8 +2527,21 @@ def test_fast_supplier_help_floating_label_ignores_class_suffixed_text() -> None
     assert "forceRightFloatingCustomerService" in script
     assert 'method: "right_floating_customer_service"' in script
     assert "rect.left < viewportWidth - 190" in script
+    assert "targetAtPoint" not in script
+    assert "sellerCardRowSiblings" not in script
+    assert "isSupplierCardCustomerServiceCandidate" in script
+    assert "if (!sellerCardCustomerService && rejectClassIdRe.test" in script
+    assert "score += 700" in script
     for marker in (
         r"\u5ba2\u670d",
+        r"\u8054\u7cfb\u4f9b\u5e94\u5546",
+        r"\u8054\u7cfb\u5356\u5bb6",
+        r"\u8054\u7cfb\u5ba2\u670d",
+        r"\u8054\u7cfb\u5546\u5bb6",
+        r"\u65fa\u65fa",
+        r"\u7acb\u5373\u8054\u7cfb",
+        r"\u548c\u6211\u8054\u7cfb",
+        r"\u54a8\u8be2",
         r"\u043e\u0431\u0441\u043b\u0443\u0436\u0438\u0432\u0430\u043d\u0438\u0435 \u043a\u043b\u0438\u0435\u043d\u0442\u043e\u0432",
         r"\u043f\u043e\u043c\u043e\u0449\u044c",
         "customer service",
@@ -2544,6 +2558,561 @@ def test_fast_supplier_help_floating_label_ignores_class_suffixed_text() -> None
         "favorite",
     ):
         assert marker in script
+
+
+_FAST_HELP_SCRIPT_NODE_HARNESS = r"""
+const fs = require("fs");
+const payload = JSON.parse(fs.readFileSync(0, "utf8"));
+const specs = payload.elements;
+
+class FakeElement {
+  constructor(spec) {
+    this.id = spec.id;
+    this.tagName = String(spec.tag || "div").toUpperCase();
+    this.ownText = String(spec.text || "");
+    this.attrs = Object.assign({}, spec.attrs || {});
+    this.rect = Object.assign({}, spec.rect);
+    this.clickable = Boolean(spec.clickable);
+    this.parentElement = null;
+    this.children = [];
+    this.onclick = this.clickable ? function () {} : null;
+  }
+  get innerText() {
+    return [this.ownText, ...this.children.map((child) => child.innerText)].filter(Boolean).join(" ");
+  }
+  get textContent() { return this.innerText; }
+  get childNodes() {
+    const directText = this.ownText ? [{nodeType: 3, nodeValue: this.ownText}] : [];
+    return [...directText, ...this.children];
+  }
+  get outerHTML() {
+    const attrs = Object.entries(this.attrs)
+      .map(([name, value]) => ` ${name}="${String(value)}"`)
+      .join("");
+    return `<${this.tagName.toLowerCase()}${attrs}>${this.innerText}</${this.tagName.toLowerCase()}>`;
+  }
+  get attributes() {
+    return Object.entries(this.attrs).map(([name, value]) => ({name, value: String(value)}));
+  }
+  get previousElementSibling() {
+    if (!this.parentElement) return null;
+    const index = this.parentElement.children.indexOf(this);
+    return index > 0 ? this.parentElement.children[index - 1] : null;
+  }
+  get nextElementSibling() {
+    if (!this.parentElement) return null;
+    const index = this.parentElement.children.indexOf(this);
+    return index >= 0 && index + 1 < this.parentElement.children.length
+      ? this.parentElement.children[index + 1]
+      : null;
+  }
+  getAttribute(name) {
+    if (name === "id") return this.id;
+    return Object.prototype.hasOwnProperty.call(this.attrs, name) ? String(this.attrs[name]) : "";
+  }
+  getBoundingClientRect() { return Object.assign({}, this.rect); }
+  querySelectorAll(selector) {
+    if (selector !== "*") return descendants(this);
+    return descendants(this);
+  }
+  contains(other) {
+    for (let node = other; node; node = node.parentElement) {
+      if (node === this) return true;
+    }
+    return false;
+  }
+}
+
+function descendants(root) {
+  const found = [];
+  const visit = (node) => {
+    for (const child of node.children) {
+      found.push(child);
+      visit(child);
+    }
+  };
+  visit(root);
+  return found;
+}
+
+const elements = specs.map((spec) => new FakeElement(spec));
+const byId = new Map(elements.map((element) => [element.id, element]));
+for (const spec of specs) {
+  if (!spec.parent) continue;
+  const element = byId.get(spec.id);
+  const parent = byId.get(spec.parent);
+  element.parentElement = parent;
+  parent.children.push(element);
+}
+
+const body = {
+  querySelectorAll: () => elements,
+  contains: () => true,
+};
+const directTextNodes = elements
+  .filter((element) => element.ownText)
+  .map((element) => ({nodeValue: element.ownText, parentElement: element}));
+
+global.NodeFilter = {SHOW_TEXT: 4};
+global.window = {
+  innerWidth: payload.viewportWidth || 1904,
+  innerHeight: payload.viewportHeight || 985,
+  scrollTo: () => {},
+  getComputedStyle: (element) => ({
+    display: "block",
+    visibility: "visible",
+    opacity: "1",
+    cursor: element.clickable ? "pointer" : "default",
+  }),
+};
+global.document = {
+  body,
+  documentElement: {clientWidth: window.innerWidth, clientHeight: window.innerHeight},
+  querySelectorAll: () => elements,
+  elementsFromPoint: (x, y) => elements
+    .filter((element) => {
+      const rect = element.rect;
+      return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+    })
+    .sort((a, b) => descendants(b).length - descendants(a).length),
+  createTreeWalker: () => {
+    let index = -1;
+    return {
+      currentNode: null,
+      nextNode() {
+        index += 1;
+        if (index >= directTextNodes.length) return false;
+        this.currentNode = directTextNodes[index];
+        return true;
+      },
+    };
+  },
+};
+
+const result = new Function(payload.script)(Boolean(payload.forceRightFloatingCustomerService));
+process.stdout.write(JSON.stringify({
+  method: result.method || "none",
+  text: result.text || "",
+  selectedElementId: result.element ? result.element.id : "",
+  selectedSource: result.selectedSource || "",
+  selectionFailureReason: result.selectionFailureReason || "",
+  sellerCardRow: result.sellerCardRow || {},
+  candidates: result.candidates || [],
+}));
+"""
+
+
+def _rect(left: int, top: int, width: int, height: int) -> dict[str, int]:
+    return {
+        "left": left,
+        "right": left + width,
+        "top": top,
+        "bottom": top + height,
+        "width": width,
+        "height": height,
+    }
+
+
+def _supplier_card_extractor_result(
+    elements: list[dict[str, object]],
+    *,
+    force_right_floating: bool = False,
+) -> dict[str, object]:
+    completed = subprocess.run(
+        ["node", "-e", _FAST_HELP_SCRIPT_NODE_HARNESS],
+        input=json.dumps(
+            {
+                "script": hello_module._FAST_SUPPLIER_HELP_BUTTON_SCRIPT,
+                "elements": elements,
+                "viewportWidth": 1904,
+                "viewportHeight": 985,
+                "forceRightFloatingCustomerService": force_right_floating,
+            },
+            ensure_ascii=False,
+        ),
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=True,
+    )
+    return json.loads(completed.stdout)
+
+
+def _seller_card_row_elements(*, help_child: bool = False, child_clickable: bool = False) -> list[dict[str, object]]:
+    elements: list[dict[str, object]] = [
+        {"id": "row", "tag": "div", "rect": _rect(90, 90, 250, 50)},
+        {
+            "id": "follow",
+            "parent": "row",
+            "tag": "a",
+            "text": "\u5173\u6ce8",
+            "attrs": {"class": "action-link follow-shop"},
+            "rect": _rect(100, 100, 70, 30),
+            "clickable": True,
+        },
+        {
+            "id": "seller-help",
+            "parent": "row",
+            "tag": "a",
+            "text": "" if help_child else "\u5ba2\u670d",
+            "attrs": {"class": "action-link customer-service", "data-action": "contact-supplier"},
+            "rect": _rect(180, 100, 70, 30),
+            "clickable": True,
+        },
+        {
+            "id": "products",
+            "parent": "row",
+            "tag": "a",
+            "text": "\u5546\u54c1",
+            "attrs": {"class": "action-link products"},
+            "rect": _rect(260, 100, 70, 30),
+            "clickable": True,
+        },
+        {
+            "id": "floating-help",
+            "tag": "a",
+            "text": "\u5ba2\u670d",
+            "attrs": {"class": "action-item"},
+            "rect": _rect(1854, 316, 50, 38),
+            "clickable": True,
+        },
+    ]
+    if help_child:
+        elements.append(
+            {
+                "id": "seller-help-label",
+                "parent": "seller-help",
+                "tag": "span",
+                "text": "\u5ba2\u670d",
+                "attrs": {"class": "label"},
+                "rect": _rect(190, 105, 50, 20),
+                "clickable": child_clickable,
+            }
+        )
+    return elements
+
+
+@pytest.fixture
+def vps_20260713_seller_card_elements() -> list[dict[str, object]]:
+    """DOM-shaped fixture copied from the July 13 task-5 VPS candidate diagnostics."""
+    return [
+        {
+            "id": "real-winport-title-row",
+            "tag": "div",
+            "attrs": {"class": "winport-title v-flex"},
+            "rect": _rect(279, 100, 556, 30),
+        },
+        {
+            "id": "real-shop-name",
+            "parent": "real-winport-title-row",
+            "tag": "a",
+            "text": "广州糖吉服装批发商行",
+            "attrs": {"class": "shop-company-name v-flex"},
+            "rect": _rect(279, 101, 203, 28),
+            "clickable": True,
+        },
+        {
+            "id": "real-follow",
+            "parent": "real-winport-title-row",
+            "tag": "a",
+            "text": "关注",
+            "attrs": {"class": "action-link follow-shop"},
+            "rect": _rect(482, 100, 109, 30),
+            "clickable": True,
+        },
+        {
+            "id": "real-seller-help",
+            "parent": "real-winport-title-row",
+            "tag": "a",
+            "text": "",
+            "attrs": {"class": "action-link customer-service"},
+            "rect": _rect(601, 100, 104, 30),
+            "clickable": True,
+        },
+        {
+            "id": "real-seller-help-label",
+            "parent": "real-seller-help",
+            "tag": "od-text",
+            "text": "客服",
+            "rect": _rect(634, 104, 58, 22),
+        },
+        {
+            "id": "real-products",
+            "parent": "real-winport-title-row",
+            "tag": "a",
+            "text": "商品",
+            "attrs": {
+                "class": "action-link",
+                "href": "https://shop87t3g917301t9.1688.com/page/offerlist.htm?offerId=994710929378",
+            },
+            "rect": _rect(714, 100, 121, 30),
+            "clickable": True,
+        },
+        {
+            "id": "real-floating-help",
+            "tag": "a",
+            "text": "客服",
+            "attrs": {"class": "action-item"},
+            "rect": _rect(1854, 316, 50, 38),
+            "clickable": True,
+        },
+    ]
+
+
+def test_supplier_card_row_selects_middle_customer_service_before_floating() -> None:
+    elements = _seller_card_row_elements()
+    result = _supplier_card_extractor_result(elements)
+
+    assert result["selectedElementId"] == "seller-help"
+    assert result["method"] == "seller_card_row"
+    assert result["selectedSource"] == "seller_card_row"
+    assert result["selectedElementId"] != "floating-help"
+
+    forced_floating = _supplier_card_extractor_result(elements, force_right_floating=True)
+    assert forced_floating["method"] == "none"
+    assert forced_floating["selectedElementId"] == ""
+    assert forced_floating["sellerCardRow"]["detected"] is True
+
+
+def test_vps_20260713_real_seller_card_row_selects_x601_and_records_structure(
+    vps_20260713_seller_card_elements: list[dict[str, object]],
+) -> None:
+    result = _supplier_card_extractor_result(vps_20260713_seller_card_elements)
+
+    assert result["selectedElementId"] == "real-seller-help"
+    assert result["method"] == "seller_card_row"
+    row = result["sellerCardRow"]
+    assert row["detected"] is True
+    assert row["resolution"] == "accepted_semantic_middle_control"
+    assert "winport-title v-flex" in row["commonAncestor"]["outerHTML"]
+    assert len(row["directChildren"]) == 4
+    follow = next(item for item in row["directChildren"] if item["reason"] == "follow_anchor")
+    products = next(item for item in row["directChildren"] if item["reason"] == "all_products_anchor")
+    assert follow["rect"]["x"] == 482
+    assert products["rect"]["x"] == 714
+    assert row["anchors"] == {
+        "follow": follow["elementKey"],
+        "allProducts": products["elementKey"],
+    }
+    middle = next(
+        item
+        for item in row["directChildren"]
+        if item["attributes"].get("class") == "action-link customer-service"
+    )
+    assert middle["directText"] == ""
+    assert middle["innerText"] == "客服"
+    assert middle["textContent"] == "客服"
+    assert middle["descendantText"] == "客服"
+    assert {key: middle["rect"][key] for key in ("left", "top", "width", "height")} == {
+        "left": 601,
+        "top": 100,
+        "width": 104,
+        "height": 30,
+    }
+    assert middle["clickable"] is True
+    assert middle["accepted"] is True
+    assert middle["reason"] == "accepted_semantic_middle_control"
+
+
+def test_supplier_card_child_span_customer_service_is_accepted() -> None:
+    result = _supplier_card_extractor_result(
+        _seller_card_row_elements(help_child=True, child_clickable=True)
+    )
+
+    assert result["selectedElementId"] == "seller-help"
+    assert result["method"] == "seller_card_row"
+    assert "\u5ba2\u670d" in result["text"]
+    assert any(
+        "\u5ba2\u670d" in descendant["evidence"]
+        for descendant in result["sellerCardRow"]["betweenAnchorDescendants"]
+    )
+
+
+def test_supplier_card_clickable_parent_without_direct_text_accepts_child_customer_service() -> None:
+    result = _supplier_card_extractor_result(
+        _seller_card_row_elements(help_child=True, child_clickable=False)
+    )
+
+    assert result["selectedElementId"] == "seller-help"
+    assert result["method"] == "seller_card_row"
+    assert result["selectedSource"] == "seller_card_row"
+
+
+def test_seller_card_row_without_resolved_middle_does_not_fall_back_to_floating() -> None:
+    elements = [
+        element
+        for element in _seller_card_row_elements()
+        if element["id"] != "seller-help"
+    ]
+    result = _supplier_card_extractor_result(elements)
+
+    assert result["selectedElementId"] == ""
+    assert result["method"] == "none"
+    assert result["selectionFailureReason"] == "seller_card_middle_control_unresolved"
+    assert result["sellerCardRow"]["detected"] is True
+
+
+def test_floating_customer_service_remains_fallback_when_no_seller_card_row_exists() -> None:
+    elements = [
+        element
+        for element in _seller_card_row_elements()
+        if element["id"] == "floating-help"
+    ]
+    result = _supplier_card_extractor_result(elements)
+
+    assert result["selectedElementId"] == "floating-help"
+    assert result["method"] == "floating_customer_service"
+    assert result["selectedSource"] == "floating_fallback"
+
+
+def test_svg_icon_accessible_label_selects_clickable_parent() -> None:
+    elements = _seller_card_row_elements()
+    middle = next(element for element in elements if element["id"] == "seller-help")
+    middle["text"] = ""
+    middle["attrs"] = {"class": "action-link middle-control"}
+    elements.append(
+        {
+            "id": "seller-help-icon",
+            "parent": "seller-help",
+            "tag": "svg",
+            "text": "",
+            "attrs": {"aria-label": "customer service", "class": "service-icon"},
+            "rect": _rect(200, 105, 24, 20),
+        }
+    )
+    result = _supplier_card_extractor_result(elements)
+
+    assert result["selectedElementId"] == "seller-help"
+    assert result["sellerCardRow"]["resolution"] == "accepted_semantic_middle_control"
+    svg = next(
+        item
+        for item in result["sellerCardRow"]["betweenAnchorDescendants"]
+        if item["tag"] == "svg"
+    )
+    assert svg["directText"] == ""
+    assert svg["attributes"]["aria-label"] == "customer service"
+    assert "customer service" in svg["evidence"]
+    selected = next(
+        item for item in result["sellerCardRow"]["directChildren"] if item["accepted"]
+    )
+    assert svg["clickableTargetKey"] == selected["elementKey"]
+
+
+def test_click_help_blocks_floating_when_seller_card_middle_is_unresolved(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    fake_driver = FakeDriver()
+    fake_driver.fast_help_result = {
+        "element": fake_driver.chat_button,
+        "method": "floating_customer_service",
+        "text": "客服 action-item",
+        "rect": fake_driver.chat_button.rect,
+        "supplierCardVisible": True,
+        "selectionFailureReason": "seller_card_middle_control_unresolved",
+        "sellerCardRow": {
+            "detected": True,
+            "resolution": "",
+            "failureReason": "seller_card_middle_control_unresolved",
+            "commonAncestor": {"outerHTML": '<div class="winport-title v-flex"></div>'},
+            "anchors": {"follow": "a:482:100:109:30", "allProducts": "a:714:100:121:30"},
+            "directChildren": [],
+            "betweenAnchorDescendants": [],
+        },
+        "candidates": [],
+        "noRetry": True,
+    }
+    monkeypatch.setattr(hello_module, "ROOT_DIR", tmp_path)
+
+    result = hello_module.click_supplier_help_button_fast(
+        fake_driver,
+        visible_debug=False,
+        timeout_seconds=0.01,
+    )
+
+    assert result.found is False
+    assert result.clicked is False
+    assert result.failure_reason == "seller_card_middle_control_unresolved"
+    assert fake_driver.chat_button.clicked is False
+    diagnostics = json.loads(
+        (tmp_path / "data" / "diagnostics" / "1688_chat_button_candidates.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert diagnostics["failure_reason"] == "seller_card_middle_control_unresolved"
+    assert diagnostics["seller_card_row"]["detected"] is True
+
+
+@pytest.mark.parametrize("rejected_id", ["follow", "products"])
+def test_supplier_card_follow_and_products_are_never_selected(rejected_id: str) -> None:
+    result = _supplier_card_extractor_result(_seller_card_row_elements())
+
+    assert result["selectedElementId"] != rejected_id
+    assert result["selectedElementId"] == "seller-help"
+    rejected = [candidate for candidate in result["candidates"] if candidate["text"].endswith(rejected_id)]
+    assert rejected
+    assert all(candidate["accepted"] is False for candidate in rejected)
+
+
+def test_sync_run_hello_1688_failed_click_returns_chat_open_failed_for_needs_review_and_writes_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    fake_driver = FakeDriver()
+    fake_driver.chat_button.opens_chat = False
+    fake_driver.fast_help_result = {
+        "element": fake_driver.chat_button,
+        "method": "exact_dom",
+        "text": "\\u5ba2\\u670d",
+        "role": "button",
+        "rect": fake_driver.chat_button.rect,
+        "score": 980,
+        "clickX": 657,
+        "clickY": 139,
+        "supplierCardVisible": True,
+        "candidates": [
+            {
+                "text": "\\u5ba2\\u670d",
+                "role": "button",
+                "href": "",
+                "x": fake_driver.chat_button.rect["left"],
+                "y": fake_driver.chat_button.rect["top"],
+                "w": fake_driver.chat_button.rect["width"],
+                "h": fake_driver.chat_button.rect["height"],
+                "score": 980,
+                "accepted": True,
+                "reason": "accepted",
+            }
+        ],
+    }
+    _patch_fake_selenium(monkeypatch, fake_driver)
+    monkeypatch.setattr(hello_module, "ROOT_DIR", tmp_path)
+    monkeypatch.setattr(hello_module, "CHAT_TAB_DISCOVERY_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(hello_module, "_should_attempt_1688_web_version_coordinate_fallback", lambda *args, **kwargs: False)
+
+    result = hello_module._sync_run_hello_1688(
+        "https://detail.1688.com/offer/1007911507745.html",
+        str(tmp_path / "profile"),
+        "planned Chinese message",
+        True,
+    )
+
+    diagnostics_dir = tmp_path / "data" / "diagnostics"
+    diagnostics = json.loads((diagnostics_dir / "1688_chat_button_candidates.json").read_text(encoding="utf-8"))
+    audit = json.loads((diagnostics_dir / "1688_send_audit.json").read_text(encoding="utf-8"))
+    assert result.success is False
+    assert result.error == "chat_open_failed"
+    assert result.message_sent is False
+    assert fake_driver.chat_button.clicked is True
+    assert fake_driver.chat_input.clicked is False
+    assert fake_driver.send_button.clicked is False
+    assert (diagnostics_dir / "1688_chat_button_not_found.png").exists()
+    assert diagnostics["failure_reason"] == "chat_open_failed"
+    assert diagnostics["click_method"] == "seller_card"
+    assert diagnostics["selected_candidate"]["score"] == 980
+    assert diagnostics["candidates"][0]["role"] == "button"
+    assert diagnostics["window_handles_after_click"] == ["main"]
+    assert audit["final_result"] == "chat_open_failed"
 
 
 def _right_floating_action_item_candidate(
@@ -2626,8 +3195,12 @@ def _empty_fast_help_result_with_candidate(candidate: dict[str, object]) -> dict
     }
 
 
-def _seller_card_customer_service_result(element: FakeElement) -> dict[str, object]:
-    return _fast_help_result_for_element(
+def _seller_card_customer_service_result(
+    element: FakeElement,
+    *,
+    row_resolved: bool = False,
+) -> dict[str, object]:
+    result = _fast_help_result_for_element(
         element,
         method="exact_dom",
         text="\u5ba2\u670d action-link customer-service",
@@ -2650,6 +3223,17 @@ def _seller_card_customer_service_result(element: FakeElement) -> dict[str, obje
             }
         ],
     )
+    if row_resolved:
+        result["sellerCardRow"] = {
+            "detected": True,
+            "resolution": "accepted_semantic_middle_control",
+            "failureReason": "",
+            "commonAncestor": {"outerHTML": '<div class="winport-title v-flex"></div>'},
+            "anchors": {"follow": "a:482:100:109:30", "allProducts": "a:714:100:121:30"},
+            "directChildren": [],
+            "betweenAnchorDescendants": [],
+        }
+    return result
 
 
 def _right_floating_fast_help_result(element: FakeElement, label: str = "\u5ba2\u670d") -> dict[str, object]:
@@ -2725,6 +3309,64 @@ def test_sync_run_hello_1688_retries_right_floating_after_seller_card_click_does
     assert "[VISIBLE_1688] accepted_chat_button_method=right_floating_customer_service" in output
     assert "[VISIBLE_1688] chat_open_method=right_floating_customer_service" in output
     assert "[VISIBLE_1688] final_result=sent" in output
+    hello_module._OPEN_MANUAL_AUTH_DRIVERS.clear()
+
+
+def test_confirmed_seller_card_row_failure_does_not_retry_right_floating(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_driver = FakeDriver(chat_button_available=False)
+    seller_button = fake_driver.chat_button
+    seller_button.opens_chat = False
+    seller_button.text = "客服"
+    seller_button.tag_name = "a"
+    seller_button.attrs = {"class": "action-link customer-service"}
+    right_button = FakeElement(
+        fake_driver,
+        opens_chat=True,
+        text="客服",
+        tag_name="a",
+        attrs={"class": "action-item"},
+        rect={"top": 316, "bottom": 354, "left": 1854, "right": 1904, "width": 50, "height": 38},
+    )
+    fake_driver.fast_help_results = [
+        _seller_card_customer_service_result(seller_button, row_resolved=True),
+        _right_floating_fast_help_result(right_button),
+    ]
+    _patch_fake_selenium(monkeypatch, fake_driver)
+    monkeypatch.setattr(hello_module, "ROOT_DIR", tmp_path)
+    monkeypatch.setattr(hello_module, "CHAT_TAB_DISCOVERY_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(
+        hello_module,
+        "_should_attempt_1688_web_version_coordinate_fallback",
+        lambda *args, **kwargs: False,
+    )
+
+    result = hello_module._sync_run_hello_1688(
+        "https://detail.1688.com/offer/994710929378.html",
+        str(tmp_path / "profile"),
+        "planned Chinese message",
+        True,
+    )
+
+    output = capsys.readouterr().out
+    assert result.success is False
+    assert result.error == "chat_open_failed"
+    assert result.message_sent is False
+    assert seller_button.clicked is True
+    assert right_button.clicked is False
+    assert "[VISIBLE_1688] right_floating_retry_attempted=false" in output
+    assert "[VISIBLE_1688] seller_card_row_click_failed_no_floating_retry=true" in output
+    diagnostics = json.loads(
+        (tmp_path / "data" / "diagnostics" / "1688_chat_button_candidates.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert diagnostics["click_method"] == "seller_card"
+    assert len(diagnostics["attempts"]) == 1
+    assert diagnostics["attempts"][0]["right_floating_only"] is False
     hello_module._OPEN_MANUAL_AUTH_DRIVERS.clear()
 
 

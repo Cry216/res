@@ -545,6 +545,8 @@ class HelpButtonClickResult:
     duration_ms: int
     method: str = "none"
     supplier_card_visible: bool = False
+    failure_reason: str = ""
+    seller_card_row_resolved: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -2966,6 +2968,10 @@ def _init_1688_send_audit(
     product_url: str,
     planned_message: str,
 ) -> None:
+    try:
+        setattr(driver, "_codex_1688_help_button_diagnostics", {})
+    except Exception:
+        pass
     _set_1688_send_audit(
         driver,
         {
@@ -3049,6 +3055,12 @@ def _save_1688_send_audit(
             else (_safe_driver_current_url(driver) or "")
         ),
         "chat_open_method": str(context.get("chat_open_method") or ""),
+        "chat_button_candidates_count": _safe_int(context.get("chat_button_candidates_count")),
+        "selected_chat_button": context.get("selected_chat_button") or {},
+        "chat_button_click_method": str(context.get("chat_button_click_method") or ""),
+        "chat_button_attempts": context.get("chat_button_attempts") or [],
+        "seller_card_row": context.get("seller_card_row") or {},
+        "current_url_after_chat_click": str(context.get("current_url_after_chat_click") or ""),
         "configured_timeout_seconds": context.get("configured_timeout_seconds"),
         "automation_timeout_seconds": context.get("automation_timeout_seconds"),
         "timeout_stage": str(context.get("timeout_stage") or ""),
@@ -3981,6 +3993,23 @@ const floatingCustomerServiceMarkers = [
   "customer service",
   "contact"
 ];
+const supplierCardCustomerServiceMarkers = [
+  exactHelp,
+  mojibakeHelp,
+  "\u043e\u0431\u0441\u043b\u0443\u0436\u0438\u0432\u0430\u043d\u0438\u0435 \u043a\u043b\u0438\u0435\u043d\u0442\u043e\u0432",
+  "\u043f\u043e\u043c\u043e\u0449\u044c",
+  "customer service",
+  "contact",
+  "\u5ba2\u670d",
+  "\u8054\u7cfb\u4f9b\u5e94\u5546",
+  "\u8054\u7cfb\u5356\u5bb6",
+  "\u8054\u7cfb\u5ba2\u670d",
+  "\u8054\u7cfb\u5546\u5bb6",
+  "\u65fa\u65fa",
+  "\u7acb\u5373\u8054\u7cfb",
+  "\u548c\u6211\u8054\u7cfb",
+  "\u54a8\u8be2"
+];
 const helpMarkers = [
   exactHelp,
   mojibakeHelp,
@@ -3992,7 +4021,11 @@ const helpMarkers = [
   "\u54a8\u8be2",
   "\u8054\u7cfb\u5356\u5bb6",
   "\u8054\u7cfb\u4f9b\u5e94\u5546",
+  "\u8054\u7cfb\u5ba2\u670d",
+  "\u8054\u7cfb\u5546\u5bb6",
   "\u65fa\u65fa",
+  "\u7acb\u5373\u8054\u7cfb",
+  "\u548c\u6211\u8054\u7cfb",
   "\u0438\u0403\u201d\u0437\u0456\u00bb",
   "\u0438\u0403\u201d\u0437\u0456\u00bb\u0435\u040c\u2013\u0435\u00ae\u00b6",
   "\u0438\u0403\u201d\u0437\u0456\u00bb\u0434\u0455\u203a\u0435\u0454\u201d\u0435\u2022\u2020",
@@ -4160,6 +4193,129 @@ function hasExactOrStrongFloatingCustomerServiceText(text) {
   });
 }
 
+function attributeTextOf(el) {
+  if (!el || !el.getAttribute) return "";
+  const parts = [
+    el.getAttribute("aria-label") || "",
+    el.getAttribute("title") || "",
+    el.getAttribute("alt") || "",
+    el.getAttribute("class") || "",
+    el.id || ""
+  ];
+  for (const attr of Array.from(el.attributes || [])) {
+    if (String(attr.name || "").toLocaleLowerCase().startsWith("data-")) {
+      parts.push(attr.name || "", attr.value || "");
+    }
+  }
+  return parts.join(" ").replace(/\s+/g, " ").trim();
+}
+
+function localSemanticParts(el) {
+  if (!el) return [];
+  const parts = [visibleLabelOf(el), attributeTextOf(el)];
+  for (const child of Array.from(el.querySelectorAll ? el.querySelectorAll("*") : []).slice(0, 80)) {
+    const childText = visibleLabelOf(child);
+    const childAttributes = attributeTextOf(child);
+    if (childText && childText.length <= 80) parts.push(childText);
+    if (childAttributes && childAttributes.length <= 160) parts.push(childAttributes);
+  }
+  return parts.map((part) => String(part || "").replace(/\s+/g, " ").trim()).filter(Boolean);
+}
+
+function normalizedDirectText(el) {
+  if (!el) return "";
+  return Array.from(el.childNodes || [])
+    .filter((node) => node && (node.nodeType === 3 || node.nodeType === 4))
+    .map((node) => String(node.nodeValue || ""))
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function normalizedInnerText(el) {
+  return String((el && el.innerText) || "").replace(/\s+/g, " ").trim();
+}
+
+function normalizedTextContent(el) {
+  return String((el && el.textContent) || "").replace(/\s+/g, " ").trim();
+}
+
+function normalizedDescendantText(el) {
+  if (!el || !el.querySelectorAll) return "";
+  return Array.from(el.querySelectorAll("*"))
+    .map((child) => normalizedDirectText(child))
+    .filter(Boolean)
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function attributeMapOf(el) {
+  const attrs = {};
+  if (!el || !el.getAttribute) return attrs;
+  for (const name of ["aria-label", "title", "alt", "class", "id", "role", "href"]) {
+    const value = name === "id" ? (el.id || "") : (el.getAttribute(name) || "");
+    if (value) attrs[name] = String(value);
+  }
+  for (const attr of Array.from(el.attributes || [])) {
+    const name = String(attr.name || "");
+    if (name.toLocaleLowerCase().startsWith("data-")) attrs[name] = String(attr.value || "");
+  }
+  return attrs;
+}
+
+function truncatedOuterHtml(el) {
+  if (!el) return "";
+  try {
+    return String(el.outerHTML || "").slice(0, 4000);
+  } catch (_error) {
+    return "";
+  }
+}
+
+function elementKeyOf(el) {
+  if (!el || !el.getBoundingClientRect) return "";
+  const rect = el.getBoundingClientRect();
+  return `${String(el.tagName || "").toLowerCase()}:${Math.round(rect.left)}:${Math.round(rect.top)}:${Math.round(rect.width)}:${Math.round(rect.height)}`;
+}
+
+function elementDiagnostic(el, reason = "", accepted = false) {
+  const rect = el && el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+  return {
+    elementKey: elementKeyOf(el),
+    tag: (el && el.tagName || "").toLowerCase(),
+    directText: normalizedDirectText(el),
+    innerText: normalizedInnerText(el),
+    textContent: normalizedTextContent(el),
+    descendantText: normalizedDescendantText(el),
+    attributes: attributeMapOf(el),
+    rect: rect ? rectOf(el) : {},
+    visible: Boolean(el && isVisible(el)),
+    clickable: Boolean(el && isClickable(el)),
+    outerHTML: truncatedOuterHtml(el),
+    accepted: Boolean(accepted),
+    reason: String(reason || "")
+  };
+}
+
+function hasDirectSupplierCardCustomerServiceText(text) {
+  const compact = compactText(text);
+  if (!compact) return false;
+  return supplierCardCustomerServiceMarkers.some((marker) => compact.includes(compactText(marker)));
+}
+
+function supplierCardCustomerServiceEvidence(el, fallbackText = "") {
+  const parts = localSemanticParts(el);
+  if (fallbackText) parts.push(String(fallbackText));
+  for (const part of parts) {
+    if (!hasDirectSupplierCardCustomerServiceText(part)) continue;
+    if (hasFollowSubscribeFavoriteMarker(part)) continue;
+    if (hasAnyCompact(part, [allProductsText, mojibakeAllProductsText, "\u5168\u90e8\u5546\u54c1", "\u5546\u54c1"])) continue;
+    return part;
+  }
+  return "";
+}
+
 function hasFollowSubscribeFavoriteMarker(text) {
   const lowered = String(text || "").toLocaleLowerCase();
   const compact = compactText(lowered);
@@ -4172,6 +4328,15 @@ function hasFollowSubscribeFavoriteMarker(text) {
 function isBlockedFloatingToolbarText(combined) {
   return hasFollowSubscribeFavoriteMarker(combined) ||
     /app|download|qrcode|qr-code|cart|shopcart|basket|buy|purchase|order|aibuy|favorite|collect|follow|top|backtop|more|menu|share|sku|price|stock|quantity|shipping|freight|delivery|logistics|help\.1688\.com|\/help\/|\/article\/|\u0410\u041f\u041f|\u0430\u043f\u043f|\u4e0b\u8f7d|\u624b\u673a|\u8d2d\u7269\u8f66|\u8d2d\u4e70|\u4e0b\u5355|\u6536\u85cf|\u5173\u6ce8|\u7f6e\u9876|\u9876\u90e8|\u66f4\u591a|\u5206\u4eab|\u53d1\u8d27|\u7269\u6d41/i.test(combined);
+}
+
+function isSupplierCardCustomerServiceCandidate(el, text, rect) {
+  if (!el || !isVisible(el)) return false;
+  if (!supplierCardCustomerServiceEvidence(el, text)) return false;
+  if (rect.width < 35 || rect.width > 220 || rect.height < 18 || rect.height > 80) return false;
+  if (rect.left < 0 || rect.right > supplierRegionRight + 24) return false;
+  if (rect.top < Math.max(0, supplierRegionTop - 56) || rect.bottom > supplierRegionBottom + 48) return false;
+  return !sellerCardBounds || insideSellerCardArea(rect);
 }
 
 function isFloatingCustomerServiceCandidate(el, text, rect) {
@@ -4236,17 +4401,18 @@ function rejectReason(el, text, rect) {
   const id = (el && el.id) || "";
   const combined = `${text || ""} ${href || ""} ${className || ""} ${id || ""}`.toLocaleLowerCase();
   if (!el || !isVisible(el)) return "not_visible";
+  const sellerCardCustomerService = isSupplierCardCustomerServiceCandidate(el, text, rect);
   if (hasFollowSubscribeFavoriteMarker(combined)) return "follow_candidate";
   if (isFloatingCustomerServiceCandidate(el, text, rect)) return "floating_customer_service_deferred";
-  if (rect.left > productAreaStart) return "price_area";
+  if (!sellerCardCustomerService && rect.left > productAreaStart) return "price_area";
   if (text.length > 160) return "text_too_long";
   if (rect.width < 35 || rect.width > 180) return "width_out_of_range";
   if (rect.height < 18 || rect.height > 70) return "height_out_of_range";
-  if (rect.top < supplierRegionTop || rect.top > supplierRegionBottom) return "outside_supplier_region";
-  if (rect.left < 0 || rect.left > supplierRegionRight) return "outside_supplier_region";
+  if (!sellerCardCustomerService && (rect.top < supplierRegionTop || rect.top > supplierRegionBottom)) return "outside_supplier_region";
+  if (!sellerCardCustomerService && (rect.left < 0 || rect.left > supplierRegionRight)) return "outside_supplier_region";
   if (rect.left < 0 || rect.left > viewportWidth) return "outside_viewport";
-  if (sellerCardBounds && !insideSellerCardArea(rect)) return "outside_seller_card_area";
-  if (rejectClassIdRe.test(`${className || ""} ${id || ""}`)) return "product_price_class";
+  if (!sellerCardCustomerService && sellerCardBounds && !insideSellerCardArea(rect)) return "outside_seller_card_area";
+  if (!sellerCardCustomerService && rejectClassIdRe.test(`${className || ""} ${id || ""}`)) return "product_price_class";
   if (/\/\/shop\d*\.1688\.com|https?:\/\/shop\d*\.1688\.com|td_page_id=pc-default/i.test(combined)) return "store_page_href";
   if (/ctf-page|protection-air|claim-rule|mainservices|delivery|logistics|help\.1688\.com|\/help\/|\/article\//i.test(combined)) return "non_chat_href";
   for (const marker of rejectTextMarkers) {
@@ -4284,13 +4450,22 @@ function surroundingParentText(el) {
   return "";
 }
 
-function logCandidate(el, text, rect, accepted, reason) {
+function logCandidate(el, text, rect, accepted, reason, score = 0, source = "dom") {
   const distanceFromRight = Math.round(viewportWidth - rect.right);
   candidateLogs.push({
     text: String(text || "").slice(0, 160),
+    directText: normalizedDirectText(el).slice(0, 500),
+    innerText: normalizedInnerText(el).slice(0, 500),
+    textContent: normalizedTextContent(el).slice(0, 500),
+    descendantText: normalizedDescendantText(el).slice(0, 500),
+    attributes: attributeMapOf(el),
+    clickable: isClickable(el),
+    visible: isVisible(el),
+    outerHTML: truncatedOuterHtml(el),
     ariaLabel: (el && el.getAttribute && el.getAttribute("aria-label")) || "",
     title: (el && el.getAttribute && el.getAttribute("title")) || "",
     tag: (el && el.tagName || "").toLowerCase(),
+    role: (el && el.getAttribute && el.getAttribute("role")) || "",
     className: (el && el.getAttribute && el.getAttribute("class")) || "",
     href: hrefOf(el),
     x: Math.round(rect.left),
@@ -4303,6 +4478,8 @@ function logCandidate(el, text, rect, accepted, reason) {
     viewportHeight: Math.round(viewportHeight),
     distanceFromRightEdge: distanceFromRight,
     isFloatingToolbarCandidate: isFloatingCustomerServiceCandidate(el, text, rect),
+    score: Math.round(Number(score) || 0),
+    source,
     accepted,
     rejectReason: accepted ? "" : reason,
     reason
@@ -4380,7 +4557,7 @@ function buttonControls() {
       if (r.width >= 35 && r.width <= 220 && r.height >= 18 && r.height <= 90 && r.top >= supplierRegionTop && r.top <= topLimit) {
         logCandidate(target, text, r, false, reject);
       }
-      if (hasAnyCompact(text, [followText, mojibakeFollowText, allProductsText, mojibakeAllProductsText, "\u5df2\u5173\u6ce8", "\u5173\u6ce8", "\u5168\u90e8\u5546\u54c1"])) {
+      if (hasAnyCompact(text, [followText, mojibakeFollowText, allProductsText, mojibakeAllProductsText, "\u5df2\u5173\u6ce8", "\u5173\u6ce8", "\u5168\u90e8\u5546\u54c1", "\u5546\u54c1"])) {
         const key = `${Math.round(r.left)}:${Math.round(r.top)}:${Math.round(r.width)}:${Math.round(r.height)}:${text}`;
         if (!controls.some((item) => item.key === key)) {
           controls.push({key, element: target, text, rect: r, anchorOnly: true});
@@ -4429,7 +4606,8 @@ function sellerCardBoundsFromControls(controls) {
       "\u65fa\u65fa",
       "\u5df2\u5173\u6ce8",
       "\u5173\u6ce8",
-      "\u5168\u90e8\u5546\u54c1"
+      "\u5168\u90e8\u5546\u54c1",
+      "\u5546\u54c1"
     ])
   ));
   if (!rowControls.length) return null;
@@ -4457,10 +4635,14 @@ function consider(target, sourceText, method, sourceRect) {
   if (!target || !target.getBoundingClientRect) return;
   const targetText = textOf(target) || sourceText;
   const targetHelpText = helpContextOf(target) || sourceText || targetText;
+  const sellerEvidence = supplierCardCustomerServiceEvidence(target, sourceText);
   const targetRect = target.getBoundingClientRect();
   let reason = rejectReason(target, targetText, targetRect);
   if (!reason && !markerScore(targetHelpText)) {
     reason = "no_help_text";
+  }
+  if (!reason && insideSellerCardArea(targetRect) && !sellerEvidence) {
+    reason = "context_only_help_text";
   }
   if (reason) {
     logCandidate(target, targetText, targetRect, false, reason);
@@ -4468,6 +4650,7 @@ function consider(target, sourceText, method, sourceRect) {
   }
   const tag = (target.tagName || "").toLowerCase();
   let score = markerScore(targetHelpText);
+  if (isSupplierCardCustomerServiceCandidate(target, sellerEvidence, targetRect)) score += 700;
   score += Math.max(0, Math.round(topLimit - targetRect.top));
   if (tag === "button") score += 60;
   if (tag === "a") score += 45;
@@ -4476,7 +4659,7 @@ function consider(target, sourceText, method, sourceRect) {
   if (targetRect.width <= 220 && targetRect.height <= 72) score += 40;
   if (compactText(targetText) === compactText(exactHelp) || compactText(targetText) === compactText(mojibakeHelp)) score += 90;
   if (sourceRect && target !== sourceRect.element) score += 20;
-  logCandidate(target, targetText, targetRect, true, "accepted");
+  logCandidate(target, targetText, targetRect, true, "accepted", score);
   if (!best || score > best.score) {
     best = {
       element: target,
@@ -4484,6 +4667,7 @@ function consider(target, sourceText, method, sourceRect) {
       text: targetText,
       rect: rectOf(target),
       method,
+      source: sellerEvidence ? "seller_card_dom" : method,
       clickX: targetRect.left + targetRect.width / 2,
       clickY: targetRect.top + targetRect.height / 2
     };
@@ -4501,51 +4685,175 @@ for (const sampledEl of sampled) {
 }
 
 function findAnchor(markers) {
-  return controls.find((item) => (
+  const matches = controls.filter((item) => (
     item.rect.left >= 0 &&
     item.rect.left <= supplierRegionRight &&
     item.rect.top >= supplierRegionTop &&
     item.rect.top <= supplierRegionBottom &&
+    isClickable(item.element) &&
     hasAnyCompact(item.text, markers)
   ));
+  matches.sort((a, b) => (
+    (a.rect.width * a.rect.height) - (b.rect.width * b.rect.height) ||
+    a.rect.left - b.rect.left
+  ));
+  return matches[0] || null;
 }
 
-function targetAtPoint(x, y) {
-  for (const hit of document.elementsFromPoint(x, y).slice(0, 8)) {
-    const target = clickableTarget(hit, hit.getBoundingClientRect && hit.getBoundingClientRect());
-    if (smallButtonLike(target)) return target;
+function smallestCommonAncestor(first, second) {
+  const ancestors = new Set();
+  for (let node = first; node; node = node.parentElement) ancestors.add(node);
+  for (let node = second; node; node = node.parentElement) {
+    if (ancestors.has(node)) return node;
   }
   return null;
 }
 
-if (!best) {
+function sellerCardMiddleBlockedReason(el) {
+  const combined = `${visibleLabelOf(el)} ${attributeTextOf(el)} ${hrefOf(el)}`.toLocaleLowerCase();
+  if (hasFollowSubscribeFavoriteMarker(combined)) return "follow_candidate";
+  if (hasAnyCompact(combined, [allProductsText, mojibakeAllProductsText, "\u5168\u90e8\u5546\u54c1", "\u5546\u54c1"]) ||
+      /offerlist|product-list|products|all-products|allproducts|goods-list/i.test(combined)) {
+    return "product_list_candidate";
+  }
+  if (/price|buy|purchase|cart|basket|order|trade|sku|quantity|stock|\u4ef7\u683c|\u8d2d\u4e70|\u8d2d\u7269\u8f66|\u4e0b\u5355/i.test(combined)) {
+    return "price_buy_cart_candidate";
+  }
+  return "";
+}
+
+function sellerCardRowCandidate() {
+  const result = {
+    detected: false,
+    resolution: "",
+    failureReason: "",
+    commonAncestor: {},
+    anchors: {follow: "", allProducts: ""},
+    directChildren: [],
+    betweenAnchorDescendants: [],
+    choice: null
+  };
   const follow = findAnchor([followText, mojibakeFollowText, "\u5df2\u5173\u6ce8", "\u5173\u6ce8"]);
-  const allProducts = findAnchor([allProductsText, mojibakeAllProductsText, "\u5168\u90e8\u5546\u54c1"]);
-  if (follow && allProducts && follow.rect.right <= allProducts.rect.left) {
-    const x = (follow.rect.right + allProducts.rect.left) / 2;
-    const y = (follow.rect.top + follow.rect.height / 2 + allProducts.rect.top + allProducts.rect.height / 2) / 2;
-    const sameRow = Math.abs((follow.rect.top + follow.rect.height / 2) - (allProducts.rect.top + allProducts.rect.height / 2)) <= 18;
-    const closeGap = (allProducts.rect.left - follow.rect.right) >= 8 && (allProducts.rect.left - follow.rect.right) <= 180;
-    const target = sameRow && closeGap ? targetAtPoint(x, y) : null;
-    if (target && insideSellerCardArea(target.getBoundingClientRect()) && markerScore(helpContextOf(target))) {
-      const r = target.getBoundingClientRect();
-      const t = textOf(target);
-      logCandidate(target, t, r, true, "accepted_between_follow_and_all_products");
-      best = {
-        element: target,
-        score: 260,
-        text: t,
-        rect: rectOf(target),
-        method: "relative_between_follow_and_all_products",
-        clickX: r.left + r.width / 2,
-        clickY: r.top + r.height / 2
-      };
-    } else if (target) {
-      const r = target.getBoundingClientRect();
-      const t = textOf(target);
-      logCandidate(target, t, r, false, insideSellerCardArea(r) ? "relative_target_unconfirmed" : "outside_seller_card_area");
+  const allProducts = findAnchor([allProductsText, mojibakeAllProductsText, "\u5168\u90e8\u5546\u54c1", "\u5546\u54c1"]);
+  if (!follow || !allProducts || follow.rect.right > allProducts.rect.left) return result;
+  const followCenterY = follow.rect.top + follow.rect.height / 2;
+  const productsCenterY = allProducts.rect.top + allProducts.rect.height / 2;
+  if (Math.abs(followCenterY - productsCenterY) > 18) return result;
+
+  const commonAncestor = smallestCommonAncestor(follow.element, allProducts.element);
+  if (!commonAncestor || !commonAncestor.getBoundingClientRect) return result;
+  const commonRect = commonAncestor.getBoundingClientRect();
+  result.detected = true;
+  result.commonAncestor = elementDiagnostic(commonAncestor, "seller_card_row_common_ancestor", true);
+  result.anchors.follow = elementKeyOf(follow.element);
+  result.anchors.allProducts = elementKeyOf(allProducts.element);
+  const directChildIndexes = new Map();
+  for (const child of Array.from(commonAncestor.children || [])) {
+    let reason = "row_child_outside_anchor_gap";
+    if (child === follow.element || (child.contains && child.contains(follow.element))) {
+      reason = "follow_anchor";
+    } else if (child === allProducts.element || (child.contains && child.contains(allProducts.element))) {
+      reason = "all_products_anchor";
+    }
+    directChildIndexes.set(child, result.directChildren.length);
+    result.directChildren.push(elementDiagnostic(child, reason, false));
+  }
+  if (commonRect.height > 160 || commonRect.width > Math.max(900, viewportWidth * 0.65)) {
+    result.failureReason = "seller_card_common_ancestor_not_row";
+    return result;
+  }
+
+  const middleCenterY = (followCenterY + productsCenterY) / 2;
+  const sources = Array.from(commonAncestor.querySelectorAll ? commonAncestor.querySelectorAll("*") : []);
+  const candidates = [];
+  const seenTargets = new Set();
+  for (const source of sources) {
+    if (!source || !source.getBoundingClientRect) continue;
+    const sourceRect = source.getBoundingClientRect();
+    const sourceCenterY = sourceRect.top + sourceRect.height / 2;
+    const horizontallyBetween = sourceRect.left >= follow.rect.right - 4 && sourceRect.right <= allProducts.rect.left + 4;
+    const sameVisualRow = Math.abs(sourceCenterY - middleCenterY) <= 18;
+    if (!horizontallyBetween || !sameVisualRow) continue;
+
+    const sourceVisible = isVisible(source);
+    const target = sourceVisible ? clickableTarget(source, sourceRect) : null;
+    const targetInsideRow = Boolean(target && (target === commonAncestor || (commonAncestor.contains && commonAncestor.contains(target))));
+    const targetRect = target && target.getBoundingClientRect ? target.getBoundingClientRect() : null;
+    let reason = "";
+    if (!sourceVisible) reason = "not_visible";
+    else if (!target || !isClickable(target)) reason = "not_clickable";
+    else if (!targetInsideRow) reason = "clickable_target_outside_common_ancestor";
+    else if (!targetRect || targetRect.left < follow.rect.right - 4 || targetRect.right > allProducts.rect.left + 4) reason = "clickable_target_not_between_anchors";
+    else if (Math.abs((targetRect.top + targetRect.height / 2) - middleCenterY) > 18) reason = "clickable_target_not_same_visual_row";
+    else reason = sellerCardMiddleBlockedReason(target);
+
+    const diagnostic = elementDiagnostic(source, reason, false);
+    diagnostic.clickableTargetKey = elementKeyOf(target);
+    diagnostic.targetKey = targetRect ? `${Math.round(targetRect.left)}:${Math.round(targetRect.top)}:${Math.round(targetRect.width)}:${Math.round(targetRect.height)}` : "";
+    diagnostic.evidence = target ? supplierCardCustomerServiceEvidence(target, textOf(source)) : "";
+    const directChildIndex = directChildIndexes.get(source);
+    if (directChildIndex !== undefined) {
+      result.directChildren[directChildIndex] = diagnostic;
+    } else {
+      result.betweenAnchorDescendants.push(diagnostic);
+    }
+    if (reason) continue;
+
+    const key = diagnostic.targetKey;
+    if (seenTargets.has(key)) {
+      diagnostic.reason = "duplicate_clickable_target";
+      continue;
+    }
+    seenTargets.add(key);
+    const evidence = diagnostic.evidence;
+    const text = textOf(target);
+    candidates.push({element: target, text: evidence || text, evidence, rect: targetRect, key, score: 1400 + markerScore(evidence)});
+  }
+
+  const semantic = candidates.filter((candidate) => Boolean(candidate.evidence));
+  semantic.sort((a, b) => b.score - a.score || a.rect.left - b.rect.left);
+  if (semantic.length) {
+    result.choice = semantic[0];
+    result.resolution = "accepted_semantic_middle_control";
+  } else if (candidates.length === 1) {
+    result.choice = {...candidates[0], score: 1400};
+    result.resolution = "accepted_structural_middle_control";
+  } else {
+    result.failureReason = candidates.length
+      ? "seller_card_middle_control_ambiguous"
+      : "seller_card_middle_control_unresolved";
+  }
+
+  for (const diagnostic of [...result.directChildren, ...result.betweenAnchorDescendants]) {
+    if (!diagnostic.targetKey || diagnostic.reason) continue;
+    if (result.choice && diagnostic.targetKey === result.choice.key) {
+      diagnostic.accepted = true;
+      diagnostic.reason = result.resolution;
+    } else {
+      diagnostic.reason = result.failureReason || "middle_candidate_not_selected";
     }
   }
+  return result;
+}
+
+const sellerCardRowResult = sellerCardRowCandidate();
+const sellerCardChoice = sellerCardRowResult.choice;
+delete sellerCardRowResult.choice;
+if (sellerCardChoice) {
+  const r = sellerCardChoice.rect;
+  logCandidate(sellerCardChoice.element, sellerCardChoice.text, r, true, sellerCardRowResult.resolution, sellerCardChoice.score, "seller_card_row");
+  best = {
+    element: sellerCardChoice.element,
+    score: sellerCardChoice.score,
+    text: sellerCardChoice.text,
+    rect: rectOf(sellerCardChoice.element),
+    method: "seller_card_row",
+    source: "seller_card_row",
+    clickX: r.left + r.width / 2,
+    clickY: r.top + r.height / 2
+  };
+} else if (sellerCardRowResult.detected && !forceRightFloatingCustomerService) {
+  best = null;
 }
 
 function findFloatingCustomerServiceCandidate() {
@@ -4566,12 +4874,13 @@ function findFloatingCustomerServiceCandidate() {
     seen.add(key);
     if (!isFloatingCustomerServiceCandidate(target, text, rect)) continue;
     const distanceFromRight = viewportWidth - rect.right;
-    logCandidate(target, text, rect, true, "accepted_floating_customer_service");
+    const score = 240 + Math.max(0, Math.round(floatingRightEdgeMaxDistance - Math.abs(distanceFromRight)));
+    logCandidate(target, text, rect, true, "accepted_floating_customer_service", score);
     candidates.push({
       element: target,
       text,
       rect,
-      score: 240 + Math.max(0, Math.round(floatingRightEdgeMaxDistance - Math.abs(distanceFromRight))),
+      score,
       clickX: rect.left + rect.width / 2,
       clickY: rect.top + rect.height / 2
     });
@@ -4581,21 +4890,22 @@ function findFloatingCustomerServiceCandidate() {
 }
 
 if (forceRightFloatingCustomerService) {
-  const floating = findFloatingCustomerServiceCandidate();
-  if (floating) {
+  const floating = sellerCardRowResult.detected ? null : findFloatingCustomerServiceCandidate();
+  if (floating && !sellerCardRowResult.detected) {
     best = {
       element: floating.element,
       score: floating.score,
       text: floating.text,
       rect: rectOf(floating.element),
       method: "right_floating_customer_service",
+      source: "floating_fallback",
       clickX: floating.clickX,
       clickY: floating.clickY
     };
   } else {
     best = null;
   }
-} else if (!best) {
+} else if (!best && !sellerCardRowResult.detected) {
   const floating = findFloatingCustomerServiceCandidate();
   if (floating) {
     best = {
@@ -4604,6 +4914,7 @@ if (forceRightFloatingCustomerService) {
       text: floating.text,
       rect: rectOf(floating.element),
       method: "floating_customer_service",
+      source: "floating_fallback",
       clickX: floating.clickX,
       clickY: floating.clickY
     };
@@ -4626,16 +4937,20 @@ function supplierRegionTextSample() {
 
 if (!best) return {
   method: "none",
+  selectionFailureReason: sellerCardRowResult.failureReason || "",
   supplierCardVisible,
   viewportWidth,
   viewportHeight,
   supplierRegionTextSample: supplierRegionTextSample(),
+  sellerCardRow: sellerCardRowResult,
+  selectedSource: "none",
   candidates: candidateLogs
 };
 return {
   element: best.element,
   method: best.method,
   text: best.text,
+  role: (best.element.getAttribute && best.element.getAttribute("role")) || "",
   rect: best.rect,
   score: best.score,
   clickX: best.clickX,
@@ -4644,6 +4959,9 @@ return {
   viewportWidth,
   viewportHeight,
   supplierRegionTextSample: supplierRegionTextSample(),
+  sellerCardRow: sellerCardRowResult,
+  selectionFailureReason: "",
+  selectedSource: best.source || best.method || "dom",
   candidates: candidateLogs
 };
 """
@@ -4671,7 +4989,11 @@ def click_supplier_help_button_fast(
     selected_rect: dict[str, Any] | None = None
     selected_click_x: float | None = None
     selected_click_y: float | None = None
+    selected_score = 0
+    selected_role = ""
     follow_candidate_rejected = False
+    selection_failure_reason = ""
+    seller_card_row: dict[str, Any] = {}
     viewport = _viewport_size(driver) or {}
     _visible_1688_log(
         "viewport_width="
@@ -4741,12 +5063,29 @@ def click_supplier_help_button_fast(
                         enabled=visible_debug,
                     )
             supplier_card_visible = bool(result.get("supplierCardVisible"))
+            raw_seller_card_row = result.get("sellerCardRow")
+            if isinstance(raw_seller_card_row, dict):
+                seller_card_row = raw_seller_card_row
+            selection_failure_reason = str(result.get("selectionFailureReason") or "")
             selected_method = str(result.get("method") or "none")
             selected_text = str(result.get("text") or "")
             selected_rect = result.get("rect") if isinstance(result.get("rect"), dict) else None
             selected_click_x = _float_or_none(result.get("clickX"))
             selected_click_y = _float_or_none(result.get("clickY"))
+            selected_score = _safe_int(result.get("score"))
+            selected_role = str(result.get("role") or "")
             element = result.get("element")
+            if (
+                not right_floating_only
+                and bool(seller_card_row.get("detected"))
+                and selection_failure_reason
+            ):
+                selected_method = "none"
+                _visible_1688_log(
+                    f"seller_card_row_resolution_failed={selection_failure_reason}",
+                    enabled=visible_debug,
+                )
+                break
             if element is not None and _is_1688_follow_candidate_parts(
                 selected_text,
                 _safe_element_text(element),
@@ -4806,12 +5145,43 @@ def click_supplier_help_button_fast(
     }
     if not supplier_region_text_sample_logged:
         _visible_1688_log("supplier_region_text_sample=", enabled=visible_debug)
+    selected_candidate = {
+        "text": selected_text,
+        "role": selected_role,
+        "score": selected_score,
+        "bounding_box": selected_rect or {},
+        "method": accepted_chat_button_method,
+        "clicked": clicked,
+    }
+    _remember_help_button_diagnostics(
+        driver,
+        candidates=list(diagnostic_candidates.values()),
+        selected_candidate=selected_candidate,
+        click_method=accepted_chat_button_method,
+        seller_card_row=seller_card_row,
+        right_floating_only=right_floating_only,
+    )
+    remembered = getattr(driver, "_codex_1688_help_button_diagnostics", None)
+    attempts = remembered.get("attempts") if isinstance(remembered, dict) else []
     if not found:
         _save_help_button_not_found_diagnostics(
             driver,
             candidates=list(diagnostic_candidates.values()),
+            selected_candidate=selected_candidate,
+            click_method=accepted_chat_button_method,
+            failure_reason=selection_failure_reason,
+            seller_card_row=seller_card_row,
+            attempts=[attempt for attempt in attempts if isinstance(attempt, dict)] if isinstance(attempts, list) else [],
             visible_debug=visible_debug,
         )
+    _update_1688_send_audit(
+        driver,
+        chat_button_candidates_count=len(diagnostic_candidates),
+        selected_chat_button=selected_candidate,
+        chat_button_click_method=accepted_chat_button_method,
+        chat_button_attempts=attempts if isinstance(attempts, list) else [],
+        seller_card_row=seller_card_row,
+    )
     _visible_1688_log(f"seller_card_detected={str(supplier_card_visible).lower()}", enabled=visible_debug)
     _visible_1688_log(f"seller_card_contact_found={str(seller_card_contact_found).lower()}", enabled=visible_debug)
     _visible_1688_log(f"supplier_card_visible={str(supplier_card_visible).lower()}", enabled=visible_debug)
@@ -4849,6 +5219,10 @@ def click_supplier_help_button_fast(
         duration_ms=duration_ms,
         method=accepted_chat_button_method,
         supplier_card_visible=supplier_card_visible,
+        failure_reason=selection_failure_reason,
+        seller_card_row_resolved=bool(
+            seller_card_row.get("detected") and seller_card_row.get("resolution")
+        ),
     )
 
 
@@ -5993,12 +6367,21 @@ def _help_button_candidate_payload(candidate: dict[str, Any]) -> dict[str, Any]:
         reject_reason = reason
     return {
         "text": str(candidate.get("text") or ""),
+        "direct_text": str(candidate.get("directText") or ""),
+        "inner_text": str(candidate.get("innerText") or ""),
+        "text_content": str(candidate.get("textContent") or ""),
+        "descendant_text": str(candidate.get("descendantText") or ""),
+        "attributes": candidate.get("attributes") if isinstance(candidate.get("attributes"), dict) else {},
+        "clickable_status": bool(candidate.get("clickable", False)),
+        "outer_html": str(candidate.get("outerHTML") or ""),
+        "source": str(candidate.get("source") or ""),
         "aria-label": str(candidate.get("ariaLabel") or ""),
         "ariaLabel": str(candidate.get("ariaLabel") or ""),
         "title": str(candidate.get("title") or ""),
         "class": str(candidate.get("className") or ""),
         "tag_name": str(candidate.get("tag") or ""),
         "tag": str(candidate.get("tag") or ""),
+        "role": str(candidate.get("role") or ""),
         "className": str(candidate.get("className") or ""),
         "href": str(candidate.get("href") or ""),
         "x": candidate.get("x", ""),
@@ -6018,6 +6401,7 @@ def _help_button_candidate_payload(candidate: dict[str, Any]) -> dict[str, Any]:
         "viewport_height": candidate.get("viewportHeight", ""),
         "distance_from_right_edge": candidate.get("distanceFromRightEdge", ""),
         "is_floating_toolbar_candidate": bool(candidate.get("isFloatingToolbarCandidate", False)),
+        "score": _safe_int(candidate.get("score")),
         "accepted": accepted,
         "rejected_reason": reject_reason,
         "rejectReason": reject_reason,
@@ -6045,11 +6429,54 @@ def _help_button_candidate_key(candidate: dict[str, Any]) -> str:
     )
 
 
+def _remember_help_button_diagnostics(
+    driver: Any,
+    *,
+    candidates: list[dict[str, Any]],
+    selected_candidate: dict[str, Any],
+    click_method: str,
+    seller_card_row: dict[str, Any] | None = None,
+    right_floating_only: bool = False,
+) -> None:
+    try:
+        previous = getattr(driver, "_codex_1688_help_button_diagnostics", None)
+        previous_attempts = previous.get("attempts") if isinstance(previous, dict) else None
+        attempts = [attempt for attempt in previous_attempts if isinstance(attempt, dict)] if isinstance(previous_attempts, list) else []
+        attempts.append(
+            {
+                "right_floating_only": right_floating_only,
+                "candidates": candidates,
+                "selected_candidate": selected_candidate,
+                "click_method": click_method,
+                "seller_card_row": seller_card_row or {},
+            }
+        )
+        setattr(
+            driver,
+            "_codex_1688_help_button_diagnostics",
+            {
+                "candidates": candidates,
+                "selected_candidate": selected_candidate,
+                "click_method": click_method,
+                "seller_card_row": seller_card_row or {},
+                "attempts": attempts,
+            },
+        )
+    except Exception:
+        return
+
+
 def _save_help_button_not_found_diagnostics(
     driver: Any,
     *,
     candidates: list[dict[str, Any]],
     visible_debug: bool,
+    selected_candidate: dict[str, Any] | None = None,
+    click_method: str = "",
+    failure_reason: str = "",
+    window_handles_after_click: list[str] | None = None,
+    seller_card_row: dict[str, Any] | None = None,
+    attempts: list[dict[str, Any]] | None = None,
 ) -> None:
     diagnostics_dir = ROOT_DIR / "data" / "diagnostics"
     screenshot_path = diagnostics_dir / CHAT_BUTTON_NOT_FOUND_SCREENSHOT
@@ -6072,6 +6499,12 @@ def _save_help_button_not_found_diagnostics(
     payload = {
         "currentUrl": _safe_driver_current_url(driver),
         "candidates": candidates,
+        "selected_candidate": selected_candidate or {},
+        "click_method": click_method,
+        "failure_reason": failure_reason,
+        "window_handles_after_click": window_handles_after_click or _safe_window_handles(driver) or [],
+        "seller_card_row": seller_card_row or {},
+        "attempts": attempts or [],
     }
     try:
         candidates_path.write_text(
@@ -6358,7 +6791,11 @@ def _open_supplier_chat(
                 f"seller_card_click_opened_chat={str(chat_result.success).lower()}",
                 enabled=visible_debug,
             )
-            if not chat_result.success and chat_result.reason == "chat_open_failed":
+            if (
+                not chat_result.success
+                and chat_result.reason == "chat_open_failed"
+                and not fast_result.seller_card_row_resolved
+            ):
                 retry_chat_result = _retry_right_floating_customer_service_after_seller_card_failure(
                     driver,
                     requested_offer_id=requested_offer_id,
@@ -6371,6 +6808,11 @@ def _open_supplier_chat(
                     return retry_chat_result
             else:
                 _visible_1688_log("right_floating_retry_attempted=false", enabled=visible_debug)
+                if not chat_result.success and fast_result.seller_card_row_resolved:
+                    _visible_1688_log(
+                        "seller_card_row_click_failed_no_floating_retry=true",
+                        enabled=visible_debug,
+                    )
         return chat_result
 
     _visible_1688_log(
@@ -6386,6 +6828,18 @@ def _open_supplier_chat(
     _log_chat_attempt_state(driver, switched=False, visible_debug=visible_debug)
     _visible_1688_log("wrong_help_click=false", enabled=visible_debug)
     _strict_active_chat_page_valid(driver, visible_debug=visible_debug)
+    if fast_result.failure_reason:
+        _visible_1688_log(
+            f"chat_button_selection_failure={fast_result.failure_reason}",
+            enabled=visible_debug,
+        )
+        return ChatOpenResult(
+            success=False,
+            reason=fast_result.failure_reason,
+            supplier_chat_url=None,
+            open_method="seller_card_row",
+            chat_handle=_safe_current_window_handle(driver),
+        )
     if _needs_auth_or_manual_check(driver):
         current_url = _safe_driver_current_url(driver) or ""
         reason = "login_required" if _looks_like_auth_url(current_url) else "manual_action_required"
@@ -6888,6 +7342,15 @@ def _chat_state_after_attempt(
             chat_handle=selected_handle,
         )
     _visible_1688_log("chat_page_detected=false", enabled=visible_debug)
+    _update_1688_send_audit(
+        driver,
+        current_url_after_chat_click=current_url or "",
+    )
+    _save_help_button_post_click_failure_diagnostics(
+        driver,
+        failure_reason="chat_open_failed",
+        visible_debug=visible_debug,
+    )
     failed_chat_url = current_url if current_url and not _looks_like_product_url(current_url) else None
     return ChatOpenResult(
         success=False,
@@ -7865,6 +8328,44 @@ def _open_read_only_chat_in_dedicated_tab(
         raw_url_loaded=bool(raw_url_loaded and active_handle_after == selected_handle),
         current_url=current_url,
         error=navigation_error,
+    )
+
+
+def _save_help_button_post_click_failure_diagnostics(
+    driver: Any,
+    *,
+    failure_reason: str,
+    visible_debug: bool,
+) -> None:
+    try:
+        context = getattr(driver, "_codex_1688_help_button_diagnostics", None)
+    except Exception:
+        context = None
+    if not isinstance(context, dict):
+        return
+    candidates = context.get("candidates")
+    _save_help_button_not_found_diagnostics(
+        driver,
+        candidates=[candidate for candidate in candidates if isinstance(candidate, dict)] if isinstance(candidates, list) else [],
+        selected_candidate=(
+            context.get("selected_candidate")
+            if isinstance(context.get("selected_candidate"), dict)
+            else {}
+        ),
+        click_method=str(context.get("click_method") or ""),
+        failure_reason=failure_reason,
+        window_handles_after_click=_safe_window_handles(driver) or [],
+        seller_card_row=(
+            context.get("seller_card_row")
+            if isinstance(context.get("seller_card_row"), dict)
+            else {}
+        ),
+        attempts=(
+            [attempt for attempt in context.get("attempts") if isinstance(attempt, dict)]
+            if isinstance(context.get("attempts"), list)
+            else []
+        ),
+        visible_debug=visible_debug,
     )
 
 
