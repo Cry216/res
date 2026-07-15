@@ -214,6 +214,19 @@ async def consume_user_1688_auth_session_token(
     return await _consume_user_1688_auth_session_token(session, raw_token, now=now)
 
 
+async def get_auth_session_by_token(
+    raw_token: str,
+    *,
+    now: datetime | None = None,
+    session: AsyncSession | None = None,
+) -> User1688AuthSessionView | None:
+    if session is None:
+        async with AsyncSessionLocal() as local_session:
+            return await _get_auth_session_by_token(local_session, raw_token, now=now)
+
+    return await _get_auth_session_by_token(session, raw_token, now=now)
+
+
 async def get_accessible_auth_session_by_token(
     raw_token: str,
     *,
@@ -451,6 +464,21 @@ async def _consume_user_1688_auth_session_token(
         status=User1688AuthSessionConsumeStatus.VALID,
         session=waiting,
     )
+
+
+async def _get_auth_session_by_token(
+    session: AsyncSession,
+    raw_token: str,
+    *,
+    now: datetime | None,
+) -> User1688AuthSessionView | None:
+    token = str(raw_token or "").strip()
+    if not token:
+        return None
+    auth_session = await get_user_1688_auth_session_by_token_hash(_hash_auth_token(token), session=session)
+    if auth_session is None:
+        return None
+    return _auth_session_view(auth_session, now=now)
 
 
 async def _get_accessible_auth_session_by_token(

@@ -37,6 +37,8 @@ from app.services.user_1688_session_service import (
     User1688SessionService,
     build_auth_link,
     create_user_1688_auth_session,
+    get_accessible_auth_session_by_token,
+    get_auth_session_by_token,
     get_valid_auth_session_by_token,
     revoke_user_1688_auth_sessions,
 )
@@ -700,6 +702,58 @@ def test_user_1688_auth_session_rejects_expired_and_revoked_tokens(tmp_path) -> 
         assert revoked_count == 1
         assert records[0].status == User1688AuthSessionStatus.EXPIRED.value
         assert records[1].status == User1688AuthSessionStatus.REVOKED.value
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_user_1688_auth_session_raw_lookup_preserves_all_states(tmp_path) -> None:
+    async def run() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/user_1688_auth_raw.db")
+        Session = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+
+        now = datetime(2026, 6, 21, 10, 0, tzinfo=timezone.utc)
+        async with Session() as session:
+            active = await create_user_1688_auth_session(42, now=now, session=session)
+            expired = await create_user_1688_auth_session(
+                77,
+                now=now - timedelta(minutes=20),
+                expires_in=timedelta(minutes=15),
+                session=session,
+            )
+            revoked = await create_user_1688_auth_session(88, now=now, session=session)
+            await revoke_user_1688_auth_sessions(88, revoked_at=now, now=now, session=session)
+            await session.commit()
+
+        async with Session() as session:
+            raw_active = await get_auth_session_by_token(active.raw_token, now=now, session=session)
+            raw_expired = await get_auth_session_by_token(expired.raw_token, now=now, session=session)
+            raw_revoked = await get_auth_session_by_token(revoked.raw_token, now=now, session=session)
+            raw_unknown = await get_auth_session_by_token("wrong-token", now=now, session=session)
+            records = list((await session.execute(select(User1688AuthSession).order_by(User1688AuthSession.id))).scalars())
+
+        assert raw_active is not None and raw_active.status == User1688AuthSessionStatus.CREATED.value
+        assert raw_active.is_expired is False
+        assert raw_expired is not None and raw_expired.status == User1688AuthSessionStatus.CREATED.value
+        assert raw_expired.is_expired is True
+        assert raw_revoked is not None and raw_revoked.status == User1688AuthSessionStatus.REVOKED.value
+        assert raw_unknown is None
+        assert [record.status for record in records] == [
+            User1688AuthSessionStatus.CREATED.value,
+            User1688AuthSessionStatus.CREATED.value,
+            User1688AuthSessionStatus.REVOKED.value,
+        ]
+
+        async with Session() as session:
+            accessible_active = await get_accessible_auth_session_by_token(active.raw_token, now=now, session=session)
+            accessible_expired = await get_accessible_auth_session_by_token(expired.raw_token, now=now, session=session)
+            accessible_revoked = await get_accessible_auth_session_by_token(revoked.raw_token, now=now, session=session)
+
+        assert accessible_active is not None
+        assert accessible_expired is None
+        assert accessible_revoked is None
         await engine.dispose()
 
     asyncio.run(run())
