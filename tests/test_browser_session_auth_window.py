@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import playwright.async_api
+import pytest
 
 import app.browser.browser_session as browser_session
 
@@ -66,7 +67,13 @@ class FakePage(FakeEmitter):
 
 
 class FakeContext(FakeEmitter):
-    def __init__(self, page: FakePage, browser: FakeBrowser) -> None:
+    def __init__(
+        self,
+        page: FakePage,
+        browser: FakeBrowser,
+        *,
+        close_error: Exception | None = None,
+    ) -> None:
         super().__init__()
         self._page = page
         self.browser = browser
@@ -74,6 +81,7 @@ class FakeContext(FakeEmitter):
         self.closed = False
         self.added_cookies: list[dict[str, object]] = []
         self.storage_state_calls = 0
+        self.close_error = close_error
 
     @property
     def pages(self) -> list[FakePage]:
@@ -113,6 +121,8 @@ class FakeContext(FakeEmitter):
 
     async def close(self) -> None:
         self.close_calls += 1
+        if self.close_error is not None:
+            raise self.close_error
         self.closed = True
         self.browser.connected = False
         self.emit("close", self)
@@ -132,12 +142,15 @@ class FakeChromium:
 
 
 class FakePlaywright:
-    def __init__(self, context: FakeContext) -> None:
+    def __init__(self, context: FakeContext, *, stop_error: Exception | None = None) -> None:
         self.chromium = FakeChromium(context)
         self.stop_calls = 0
+        self.stop_error = stop_error
 
     async def stop(self) -> None:
         self.stop_calls += 1
+        if self.stop_error is not None:
+            raise self.stop_error
 
 
 class FakeAsyncPlaywright:
@@ -146,6 +159,16 @@ class FakeAsyncPlaywright:
 
     async def start(self) -> FakePlaywright:
         return self.playwright
+
+
+def _install_fake_playwright(monkeypatch, context: FakeContext, *, stop_error: Exception | None = None) -> FakePlaywright:
+    fake_playwright = FakePlaywright(context, stop_error=stop_error)
+    monkeypatch.setattr(
+        playwright.async_api,
+        "async_playwright",
+        lambda: FakeAsyncPlaywright(fake_playwright),
+    )
+    return fake_playwright
 
 
 def test_auth_window_returns_closed_and_cleans_up_after_manual_page_close(monkeypatch, tmp_path: Path) -> None:
@@ -180,6 +203,118 @@ def test_auth_window_returns_closed_and_cleans_up_after_manual_page_close(monkey
         assert browser.listener_count("disconnected") == 0
         assert (tmp_path / "client_42" / browser_session.SESSION_STATE_FILENAME).exists()
         assert (tmp_path / "client_42" / browser_session.SESSION_METADATA_FILENAME).exists()
+
+    asyncio.run(run())
+
+
+def test_persistent_profile_tolerant_close_suppresses_shutdown_errors(monkeypatch, tmp_path: Path) -> None:
+    async def run() -> None:
+        context = FakeContext(FakePage(), FakeBrowser(), close_error=RuntimeError("context close failed"))
+        fake_playwright = _install_fake_playwright(
+            monkeypatch,
+            context,
+            stop_error=RuntimeError("playwright stop failed"),
+        )
+
+        async with browser_session.open_persistent_1688_context_for_profile(tmp_path / "client_42"):
+            pass
+
+        assert context.close_calls == 1
+        assert fake_playwright.stop_calls == 1
+
+    asyncio.run(run())
+
+
+def test_persistent_profile_strict_close_reports_context_failure(monkeypatch, tmp_path: Path) -> None:
+    async def run() -> None:
+        close_error = RuntimeError("context close failed")
+        context = FakeContext(FakePage(), FakeBrowser(), close_error=close_error)
+        fake_playwright = _install_fake_playwright(monkeypatch, context)
+        result = browser_session.BrowserContextShutdownResult()
+
+        async with browser_session.open_persistent_1688_context_for_profile(
+            tmp_path / "client_42",
+            strict_close_result=result,
+        ):
+            pass
+
+        assert result.success is False
+        assert result.context_closed is False
+        assert result.context_close_error is close_error
+        assert result.playwright_stopped is True
+        assert result.playwright_stop_error is None
+        assert fake_playwright.stop_calls == 1
+
+    asyncio.run(run())
+
+
+def test_persistent_profile_strict_close_reports_playwright_stop_failure(monkeypatch, tmp_path: Path) -> None:
+    async def run() -> None:
+        context = FakeContext(FakePage(), FakeBrowser())
+        stop_error = RuntimeError("playwright stop failed")
+        _install_fake_playwright(monkeypatch, context, stop_error=stop_error)
+        result = browser_session.BrowserContextShutdownResult()
+
+        async with browser_session.open_persistent_1688_context_for_profile(
+            tmp_path / "client_42",
+            strict_close_result=result,
+        ):
+            pass
+
+        assert result.success is False
+        assert result.context_closed is True
+        assert result.context_close_error is None
+        assert result.playwright_stopped is False
+        assert result.playwright_stop_error is stop_error
+
+    asyncio.run(run())
+
+
+def test_persistent_profile_strict_close_success_preserves_profile_and_cookies(monkeypatch, tmp_path: Path) -> None:
+    async def run() -> None:
+        profile_dir = tmp_path / "client_42"
+        profile_dir.mkdir()
+        cookie_file = profile_dir / "Cookies"
+        cookie_file.write_bytes(b"keep-cookie-db")
+        context = FakeContext(FakePage(), FakeBrowser())
+        fake_playwright = _install_fake_playwright(monkeypatch, context)
+        result = browser_session.BrowserContextShutdownResult()
+
+        async with browser_session.open_persistent_1688_context_for_profile(
+            profile_dir,
+            strict_close_result=result,
+        ) as opened_context:
+            assert opened_context is context
+
+        assert result.success is True
+        assert result.context_closed is True
+        assert result.context_close_error is None
+        assert result.playwright_stopped is True
+        assert result.playwright_stop_error is None
+        assert context.close_calls == 1
+        assert fake_playwright.stop_calls == 1
+        assert profile_dir.is_dir()
+        assert cookie_file.read_bytes() == b"keep-cookie-db"
+
+    asyncio.run(run())
+
+
+def test_persistent_profile_cleanup_runs_after_body_exception(monkeypatch, tmp_path: Path) -> None:
+    async def run() -> None:
+        context = FakeContext(FakePage(), FakeBrowser())
+        fake_playwright = _install_fake_playwright(monkeypatch, context)
+        result = browser_session.BrowserContextShutdownResult()
+
+        with pytest.raises(RuntimeError, match="body failed"):
+            async with browser_session.open_persistent_1688_context_for_profile(
+                tmp_path / "client_42",
+                strict_close_result=result,
+            ):
+                raise RuntimeError("body failed")
+
+        assert result.success is True
+        assert context.close_calls == 1
+        assert fake_playwright.stop_calls == 1
 
     asyncio.run(run())
 

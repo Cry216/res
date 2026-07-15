@@ -86,6 +86,18 @@ class AuthWindowResult:
     error: str | None = None
 
 
+@dataclass(slots=True)
+class BrowserContextShutdownResult:
+    context_closed: bool = False
+    playwright_stopped: bool = False
+    context_close_error: Exception | None = None
+    playwright_stop_error: Exception | None = None
+
+    @property
+    def success(self) -> bool:
+        return self.context_closed and self.playwright_stopped
+
+
 class BrowserSessionError(RuntimeError):
     def __init__(self, kind: str, message: str | None = None) -> None:
         self.kind = kind
@@ -254,7 +266,11 @@ async def open_persistent_1688_context(telegram_user_id: int) -> AsyncIterator[B
 
 
 @asynccontextmanager
-async def open_persistent_1688_context_for_profile(profile_dir: Path) -> AsyncIterator[BrowserContext]:
+async def open_persistent_1688_context_for_profile(
+    profile_dir: Path,
+    *,
+    strict_close_result: BrowserContextShutdownResult | None = None,
+) -> AsyncIterator[BrowserContext]:
     """Open exactly one managed profile without shared-profile fallback."""
     from playwright.async_api import async_playwright
 
@@ -270,8 +286,14 @@ async def open_persistent_1688_context_for_profile(profile_dir: Path) -> AsyncIt
     finally:
         if context is not None:
             await _snapshot_storage_state(context, exact_profile_dir, trigger="auth_broker_close")
-            await _close_context_safely(context)
-        await _stop_playwright(playwright)
+            context_close_error = await _close_context_safely(context)
+            if strict_close_result is not None:
+                strict_close_result.context_closed = context_close_error is None
+                strict_close_result.context_close_error = context_close_error
+        playwright_stop_error = await _stop_playwright(playwright)
+        if strict_close_result is not None:
+            strict_close_result.playwright_stopped = playwright_stop_error is None
+            strict_close_result.playwright_stop_error = playwright_stop_error
 
 
 def browser_error_message(kind: str) -> str:
@@ -304,11 +326,12 @@ def _context_is_alive(context: BrowserContext) -> bool:
         return False
 
 
-async def _stop_playwright(playwright: Playwright) -> None:
+async def _stop_playwright(playwright: Playwright) -> Exception | None:
     try:
         await playwright.stop()
-    except Exception:
-        pass
+    except Exception as exc:
+        return exc
+    return None
 
 
 async def _launch_persistent_1688_context(playwright: Playwright, profile_dir: Path) -> BrowserContext:
@@ -621,12 +644,15 @@ def _remove_event_listener(source: Any, event_name: str, handler: Callable[..., 
         pass
 
 
-async def _close_context_safely(context: BrowserContext) -> None:
+async def _close_context_safely(context: BrowserContext) -> Exception | None:
     try:
         await context.close()
     except Exception as exc:
-        if not _looks_like_browser_closed(exc):
-            logger.debug("1688_context_close_failed error=%s", _browser_error_kind(exc))
+        if _looks_like_browser_closed(exc):
+            return None
+        logger.debug("1688_context_close_failed error=%s", _browser_error_kind(exc))
+        return exc
+    return None
 
 
 def _safe_page_url(page: Page | None) -> str | None:
