@@ -104,6 +104,22 @@ class FakeAuthContext:
         return self.pages[0]
 
 
+def _finish_strict_shutdown(
+    result,
+    *,
+    context_closed: bool = True,
+    playwright_stopped: bool = True,
+) -> None:
+    if result is None:
+        return
+    result.context_closed = context_closed
+    result.playwright_stopped = playwright_stopped
+    if not context_closed:
+        result.context_close_error = RuntimeError("context close failed")
+    if not playwright_stopped:
+        result.playwright_stop_error = RuntimeError("playwright stop failed")
+
+
 async def _make_db(tmp_path: Path, monkeypatch, filename: str):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/{filename}")
     Session = async_sessionmaker(engine, expire_on_commit=False)
@@ -126,25 +142,56 @@ def test_auth_browser_uses_exact_commercial_profile_and_marks_connected(monkeypa
         assert consumed.session is not None
 
         page = FakeAuthPage()
+        cold_page = FakeAuthPage(body_text="\u4e70\u5bb6\u4e2d\u5fc3")
+        contexts = iter((FakeAuthContext(page), FakeAuthContext(cold_page)))
         opened_profiles: list[Path] = []
-        context_closed = False
+        contexts_closed = 0
+        events: list[str] = []
+
+        class FakeLease:
+            acquired = True
+            held = True
+
+            def release(self) -> None:
+                assert self.held is True
+                self.held = False
+                events.append("lease_released")
+
+        lease = FakeLease()
+
+        async def fake_acquire(**_kwargs):
+            events.append("lease_acquired")
+            return lease
 
         @asynccontextmanager
-        async def fake_context(profile_dir: Path):
-            nonlocal context_closed
+        async def fake_context(profile_dir: Path, *, strict_close_result=None):
+            nonlocal contexts_closed
+            assert lease.held is True
             opened_profiles.append(profile_dir)
+            events.append("context_opened")
             try:
-                yield FakeAuthContext(page)
+                yield next(contexts)
             finally:
-                context_closed = True
+                contexts_closed += 1
+                _finish_strict_shutdown(strict_close_result)
+                events.append("context_closed")
 
         cleanup_calls: list[int] = []
 
         async def fake_cleanup(user_id: int):
+            assert lease.held is True
             cleanup_calls.append(user_id)
+            events.append("cleanup")
             return SimpleNamespace(final_busy=False)
 
-        states = iter(("waiting_for_scan", "connected"))
+        real_mark_connected = broker_module.mark_auth_session_connected
+
+        async def mark_connected_after_close(*args, **kwargs):
+            assert contexts_closed == 2
+            events.append("connected_transition")
+            return await real_mark_connected(*args, **kwargs)
+
+        states = iter(("waiting_for_scan", "connected", "connected"))
 
         async def fake_detect(_page, **_kwargs):
             status = next(states)
@@ -160,8 +207,10 @@ def test_auth_browser_uses_exact_commercial_profile_and_marks_connected(monkeypa
             return None
 
         monkeypatch.setattr(broker_module, "open_persistent_1688_context_for_profile", fake_context)
+        monkeypatch.setattr(broker_module, "acquire_1688_browser_profile_lock", fake_acquire)
         monkeypatch.setattr(broker_module, "_cleanup_profile", fake_cleanup)
         monkeypatch.setattr(broker_module, "inspect_1688_auth_page", fake_detect)
+        monkeypatch.setattr(broker_module, "mark_auth_session_connected", mark_connected_after_close)
         broker = User1688AuthBrowserBroker(poll_interval_seconds=0.05, sleep=no_delay)
 
         await broker.start(consumed.session)
@@ -169,14 +218,27 @@ def test_auth_browser_uses_exact_commercial_profile_and_marks_connected(monkeypa
         status = await broker.get_status(consumed.session)
 
         expected_profile = (profile_root / "client_1682256862").resolve(strict=False)
-        assert opened_profiles == [expected_profile]
+        assert opened_profiles == [expected_profile, expected_profile]
         assert cleanup_calls == [1682256862, 1682256862]
-        assert context_closed is True
+        assert contexts_closed == 2
+        assert lease.held is False
+        assert events == [
+            "lease_acquired",
+            "cleanup",
+            "context_opened",
+            "context_closed",
+            "context_opened",
+            "context_closed",
+            "connected_transition",
+            "cleanup",
+            "lease_released",
+        ]
         assert status.status == "connected"
         assert status.screenshot_available is True
         assert await broker.get_screenshot(consumed.session) == b"fake-auth-png"
         assert page.actions[0].startswith("goto:https://login.1688.com/")
         assert "qr_click" in page.actions
+        assert cold_page.actions == ["goto:https://work.1688.com/home", "screenshot"]
         assert not any("send" in action for action in page.actions)
 
         async with Session() as db_session:
@@ -187,6 +249,442 @@ def test_auth_browser_uses_exact_commercial_profile_and_marks_connected(monkeypa
         assert auth_record.status == User1688AuthSessionStatus.CONNECTED.value
         assert user_session is not None
         assert user_session.auth_status == User1688AuthStatus.CONNECTED.value
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("failed_stage", "expected_reason", "expected_opens"),
+    [
+        ("primary", "auth_primary_shutdown_failed", 1),
+        ("cold_start", "auth_cold_browser_start_failed", 2),
+        ("verification", "auth_verification_shutdown_failed", 2),
+    ],
+)
+def test_strict_shutdown_failure_prevents_connected_transition(
+    monkeypatch,
+    tmp_path: Path,
+    failed_stage: str,
+    expected_reason: str,
+    expected_opens: int,
+) -> None:
+    async def run() -> None:
+        profile_root = tmp_path / f"profiles_{failed_stage}"
+        monkeypatch.setenv("PUBLIC_1688_AUTH_BASE_URL", "https://auth.example.com/auth/1688")
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
+        engine, Session = await _make_db(tmp_path, monkeypatch, f"{failed_stage}.db")
+        async with Session() as db_session:
+            created = await create_user_1688_auth_session(42, session=db_session)
+            await db_session.commit()
+        consumed = await consume_user_1688_auth_session_token(created.raw_token)
+        assert consumed.session is not None
+
+        warm_page = FakeAuthPage()
+        cold_page = FakeAuthPage(body_text="\u4e70\u5bb6\u4e2d\u5fc3")
+        contexts = iter((FakeAuthContext(warm_page), FakeAuthContext(cold_page)))
+        opened = 0
+
+        @asynccontextmanager
+        async def fake_context(_profile_dir: Path, *, strict_close_result=None):
+            nonlocal opened
+            opened += 1
+            if failed_stage == "cold_start" and opened == 2:
+                raise RuntimeError("cold browser failed to start")
+            try:
+                yield next(contexts)
+            finally:
+                _finish_strict_shutdown(
+                    strict_close_result,
+                    context_closed=not (failed_stage == "primary" and opened == 1),
+                    playwright_stopped=not (failed_stage == "verification" and opened == 2),
+                )
+
+        async def fake_cleanup(_user_id: int):
+            return SimpleNamespace(final_busy=False)
+
+        original_inspect = broker_module.inspect_1688_auth_page
+
+        async def warm_candidate(page, **kwargs):
+            if page is warm_page:
+                return AuthPageDetection(
+                    "connected",
+                    "https://work.1688.com/home",
+                    False,
+                    False,
+                    "authenticated_navigation_found",
+                )
+            return await original_inspect(page, **kwargs)
+
+        monkeypatch.setattr(broker_module, "open_persistent_1688_context_for_profile", fake_context)
+        monkeypatch.setattr(broker_module, "_cleanup_profile", fake_cleanup)
+        monkeypatch.setattr(broker_module, "inspect_1688_auth_page", warm_candidate)
+        broker = User1688AuthBrowserBroker(sleep=lambda _seconds: asyncio.sleep(0))
+
+        await broker.start(consumed.session)
+        await broker.wait_until_complete(consumed.session.id)
+        status = await broker.get_runtime_state(consumed.session)
+
+        assert opened == expected_opens
+        assert status.status == "failed"
+        assert status.login_detection_reason == expected_reason
+        async with Session() as db_session:
+            auth_record = await db_session.get(User1688AuthSession, consumed.session.id)
+            user_session = await get_user_1688_session(42, session=db_session)
+        assert auth_record is not None
+        assert auth_record.status == User1688AuthSessionStatus.FAILED.value
+        assert user_session is not None
+        assert user_session.auth_status == User1688AuthStatus.FAILED.value
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("body_text", "cookies", "verify_url", "expected_reason"),
+    [
+        (
+            "\u9000\u51fa\u767b\u5f55 \u4e70\u5bb6\u4e2d\u5fc3",
+            None,
+            "https://www.1688.com/",
+            "cold_verification_authenticated_state_not_found",
+        ),
+        (
+            "public account page",
+            [{"name": "tracknick", "value": "hint-only"}],
+            "https://work.1688.com/home",
+            "cold_verification_login_required",
+        ),
+        (
+            "\u626b\u7801\u767b\u5f55",
+            None,
+            "https://work.1688.com/home",
+            "cold_verification_login_required",
+        ),
+        (
+            "\u7acb\u5373\u767b\u5f55 \u9000\u51fa\u767b\u5f55 \u4e70\u5bb6\u4e2d\u5fc3",
+            [{"name": "_nk_", "value": "hint-only"}],
+            "https://work.1688.com/home",
+            "cold_verification_login_required",
+        ),
+    ],
+    ids=["generic-homepage", "cookie-only", "login-ui", "login-overrides-hints"],
+)
+def test_cold_verification_rejection_keeps_db_waiting_and_profile(
+    monkeypatch,
+    tmp_path: Path,
+    body_text: str,
+    cookies,
+    verify_url: str,
+    expected_reason: str,
+) -> None:
+    async def run() -> None:
+        profile_root = tmp_path / "profiles"
+        profile_dir = profile_root / "client_42"
+        profile_dir.mkdir(parents=True)
+        cookie_marker = profile_dir / "Cookies"
+        cookie_marker.write_text("keep", encoding="utf-8")
+        monkeypatch.setenv("PUBLIC_1688_AUTH_BASE_URL", "https://auth.example.com/auth/1688")
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
+        monkeypatch.setenv("SUPPLIER_1688_AUTH_VERIFY_URL", verify_url)
+        engine, Session = await _make_db(tmp_path, monkeypatch, "cold_rejected.db")
+        async with Session() as db_session:
+            created = await create_user_1688_auth_session(42, session=db_session)
+            await db_session.commit()
+        consumed = await consume_user_1688_auth_session_token(created.raw_token)
+        assert consumed.session is not None
+
+        warm_page = FakeAuthPage()
+        cold_page = FakeAuthPage(body_text=body_text, cookies=cookies)
+        contexts = iter((FakeAuthContext(warm_page), FakeAuthContext(cold_page)))
+        opened_profiles: list[Path] = []
+
+        @asynccontextmanager
+        async def fake_context(profile: Path, *, strict_close_result=None):
+            opened_profiles.append(profile)
+            try:
+                yield next(contexts)
+            finally:
+                _finish_strict_shutdown(strict_close_result)
+
+        async def fake_cleanup(_user_id: int):
+            return SimpleNamespace(final_busy=False)
+
+        original_inspect = broker_module.inspect_1688_auth_page
+
+        async def warm_candidate(page, **kwargs):
+            if page is warm_page:
+                return AuthPageDetection(
+                    "connected",
+                    "https://work.1688.com/home",
+                    False,
+                    False,
+                    "authenticated_navigation_found",
+                )
+            return await original_inspect(page, **kwargs)
+
+        monkeypatch.setattr(broker_module, "open_persistent_1688_context_for_profile", fake_context)
+        monkeypatch.setattr(broker_module, "_cleanup_profile", fake_cleanup)
+        monkeypatch.setattr(broker_module, "inspect_1688_auth_page", warm_candidate)
+        broker = User1688AuthBrowserBroker(sleep=lambda _seconds: asyncio.sleep(0))
+
+        await broker.start(consumed.session)
+        await broker.wait_until_complete(consumed.session.id)
+        status = await broker.get_runtime_state(consumed.session)
+
+        expected_profile = profile_dir.resolve(strict=False)
+        assert opened_profiles == [expected_profile, expected_profile]
+        assert status.status == "login_required"
+        assert status.login_detection_reason == expected_reason
+        async with Session() as db_session:
+            auth_record = await db_session.get(User1688AuthSession, consumed.session.id)
+            user_session = await get_user_1688_session(42, session=db_session)
+        assert auth_record is not None
+        assert auth_record.status == User1688AuthSessionStatus.WAITING_FOR_LOGIN.value
+        assert user_session is not None
+        assert user_session.auth_status == User1688AuthStatus.WAITING_FOR_LOGIN.value
+        assert cookie_marker.read_text(encoding="utf-8") == "keep"
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_manual_check_during_cold_verification_only_returns_pending(monkeypatch) -> None:
+    async def run() -> None:
+        broker = User1688AuthBrowserBroker()
+        keep_active = asyncio.Event()
+        task = asyncio.create_task(keep_active.wait())
+        page = FakeAuthPage(body_text="must not be inspected")
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=401,
+            telegram_user_id=42,
+            profile_dir=Path("profiles/client_42"),
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            status="waiting",
+            task=task,
+            page=page,
+            login_detection_reason="cold_verification_pending",
+            cold_verification_requested=True,
+        )
+        broker._runtimes[runtime.auth_session_id] = runtime
+
+        async def no_processes(_user_id: int):
+            return ()
+
+        async def forbidden_inspection(*_args, **_kwargs):
+            raise AssertionError("manual check inspected a closing or cold context")
+
+        monkeypatch.setattr(broker_module, "_profile_process_ids", no_processes)
+        monkeypatch.setattr(broker_module, "_inspect_auth_context_pages", forbidden_inspection)
+        session = SimpleNamespace(
+            id=runtime.auth_session_id,
+            telegram_user_id=42,
+            status=User1688AuthSessionStatus.WAITING_FOR_LOGIN.value,
+            last_error=None,
+        )
+        try:
+            status = await broker.check_login_for_session(session)
+        finally:
+            keep_active.set()
+            await task
+
+        assert status.status == "waiting"
+        assert status.login_detection_reason == "cold_verification_pending"
+        assert page.actions == []
+
+    asyncio.run(run())
+
+
+def test_cancellation_during_cold_start_releases_contexts_profile_and_lease(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        profile_dir = tmp_path / "profiles" / "client_42"
+        profile_dir.mkdir(parents=True)
+        cookie_marker = profile_dir / "Cookies"
+        cookie_marker.write_text("keep", encoding="utf-8")
+        cold_started = asyncio.Event()
+        never_finish = asyncio.Event()
+        warm_page = FakeAuthPage()
+
+        class BlockingColdPage(FakeAuthPage):
+            async def goto(self, url: str, **_kwargs) -> None:
+                self.url = url
+                cold_started.set()
+                await never_finish.wait()
+
+        cold_page = BlockingColdPage(body_text="\u4e70\u5bb6\u4e2d\u5fc3")
+        contexts = iter((FakeAuthContext(warm_page), FakeAuthContext(cold_page)))
+        closed_contexts = 0
+        cleanup_calls = 0
+        connected_writes = []
+
+        class FakeLease:
+            acquired = True
+            held = True
+
+            def release(self) -> None:
+                self.held = False
+
+        lease = FakeLease()
+
+        async def fake_acquire(**_kwargs):
+            return lease
+
+        @asynccontextmanager
+        async def fake_context(_profile_dir: Path, *, strict_close_result=None):
+            nonlocal closed_contexts
+            assert lease.held is True
+            try:
+                yield next(contexts)
+            finally:
+                closed_contexts += 1
+                _finish_strict_shutdown(strict_close_result)
+
+        async def fake_cleanup(_profile_dir: Path):
+            nonlocal cleanup_calls
+            assert lease.held is True
+            cleanup_calls += 1
+            return SimpleNamespace(final_busy=False)
+
+        async def warm_candidate(page, **_kwargs):
+            assert page is warm_page
+            return AuthPageDetection(
+                "connected",
+                "https://work.1688.com/home",
+                False,
+                False,
+                "authenticated_navigation_found",
+            )
+
+        async def forbidden_connected_write(*args, **kwargs):
+            connected_writes.append((args, kwargs))
+
+        monkeypatch.setattr(broker_module, "acquire_1688_browser_profile_lock", fake_acquire)
+        monkeypatch.setattr(broker_module, "open_persistent_1688_context_for_profile", fake_context)
+        monkeypatch.setattr(broker_module, "inspect_1688_auth_page", warm_candidate)
+        monkeypatch.setattr(broker_module, "mark_auth_session_connected", forbidden_connected_write)
+        broker = User1688AuthBrowserBroker(sleep=lambda _seconds: asyncio.sleep(0))
+        monkeypatch.setattr(broker, "cleanup_profile_runtime", fake_cleanup)
+        runtime = broker_module._AuthBrowserRuntime(
+            402,
+            42,
+            profile_dir,
+            datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+        broker._runtimes[runtime.auth_session_id] = runtime
+        runtime.task = asyncio.create_task(broker._run(runtime))
+
+        await asyncio.wait_for(cold_started.wait(), timeout=1)
+        await broker.shutdown()
+
+        assert connected_writes == []
+        assert closed_contexts == 2
+        assert cleanup_calls == 2
+        assert lease.held is False
+        assert cookie_marker.read_text(encoding="utf-8") == "keep"
+        assert runtime.auth_session_id not in broker._runtimes
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("invalidated_as", ["revoked", "deleted", "superseded"])
+def test_invalidated_session_cannot_complete_cold_connected(
+    monkeypatch,
+    tmp_path: Path,
+    invalidated_as: str,
+) -> None:
+    async def run() -> None:
+        profile_root = tmp_path / f"profiles_{invalidated_as}"
+        monkeypatch.setenv("PUBLIC_1688_AUTH_BASE_URL", "https://auth.example.com/auth/1688")
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
+        engine, Session = await _make_db(tmp_path, monkeypatch, f"{invalidated_as}.db")
+        async with Session() as db_session:
+            created = await create_user_1688_auth_session(42, session=db_session)
+            await db_session.commit()
+        consumed = await consume_user_1688_auth_session_token(created.raw_token)
+        assert consumed.session is not None
+
+        warm_page = FakeAuthPage()
+        cold_page = FakeAuthPage(body_text="\u4e70\u5bb6\u4e2d\u5fc3")
+        contexts = iter((FakeAuthContext(warm_page), FakeAuthContext(cold_page)))
+        opened = 0
+        newer_session_id: int | None = None
+        connected_writes = []
+
+        @asynccontextmanager
+        async def fake_context(_profile_dir: Path, *, strict_close_result=None):
+            nonlocal opened, newer_session_id
+            opened += 1
+            try:
+                yield next(contexts)
+            finally:
+                if opened == 2:
+                    if invalidated_as == "revoked":
+                        await session_module.revoke_user_1688_auth_sessions(42)
+                    elif invalidated_as == "deleted":
+                        async with Session() as db_session:
+                            record = await db_session.get(
+                                User1688AuthSession,
+                                consumed.session.id,
+                            )
+                            assert record is not None
+                            await db_session.delete(record)
+                            await db_session.commit()
+                    else:
+                        async with Session() as db_session:
+                            newer = await create_user_1688_auth_session(42, session=db_session)
+                            await db_session.commit()
+                        consumed_newer = await consume_user_1688_auth_session_token(newer.raw_token)
+                        assert consumed_newer.session is not None
+                        newer_session_id = consumed_newer.session.id
+                _finish_strict_shutdown(strict_close_result)
+
+        async def fake_cleanup(_user_id: int):
+            return SimpleNamespace(final_busy=False)
+
+        original_inspect = broker_module.inspect_1688_auth_page
+
+        async def warm_candidate(page, **kwargs):
+            if page is warm_page:
+                return AuthPageDetection(
+                    "connected",
+                    "https://work.1688.com/home",
+                    False,
+                    False,
+                    "authenticated_navigation_found",
+                )
+            return await original_inspect(page, **kwargs)
+
+        async def forbidden_connected_write(*args, **kwargs):
+            connected_writes.append((args, kwargs))
+
+        monkeypatch.setattr(broker_module, "open_persistent_1688_context_for_profile", fake_context)
+        monkeypatch.setattr(broker_module, "_cleanup_profile", fake_cleanup)
+        monkeypatch.setattr(broker_module, "inspect_1688_auth_page", warm_candidate)
+        monkeypatch.setattr(broker_module, "mark_auth_session_connected", forbidden_connected_write)
+        broker = User1688AuthBrowserBroker(sleep=lambda _seconds: asyncio.sleep(0))
+
+        await broker.start(consumed.session)
+        await broker.wait_until_complete(consumed.session.id)
+        status = await broker.get_runtime_state(consumed.session)
+
+        assert connected_writes == []
+        assert status.status == "failed"
+        assert status.login_detection_reason == "auth_session_no_longer_active"
+        async with Session() as db_session:
+            old_record = await db_session.get(User1688AuthSession, consumed.session.id)
+            user_session = await get_user_1688_session(42, session=db_session)
+            newer_record = (
+                await db_session.get(User1688AuthSession, newer_session_id)
+                if newer_session_id is not None
+                else None
+            )
+        assert old_record is None or old_record.status != User1688AuthSessionStatus.CONNECTED.value
+        assert newer_record is None or newer_record.status != User1688AuthSessionStatus.CONNECTED.value
+        assert user_session is not None
+        assert user_session.auth_status != User1688AuthStatus.CONNECTED.value
         await engine.dispose()
 
     asyncio.run(run())
@@ -207,11 +705,17 @@ def test_auth_browser_polling_detects_connected_second_page(monkeypatch, tmp_pat
         login_page = FakeAuthPage(body_text="public tab")
         connected_page = FakeAuthPage(body_text="\u4e70\u5bb6\u4e2d\u5fc3")
         connected_page.url = "https://work.1688.com/home"
-        context = FakeAuthContext(login_page, connected_page)
+        cold_page = FakeAuthPage(body_text="\u4e70\u5bb6\u4e2d\u5fc3")
+        contexts = iter(
+            (FakeAuthContext(login_page, connected_page), FakeAuthContext(cold_page))
+        )
 
         @asynccontextmanager
-        async def fake_context(_profile_dir: Path):
-            yield context
+        async def fake_context(_profile_dir: Path, *, strict_close_result=None):
+            try:
+                yield next(contexts)
+            finally:
+                _finish_strict_shutdown(strict_close_result)
 
         async def fake_cleanup(_user_id: int):
             return SimpleNamespace(final_busy=False)
@@ -229,7 +733,7 @@ def test_auth_browser_polling_detects_connected_second_page(monkeypatch, tmp_pat
 
         assert status.status == "connected"
         assert status.current_url == connected_page.url
-        assert status.login_detection_reason == "authenticated_navigation_found"
+        assert status.login_detection_reason == "cold_verification_succeeded"
         assert "screenshot" in connected_page.actions
         async with Session() as db_session:
             auth_record = await db_session.get(User1688AuthSession, consumed.session.id)
@@ -612,7 +1116,7 @@ def test_manual_post_confirm_check_without_connected_markers_stays_pending(monke
         assert status.qr_expired is True
         assert status.login_detection_reason == "qr_expired_after_scan_post_confirm_check_needed"
         assert runtime.phone_confirm_attempted_at is not None
-        assert "goto:https://www.1688.com/" in page.actions
+        assert "goto:https://work.1688.com/home" in page.actions
 
     asyncio.run(run())
 
@@ -660,10 +1164,15 @@ def test_status_and_check_login_reconcile_scan_success_to_connected(
         )
         connected_page.url = "https://login.taobao.com/"
         context = FakeAuthContext(login_page, connected_page)
+        cold_page = FakeAuthPage(body_text="\u9000\u51fa\u767b\u5f55 \u4e70\u5bb6\u4e2d\u5fc3")
+        contexts = iter((context, FakeAuthContext(cold_page)))
 
         @asynccontextmanager
-        async def fake_context(_profile_dir: Path):
-            yield context
+        async def fake_context(_profile_dir: Path, *, strict_close_result=None):
+            try:
+                yield next(contexts)
+            finally:
+                _finish_strict_shutdown(strict_close_result)
 
         async def fake_cleanup(_user_id: int):
             return SimpleNamespace(final_busy=False)
@@ -714,9 +1223,22 @@ def test_status_and_check_login_reconcile_scan_success_to_connected(
             connected_response = await auth_1688_route.check_1688_login("safe-token")
             connected_payload = json.loads(connected_response.body)
 
-            assert connected_payload["status"] == "connected"
+            assert connected_payload["status"] == "waiting"
             assert connected_payload["last_error"] is None
-            assert connected_payload["login_detection_reason"] == "authenticated_navigation_found"
+            assert connected_payload["login_detection_reason"] == "cold_verification_pending"
+            async with Session() as db_session:
+                candidate_record = await db_session.get(User1688AuthSession, consumed.session.id)
+                candidate_user = await get_user_1688_session(42, session=db_session)
+            assert candidate_record is not None
+            assert candidate_record.status == User1688AuthSessionStatus.WAITING_FOR_LOGIN.value
+            assert candidate_user is not None
+            assert candidate_user.auth_status == User1688AuthStatus.WAITING_FOR_LOGIN.value
+
+            release_poll.set()
+            await broker.wait_until_complete(consumed.session.id)
+            final_status = await broker.get_runtime_state(consumed.session)
+            assert final_status.status == "connected"
+            assert final_status.login_detection_reason == "cold_verification_succeeded"
             async with Session() as db_session:
                 auth_record = await db_session.get(User1688AuthSession, consumed.session.id)
                 user_session = await get_user_1688_session(42, session=db_session)
@@ -747,8 +1269,11 @@ def test_auth_browser_refresh_qr_clicks_live_page_and_updates_screenshot(monkeyp
         page = FakeAuthPage(body_text="\u4e8c\u7ef4\u7801\u5df2\u5931\u6548 \u5237\u65b0\u4e8c\u7ef4\u7801")
 
         @asynccontextmanager
-        async def fake_context(_profile_dir: Path):
-            yield FakeAuthContext(page)
+        async def fake_context(_profile_dir: Path, *, strict_close_result=None):
+            try:
+                yield FakeAuthContext(page)
+            finally:
+                _finish_strict_shutdown(strict_close_result)
 
         async def fake_cleanup(_user_id: int):
             return SimpleNamespace(final_busy=False)
@@ -1236,7 +1761,7 @@ def test_browser_runtime_failure_persists_useful_last_error(monkeypatch, tmp_pat
         assert consumed.session is not None
 
         @asynccontextmanager
-        async def failing_context(_profile_dir: Path):
+        async def failing_context(_profile_dir: Path, *, strict_close_result=None):
             raise RuntimeError("chromium launch failed for exact profile")
             yield  # pragma: no cover
 
@@ -1375,7 +1900,7 @@ def test_old_session_start_or_restart_does_not_stop_newer_runtime_or_delete_prof
     asyncio.run(run())
 
 
-def test_expiring_session_checks_logged_in_page_before_marking_expired(
+def test_expired_session_cannot_complete_cold_verification(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
@@ -1403,8 +1928,11 @@ def test_expiring_session_checks_logged_in_page_before_marking_expired(
         page.url = "https://work.1688.com/home"
 
         @asynccontextmanager
-        async def fake_context(_profile_dir: Path):
-            yield FakeAuthContext(page)
+        async def fake_context(_profile_dir: Path, *, strict_close_result=None):
+            try:
+                yield FakeAuthContext(page)
+            finally:
+                _finish_strict_shutdown(strict_close_result)
 
         async def fake_cleanup(_user_id: int):
             return SimpleNamespace(final_busy=False)
@@ -1419,14 +1947,16 @@ def test_expiring_session_checks_logged_in_page_before_marking_expired(
 
         await broker.start(consumed.session)
         await broker.wait_until_complete(consumed.session.id)
+        status = await broker.get_runtime_state(consumed.session)
 
         async with Session() as db_session:
             auth_record = await db_session.get(User1688AuthSession, consumed.session.id)
             user_session = await get_user_1688_session(42, session=db_session)
         assert auth_record is not None
-        assert auth_record.status == User1688AuthSessionStatus.CONNECTED.value
+        assert status.status != "connected"
+        assert auth_record.status == User1688AuthSessionStatus.WAITING_FOR_LOGIN.value
         assert user_session is not None
-        assert user_session.auth_status == User1688AuthStatus.CONNECTED.value
+        assert user_session.auth_status == User1688AuthStatus.WAITING_FOR_LOGIN.value
         await engine.dispose()
 
     asyncio.run(run())
@@ -1454,12 +1984,13 @@ def test_auth_browser_timeout_closes_context_cleans_profile_and_marks_expired(mo
         context_closed = False
 
         @asynccontextmanager
-        async def fake_context(_profile_dir: Path):
+        async def fake_context(_profile_dir: Path, *, strict_close_result=None):
             nonlocal context_closed
             try:
                 yield FakeAuthContext(page)
             finally:
                 context_closed = True
+                _finish_strict_shutdown(strict_close_result)
 
         cleanup_calls: list[int] = []
 

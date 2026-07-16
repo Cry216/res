@@ -10,7 +10,10 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal
 from urllib.parse import urlparse
 
-from app.browser.browser_session import open_persistent_1688_context_for_profile
+from app.browser.browser_session import (
+    BrowserContextShutdownResult,
+    open_persistent_1688_context_for_profile,
+)
 from app.db.models import User1688AuthSessionStatus
 from app.db.repositories import get_latest_user_1688_auth_session, resolve_user_1688_profile_dir
 from app.services.browser_profile_lock import acquire_1688_browser_profile_lock
@@ -161,6 +164,7 @@ class _AuthBrowserRuntime:
     qr_scanned_seen: bool = False
     qr_scanned_at: datetime | None = None
     phone_confirm_attempted_at: datetime | None = None
+    cold_verification_requested: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,6 +252,7 @@ class User1688AuthBrowserBroker:
                 runtime_status = runtime.status
                 runtime_active = _runtime_is_active(runtime)
                 page = runtime.page
+                cold_verification_requested = runtime.cold_verification_requested
 
         if runtime is None or (not runtime_active and runtime_status not in {"connected", "failed"}):
             if str(session.status) == User1688AuthSessionStatus.CONNECTED.value:
@@ -262,12 +267,18 @@ class User1688AuthBrowserBroker:
         if runtime_status == "connected":
             await self._guarded_transition(runtime, mark_auth_session_connected, (now := self._clock()), runtime_owned=True, completed_at=now)
             return await self.get_runtime_state(session)
+        if cold_verification_requested:
+            return await self.get_runtime_state(session)
         if page is None:
             return await self.get_runtime_state(session)
 
         async with runtime.page_lock:
             async with self._lock:
-                runtime_matches = self._runtimes.get(session.id) is runtime and runtime.page is page
+                runtime_matches = (
+                    self._runtimes.get(session.id) is runtime
+                    and runtime.page is page
+                    and not runtime.cold_verification_requested
+                )
             if not runtime_matches:
                 return await self.get_runtime_state(session)
             inspection = await _inspect_auth_context_pages(
@@ -277,14 +288,14 @@ class User1688AuthBrowserBroker:
             )
             if inspection.detection.status == "connected" and inspection.page is not page:
                 await self._set_runtime_page(runtime, inspection.page)
-            await self._apply_page_detection(
+            authenticated_candidate = await self._apply_page_detection(
                 runtime,
                 detection=inspection.detection,
                 screenshot_png=inspection.screenshot_png,
                 qr_expired=inspection.qr_expired,
                 pages_count=inspection.pages_count,
             )
-            if runtime.status != "connected" and runtime.qr_scanned_seen:
+            if not authenticated_candidate and runtime.qr_scanned_seen:
                 await self._verify_post_confirm_login(runtime, inspection.page)
         return await self.get_runtime_state(session)
 
@@ -309,14 +320,14 @@ class User1688AuthBrowserBroker:
             )
             if inspection.detection.status == "connected" and inspection.page is not probe_page:
                 await self._set_runtime_page(runtime, inspection.page)
-            await self._apply_page_detection(
+            authenticated_candidate = await self._apply_page_detection(
                 runtime,
                 detection=inspection.detection,
                 screenshot_png=inspection.screenshot_png,
                 qr_expired=inspection.qr_expired,
                 pages_count=inspection.pages_count,
             )
-            if runtime.status == "connected":
+            if authenticated_candidate:
                 return
 
             if not navigated and _is_login_page(inspection.page):
@@ -591,7 +602,12 @@ class User1688AuthBrowserBroker:
                 await self._fail(runtime, exc.last_error or exc.code)
                 return
 
-            async with open_persistent_1688_context_for_profile(runtime.profile_dir) as context:
+            primary_shutdown_result = BrowserContextShutdownResult()
+            authenticated_candidate = False
+            async with open_persistent_1688_context_for_profile(
+                runtime.profile_dir,
+                strict_close_result=primary_shutdown_result,
+            ) as context:
                 pages = list(getattr(context, "pages", ()) or ())
                 page = pages[0] if pages else await context.new_page()
                 await self._set_runtime_page(runtime, page)
@@ -600,6 +616,9 @@ class User1688AuthBrowserBroker:
                     await _show_qr_login(page)
 
                     while True:
+                        if runtime.cold_verification_requested:
+                            authenticated_candidate = True
+                            break
                         now = _as_utc(self._clock()) or _utc_now()
                         async with runtime.page_lock:
                             inspection = await _inspect_auth_context_pages(
@@ -609,15 +628,15 @@ class User1688AuthBrowserBroker:
                             )
                             if inspection.detection.status == "connected" and inspection.page is not page:
                                 await self._set_runtime_page(runtime, inspection.page)
-                            await self._apply_page_detection(
+                            authenticated_candidate = await self._apply_page_detection(
                                 runtime,
                                 screenshot_png=inspection.screenshot_png,
                                 qr_expired=inspection.qr_expired,
                                 detection=inspection.detection,
                                 pages_count=inspection.pages_count,
                             )
-                        if runtime.status == "connected":
-                            return
+                        if authenticated_candidate:
+                            break
                         if now >= runtime.expires_at:
                             if await self._guarded_transition(runtime, mark_auth_session_expired, now, runtime_owned=True, allow_elapsed=True, expired_at=now) is None: return
                             await self._set_runtime(
@@ -633,6 +652,10 @@ class User1688AuthBrowserBroker:
                 finally:
                     async with runtime.page_lock:
                         await self._set_runtime_page(runtime, None)
+            if not primary_shutdown_result.success:
+                await self._fail(runtime, "auth_primary_shutdown_failed")
+                return
+            await self._cold_verify_and_persist(runtime)
         except asyncio.CancelledError:
             if not runtime.stopping and runtime.status not in {"connected", "failed"}:
                 await self._fail(runtime, "auth_browser_cancelled")
@@ -657,6 +680,126 @@ class User1688AuthBrowserBroker:
             if profile_lease is not None:
                 profile_lease.release()
 
+    async def _cold_verify_and_persist(self, runtime: _AuthBrowserRuntime) -> None:
+        shutdown_result = BrowserContextShutdownResult()
+        inspection: _AuthPageInspection | None = None
+        stage = "startup"
+        try:
+            async with open_persistent_1688_context_for_profile(
+                runtime.profile_dir,
+                strict_close_result=shutdown_result,
+            ) as context:
+                stage = "navigation"
+                pages = list(getattr(context, "pages", ()) or ())
+                page = pages[0] if pages else await context.new_page()
+                await _navigate_to_login(page, _auth_verify_url())
+                stage = "inspection"
+                inspection = await _inspect_auth_context_pages(
+                    page,
+                    auth_flow_started=True,
+                    qr_scanned_seen=runtime.qr_scanned_seen,
+                )
+                await self._set_runtime(
+                    runtime,
+                    status="waiting",
+                    screenshot_png=inspection.screenshot_png,
+                    qr_expired=inspection.qr_expired,
+                    error=None,
+                    current_url=inspection.detection.current_url,
+                    qr_scanned=runtime.qr_scanned_seen or inspection.detection.qr_scanned,
+                    phone_confirmation_pending=inspection.detection.phone_confirmation_pending,
+                    login_detection_reason="cold_verification_pending",
+                    pages_count=inspection.pages_count,
+                    qr_state_text=inspection.detection.qr_state_text,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "user_1688_auth_cold_verification_failed auth_session_id=%s stage=%s",
+                runtime.auth_session_id,
+                stage,
+                exc_info=True,
+            )
+            await self._fail(
+                runtime,
+                "auth_cold_browser_start_failed"
+                if stage == "startup"
+                else "auth_cold_verification_failed",
+            )
+            return
+
+        if not shutdown_result.success:
+            await self._fail(runtime, "auth_verification_shutdown_failed")
+            return
+        if inspection is None:
+            await self._fail(runtime, "auth_cold_verification_failed")
+            return
+
+        detection = inspection.detection
+        if detection.status != "connected" or not _is_authenticated_cold_url(
+            detection.current_url
+        ):
+            now = _as_utc(self._clock()) or _utc_now()
+            current = await self._guarded_transition(
+                runtime,
+                None,
+                now,
+                runtime_owned=True,
+            )
+            if current is None:
+                await self._set_runtime(
+                    runtime,
+                    status="failed",
+                    error="auth_session_no_longer_active",
+                    login_detection_reason="auth_session_no_longer_active",
+                    cold_verification_requested=False,
+                )
+                return
+            await self._set_runtime(
+                runtime,
+                status="login_required",
+                error=None,
+                phone_confirmation_pending=False,
+                login_detection_reason=(
+                    "cold_verification_login_required"
+                    if detection.status
+                    in {"waiting_for_scan", "waiting_for_phone_confirm", "login_required"}
+                    else "cold_verification_authenticated_state_not_found"
+                ),
+                cold_verification_requested=False,
+            )
+            return
+
+        now = _as_utc(self._clock()) or _utc_now()
+        connected_session = await self._guarded_transition(
+            runtime,
+            mark_auth_session_connected,
+            now,
+            runtime_owned=True,
+            completed_at=now,
+        )
+        if connected_session is None or not connected_session.applied:
+            await self._set_runtime(
+                runtime,
+                status="failed",
+                error="auth_session_no_longer_active",
+                login_detection_reason="auth_session_no_longer_active",
+                cold_verification_requested=False,
+            )
+            return
+
+        runtime.status = "connected"
+        runtime.error = None
+        runtime.current_url = detection.current_url
+        runtime.qr_expired = inspection.qr_expired
+        runtime.qr_scanned = runtime.qr_scanned_seen or detection.qr_scanned
+        runtime.phone_confirmation_pending = False
+        runtime.login_detection_reason = "cold_verification_succeeded"
+        runtime.pages_count = inspection.pages_count
+        runtime.qr_state_text = detection.qr_state_text
+        runtime.cold_verification_requested = False
+
     async def _apply_page_detection(
         self,
         runtime: _AuthBrowserRuntime,
@@ -665,20 +808,18 @@ class User1688AuthBrowserBroker:
         screenshot_png: bytes | None,
         qr_expired: bool,
         pages_count: int,
-    ) -> None:
+    ) -> bool:
         effective = detection
         qr_scanned_seen = runtime.qr_scanned_seen or detection.qr_scanned
         qr_scanned_at = runtime.qr_scanned_at
         if detection.qr_scanned and qr_scanned_at is None:
             qr_scanned_at = self._clock()
         if detection.status == "connected":
-            connected_session = await self._guarded_transition(runtime, mark_auth_session_connected, (now := self._clock()), runtime_owned=True, allow_elapsed=True, completed_at=now)
-            if connected_session is None or not connected_session.applied:
-                effective = replace(
-                    detection,
-                    status="failed",
-                    reason="auth_session_no_longer_active",
-                )
+            effective = replace(
+                detection,
+                status="waiting",
+                reason="cold_verification_pending",
+            )
         elif qr_scanned_seen and detection.status in {"waiting_for_scan", "login_required"}:
             effective = replace(
                 detection,
@@ -709,7 +850,9 @@ class User1688AuthBrowserBroker:
             login_detection_reason=effective.reason,
             pages_count=pages_count,
             qr_state_text=effective.qr_state_text if effective.qr_state_text is not None else ...,
+            cold_verification_requested=True if detection.status == "connected" else None,
         )
+        return detection.status == "connected"
 
     async def _fail(self, runtime: _AuthBrowserRuntime, error: str) -> None:
         await self._guarded_transition(runtime, mark_auth_session_failed, (now := self._clock()), runtime_owned=True, error=error, failed_at=now)
@@ -718,6 +861,7 @@ class User1688AuthBrowserBroker:
             status="failed",
             error=error,
             login_detection_reason=error,
+            cold_verification_requested=False,
         )
 
     async def _set_runtime(
@@ -737,6 +881,7 @@ class User1688AuthBrowserBroker:
         qr_scanned_seen: bool | None = None,
         qr_scanned_at: datetime | None | object = ...,
         phone_confirm_attempted_at: datetime | None | object = ...,
+        cold_verification_requested: bool | None = None,
     ) -> None:
         async with self._lock:
             if status is not None:
@@ -765,6 +910,8 @@ class User1688AuthBrowserBroker:
                 runtime.qr_scanned_at = qr_scanned_at  # type: ignore[assignment]
             if phone_confirm_attempted_at is not ...:
                 runtime.phone_confirm_attempted_at = phone_confirm_attempted_at  # type: ignore[assignment]
+            if cold_verification_requested is not None:
+                runtime.cold_verification_requested = bool(cold_verification_requested)
 
     async def _set_runtime_page(self, runtime: _AuthBrowserRuntime, page: Any | None) -> None:
         async with self._lock:
@@ -1141,8 +1288,13 @@ def _auth_login_url() -> str:
 def _auth_verify_url() -> str:
     return getenv(
         "SUPPLIER_1688_AUTH_VERIFY_URL",
-        "https://www.1688.com/",
-    ).strip() or "https://www.1688.com/"
+        "https://work.1688.com/home",
+    ).strip() or "https://work.1688.com/home"
+
+
+def _is_authenticated_cold_url(url: str) -> bool:
+    host = (urlparse(str(url or "")).hostname or "").casefold()
+    return host in {"air.1688.com", "work.1688.com"}
 
 
 def _is_login_page(page: Any) -> bool:
