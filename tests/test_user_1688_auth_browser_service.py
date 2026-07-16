@@ -204,7 +204,7 @@ def test_auth_browser_polling_detects_connected_second_page(monkeypatch, tmp_pat
         consumed = await consume_user_1688_auth_session_token(created.raw_token)
         assert consumed.session is not None
 
-        login_page = FakeAuthPage(body_text="\u5bc6\u7801\u767b\u5f55 \u77ed\u4fe1\u767b\u5f55 \u626b\u7801\u767b\u5f55")
+        login_page = FakeAuthPage(body_text="public tab")
         connected_page = FakeAuthPage(body_text="\u4e70\u5bb6\u4e2d\u5fc3")
         connected_page.url = "https://work.1688.com/home"
         context = FakeAuthContext(login_page, connected_page)
@@ -216,9 +216,12 @@ def test_auth_browser_polling_detects_connected_second_page(monkeypatch, tmp_pat
         async def fake_cleanup(_user_id: int):
             return SimpleNamespace(final_busy=False)
 
+        async def complete_login(_seconds: float) -> None:
+            login_page.url = "about:blank"
+
         monkeypatch.setattr(broker_module, "open_persistent_1688_context_for_profile", fake_context)
         monkeypatch.setattr(broker_module, "_cleanup_profile", fake_cleanup)
-        broker = User1688AuthBrowserBroker(poll_interval_seconds=0.05)
+        broker = User1688AuthBrowserBroker(poll_interval_seconds=0.05, sleep=complete_login)
 
         await broker.start(consumed.session)
         await broker.wait_until_complete(consumed.session.id)
@@ -252,6 +255,166 @@ def test_login_ui_is_waiting_for_scan_not_connected() -> None:
         page.url = "https://login.1688.com/member/signin.htm"
 
         assert await detect_1688_auth_page_state(page) == "waiting_for_scan"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("cookie_name", ["cookie2", "sgcookie"])
+def test_cookie_only_non_login_page_is_not_connected(cookie_name: str) -> None:
+    async def run() -> None:
+        page = FakeAuthPage(cookies=[{"name": cookie_name, "value": "hint-only"}])
+        page.url = "https://detail.1688.com/offer/123.html"
+
+        detection = await inspect_1688_auth_page(page)
+
+        assert detection.status == "login_required"
+        assert detection.reason == "authenticated_cookie_hint_only"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("cookie_name", ["_nk_", "tracknick", "unb"])
+def test_strong_cookie_only_page_is_not_connected(cookie_name: str) -> None:
+    async def run() -> None:
+        page = FakeAuthPage(cookies=[{"name": cookie_name, "value": "hint-only"}])
+        page.url = "https://www.1688.com/"
+
+        detection = await inspect_1688_auth_page(page)
+
+        assert detection.status == "login_required"
+        assert detection.reason == "authenticated_cookie_hint_only"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("body_text", "reason"),
+    [
+        ("\u767b\u5f55\u6210\u529f", "auth_success_hint_only"),
+        ("\u6b22\u8fce\u60a8", "auth_success_hint_only"),
+        ("\u4e70\u5bb6\u4e2d\u5fc3 \u6d88\u606f\u4e2d\u5fc3", "authenticated_navigation_hint_only"),
+    ],
+    ids=["login-success", "welcome", "generic-homepage-navigation"],
+)
+def test_generic_success_or_homepage_text_is_not_connected(
+    body_text: str,
+    reason: str,
+) -> None:
+    async def run() -> None:
+        page = FakeAuthPage(body_text=body_text)
+        page.url = "https://www.1688.com/"
+
+        detection = await inspect_1688_auth_page(page)
+
+        assert detection.status == "login_required"
+        assert detection.reason == reason
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "\u767b\u5f55\u67e5\u770b\u66f4\u591a\u4f18\u60e0",
+        "\u767b\u5f55\u540e\u67e5\u770b",
+        "\u8bf7\u5148\u767b\u5f55",
+        "\u7acb\u5373\u767b\u5f55",
+    ],
+)
+def test_login_required_ui_overrides_cookies_and_positive_text(marker: str) -> None:
+    async def run() -> None:
+        page = FakeAuthPage(
+            body_text=(
+                f"{marker} \u767b\u5f55\u6210\u529f \u6b22\u8fce\u60a8 "
+                "\u9000\u51fa\u767b\u5f55 \u4e70\u5bb6\u4e2d\u5fc3"
+            ),
+            cookies=[{"name": "tracknick", "value": "hint-only"}],
+        )
+        page.url = "https://work.1688.com/home"
+
+        detection = await inspect_1688_auth_page(page)
+
+        assert detection.status == "login_required"
+        assert detection.reason == "login_required_ui_visible"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("negative_text", "negative_url", "expected_status", "expected_reason"),
+    [
+        ("\u626b\u7801\u767b\u5f55", "https://www.1688.com/", "waiting_for_scan", "login_form_visible"),
+        ("\u626b\u63cf\u6210\u529f", "https://www.1688.com/", "waiting_for_phone_confirm", "qr_scanned_waiting_phone_confirmation"),
+        ("\u8bf7\u5728\u624b\u673a\u4e0a\u786e\u8ba4\u767b\u5f55", "https://www.1688.com/", "waiting_for_phone_confirm", "qr_scanned_waiting_phone_confirmation"),
+        ("\u4e8c\u7ef4\u7801\u5df2\u5931\u6548", "https://www.1688.com/", "waiting_for_scan", "qr_expired"),
+        ("\u65fa\u65fa \u8054\u7cfb\u4eba \u53d1\u9001", "https://login.1688.com/", "waiting_for_scan", "login_form_visible"),
+    ],
+    ids=["qr-ui", "scanned", "phone-confirmation", "expired-qr", "login-url"],
+)
+def test_negative_page_overrides_authenticated_other_tab(
+    negative_text: str,
+    negative_url: str,
+    expected_status: str,
+    expected_reason: str,
+) -> None:
+    async def run() -> None:
+        negative_page = FakeAuthPage(
+            body_text=(
+                f"{negative_text} \u767b\u5f55\u6210\u529f \u6b22\u8fce\u60a8 "
+                "\u9000\u51fa\u767b\u5f55 \u4e70\u5bb6\u4e2d\u5fc3"
+            ),
+            cookies=[{"name": "_nk_", "value": "hint-only"}],
+        )
+        negative_page.url = negative_url
+        chat_page = FakeAuthPage(body_text="\u65fa\u65fa \u8054\u7cfb\u4eba \u53d1\u9001")
+        chat_page.url = "https://air.1688.com/def_cbu_web_im/index.htm"
+        FakeAuthContext(negative_page, chat_page)
+
+        inspection = await broker_module._inspect_auth_context_pages(
+            chat_page,
+            auth_flow_started=True,
+        )
+
+        assert inspection.page is negative_page
+        assert inspection.detection.status == expected_status
+        assert inspection.detection.reason == expected_reason
+
+    asyncio.run(run())
+
+
+def test_authenticated_chat_page_without_negative_ui_is_connected() -> None:
+    async def run() -> None:
+        page = FakeAuthPage(body_text="\u65fa\u65fa \u8054\u7cfb\u4eba \u53d1\u9001")
+        page.url = "https://air.1688.com/def_cbu_web_im/index.htm"
+
+        detection = await inspect_1688_auth_page(page)
+
+        assert detection.status == "connected"
+        assert detection.reason == "authenticated_page_found"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("body_text", "url"),
+    [
+        ("\u9000\u51fa\u767b\u5f55", "https://www.1688.com/"),
+        ("\u4e70\u5bb6\u4e2d\u5fc3 \u6d88\u606f\u4e2d\u5fc3", "https://work.1688.com/home"),
+    ],
+    ids=["logout", "account-center"],
+)
+def test_authenticated_account_ui_without_negative_ui_is_connected(
+    body_text: str,
+    url: str,
+) -> None:
+    async def run() -> None:
+        page = FakeAuthPage(body_text=body_text)
+        page.url = url
+
+        detection = await inspect_1688_auth_page(page)
+
+        assert detection.status == "connected"
+        assert detection.reason == "authenticated_navigation_found"
 
     asyncio.run(run())
 
@@ -454,7 +617,7 @@ def test_manual_post_confirm_check_without_connected_markers_stays_pending(monke
     asyncio.run(run())
 
 
-def test_connected_markers_win_over_qr_intermediate_state() -> None:
+def test_expired_qr_overrides_positive_success_text() -> None:
     async def run() -> None:
         page = FakeAuthPage(
             body_text=(
@@ -467,8 +630,8 @@ def test_connected_markers_win_over_qr_intermediate_state() -> None:
 
         detection = await inspect_1688_auth_page(page, auth_flow_started=True)
 
-        assert detection.status == "connected"
-        assert detection.reason == "authenticated_page_found"
+        assert detection.status == "waiting_for_scan"
+        assert detection.reason == "qr_expired"
 
     asyncio.run(run())
 
@@ -545,18 +708,15 @@ def test_status_and_check_login_reconcile_scan_success_to_connected(
             assert waiting_user_session.auth_status == User1688AuthStatus.WAITING_FOR_LOGIN.value
             assert waiting_user_session.auth_completed_at is None
 
-            connected_page.body_text = "\u4e8c\u7ef4\u7801\u5df2\u5931\u6548 \u5237\u65b0\u4e8c\u7ef4\u7801"
-            context._cookies = [{"name": "tracknick", "value": "buyer42"}]
+            login_page.body_text = "public tab"
+            login_page.url = "about:blank"
+            connected_page.body_text = "\u9000\u51fa\u767b\u5f55 \u4e70\u5bb6\u4e2d\u5fc3"
             connected_response = await auth_1688_route.check_1688_login("safe-token")
             connected_payload = json.loads(connected_response.body)
 
             assert connected_payload["status"] == "connected"
             assert connected_payload["last_error"] is None
-            assert connected_payload["login_detection_reason"] in {
-                "authenticated_cookie_found",
-                "authenticated_navigation_found",
-                "authenticated_page_found",
-            }
+            assert connected_payload["login_detection_reason"] == "authenticated_navigation_found"
             async with Session() as db_session:
                 auth_record = await db_session.get(User1688AuthSession, consumed.session.id)
                 user_session = await get_user_1688_session(42, session=db_session)
@@ -1056,7 +1216,9 @@ def test_connected_detection_requires_authenticated_signal() -> None:
         connected_product.url = "https://detail.1688.com/offer/123.html"
 
         assert await detect_1688_auth_page_state(public_product) == "login_required"
-        assert await detect_1688_auth_page_state(connected_product) == "connected"
+        detection = await inspect_1688_auth_page(connected_product)
+        assert detection.status == "login_required"
+        assert detection.reason == "authenticated_cookie_hint_only"
 
     asyncio.run(run())
 
@@ -1238,6 +1400,7 @@ def test_expiring_session_checks_logged_in_page_before_marking_expired(
             body_text="\u4e70\u5bb6\u4e2d\u5fc3",
             cookies=[{"name": "tracknick", "value": "buyer42"}],
         )
+        page.url = "https://work.1688.com/home"
 
         @asynccontextmanager
         async def fake_context(_profile_dir: Path):
@@ -1246,8 +1409,12 @@ def test_expiring_session_checks_logged_in_page_before_marking_expired(
         async def fake_cleanup(_user_id: int):
             return SimpleNamespace(final_busy=False)
 
+        async def keep_authenticated_page(_page, _url: str) -> None:
+            return None
+
         monkeypatch.setattr(broker_module, "open_persistent_1688_context_for_profile", fake_context)
         monkeypatch.setattr(broker_module, "_cleanup_profile", fake_cleanup)
+        monkeypatch.setattr(broker_module, "_navigate_to_login", keep_authenticated_page)
         broker = User1688AuthBrowserBroker(clock=lambda: base_time + timedelta(seconds=2))
 
         await broker.start(consumed.session)

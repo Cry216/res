@@ -46,6 +46,12 @@ _LOGIN_UI_MARKERS = (
     "\u626b\u7801\u767b\u5f55",
     "\u4f7f\u75281688/\u6dd8\u5b9dapp\u626b\u7801\u767b\u5f55",
 )
+_LOGIN_REQUIRED_UI_MARKERS = (
+    "\u767b\u5f55\u67e5\u770b\u66f4\u591a\u4f18\u60e0",
+    "\u767b\u5f55\u540e\u67e5\u770b",
+    "\u8bf7\u5148\u767b\u5f55",
+    "\u7acb\u5373\u767b\u5f55",
+)
 _CONNECTED_COOKIE_NAMES = {
     "_nk_",
     "cookie2",
@@ -85,13 +91,6 @@ _AUTH_SUCCESS_TEXT_MARKERS = (
     "\u767b\u5f55\u6210\u529f",
     "\u6b22\u8fce\u60a8",
 )
-_STRONG_CONNECTED_COOKIE_NAMES = {
-    "_nk_",
-    "tracknick",
-    "unb",
-}
-
-
 @dataclass(frozen=True, slots=True)
 class AuthPageDetection:
     status: AuthBrowserPublicStatus
@@ -801,8 +800,10 @@ async def inspect_1688_auth_page(
     body_text = await _safe_body_text(page)
     compact_body = re.sub(r"\s+", "", body_text).casefold()
 
-    login_hits = sum(marker in compact_body for marker in _LOGIN_UI_MARKERS)
-    login_ui_visible = login_hits >= 2 or _LOGIN_UI_MARKERS[-1] in compact_body
+    login_ui_visible = any(marker in compact_body for marker in _LOGIN_UI_MARKERS)
+    login_required_ui_visible = any(
+        marker in compact_body for marker in _LOGIN_REQUIRED_UI_MARKERS
+    )
     is_login_host = host in {"login.1688.com", "login.taobao.com"}
     qr_state_text = _matched_qr_state_text(compact_body)
     phone_confirmation_pending = any(
@@ -818,9 +819,11 @@ async def inspect_1688_auth_page(
         for cookie in cookies
         if isinstance(cookie, dict) and str(cookie.get("value") or "").strip()
     }
-    has_connected_cookie = bool(cookie_names & _CONNECTED_COOKIE_NAMES)
-    has_strong_connected_cookie = bool(cookie_names & _STRONG_CONNECTED_COOKIE_NAMES)
-    has_connected_text = any(marker in compact_body for marker in _CONNECTED_TEXT_MARKERS)
+    has_connected_cookie_hint = bool(cookie_names & _CONNECTED_COOKIE_NAMES)
+    has_logout_text = _CONNECTED_TEXT_MARKERS[0] in compact_body
+    has_account_center_text = any(
+        marker in compact_body for marker in _CONNECTED_TEXT_MARKERS[1:]
+    )
     has_auth_success_text = any(marker in compact_body for marker in _AUTH_SUCCESS_TEXT_MARKERS)
     looks_like_chat = host == "air.1688.com" and (
         any(marker in compact_body for marker in _CHAT_TEXT_MARKERS)
@@ -829,17 +832,6 @@ async def inspect_1688_auth_page(
     )
     is_1688_page = host == "1688.com" or host.endswith(".1688.com")
 
-    if has_auth_success_text or looks_like_chat:
-        return AuthPageDetection("connected", current_url, qr_scanned, False, "authenticated_page_found")
-    if (qr_scanned or qr_scanned_seen) and has_strong_connected_cookie:
-        return AuthPageDetection("connected", current_url, True, False, "authenticated_cookie_found")
-    if not is_login_host and is_1688_page and not login_ui_visible:
-        if has_connected_cookie:
-            return AuthPageDetection("connected", current_url, qr_scanned, False, "authenticated_cookie_found")
-        if has_connected_text:
-            return AuthPageDetection("connected", current_url, qr_scanned, False, "authenticated_navigation_found")
-    if not login_ui_visible and has_strong_connected_cookie:
-        return AuthPageDetection("connected", current_url, qr_scanned, False, "authenticated_cookie_found")
     if qr_expired:
         return AuthPageDetection(
             "waiting_for_scan",
@@ -858,8 +850,33 @@ async def inspect_1688_auth_page(
             "qr_scanned_waiting_phone_confirmation",
             qr_state_text,
         )
+    if login_required_ui_visible:
+        return AuthPageDetection(
+            "login_required", current_url, qr_scanned, False, "login_required_ui_visible"
+        )
     if login_ui_visible or is_login_host:
         return AuthPageDetection("waiting_for_scan", current_url, False, False, "login_form_visible")
+    if is_1688_page:
+        if looks_like_chat:
+            return AuthPageDetection(
+                "connected", current_url, qr_scanned, False, "authenticated_page_found"
+            )
+        if has_logout_text or (host == "work.1688.com" and has_account_center_text):
+            return AuthPageDetection(
+                "connected", current_url, qr_scanned, False, "authenticated_navigation_found"
+            )
+    if has_auth_success_text:
+        return AuthPageDetection(
+            "login_required", current_url, qr_scanned, False, "auth_success_hint_only"
+        )
+    if has_connected_cookie_hint:
+        return AuthPageDetection(
+            "login_required", current_url, qr_scanned, False, "authenticated_cookie_hint_only"
+        )
+    if has_account_center_text:
+        return AuthPageDetection(
+            "login_required", current_url, qr_scanned, False, "authenticated_navigation_hint_only"
+        )
     return AuthPageDetection("login_required", current_url, False, False, "authenticated_state_not_found")
 
 
@@ -893,11 +910,19 @@ async def _inspect_auth_context_pages(
     best_page = primary_page
     best_detection: AuthPageDetection | None = None
     best_priority = -1
+    best_negative: tuple[Any, AuthPageDetection] | None = None
+    best_negative_priority = 0
     priorities = {
         "connected": 5,
         "waiting_for_phone_confirm": 4,
         "waiting_for_scan": 3,
         "login_required": 2,
+    }
+    negative_priorities = {
+        "qr_expired": 4,
+        "qr_scanned_waiting_phone_confirmation": 3,
+        "login_form_visible": 2,
+        "login_required_ui_visible": 1,
     }
 
     live_pages = _live_auth_context_pages(primary_page)
@@ -907,13 +932,18 @@ async def _inspect_auth_context_pages(
             auth_flow_started=auth_flow_started,
             qr_scanned_seen=qr_scanned_seen,
         )
+        negative_priority = negative_priorities.get(detection.reason, 0)
+        if negative_priority > best_negative_priority:
+            best_negative = (page, detection)
+            best_negative_priority = negative_priority
         priority = priorities.get(detection.status, 0)
         if priority > best_priority:
             best_page = page
             best_detection = detection
             best_priority = priority
-        if detection.status == "connected":
-            break
+
+    if best_negative is not None:
+        best_page, best_detection = best_negative
 
     if best_detection is None:
         best_detection = await inspect_1688_auth_page(
