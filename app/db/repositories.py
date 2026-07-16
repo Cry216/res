@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from sqlalchemy import desc, func, or_, select
+from sqlalchemy import and_, desc, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -257,7 +257,7 @@ async def set_user_1688_auth_session_status(
     completed_at: datetime | None | object = _UNSET,
     last_error: str | None | object = _UNSET,
     session: AsyncSession | None = None,
-) -> User1688AuthSession:
+) -> User1688AuthSession | None:
     if session is None:
         async with AsyncSessionLocal() as local_session:
             auth_session = await _set_user_1688_auth_session_status(
@@ -752,14 +752,24 @@ async def _set_user_1688_auth_session_status(
     revoked_at: datetime | None | object,
     completed_at: datetime | None | object,
     last_error: str | None | object,
-) -> User1688AuthSession:
+) -> User1688AuthSession | None:
     status_value = _user_1688_auth_session_status_value(status)
     auth_session = await session.get(User1688AuthSession, int(auth_session_id))
     if auth_session is None:
-        raise ValueError(f"user 1688 auth session not found: {auth_session_id}")
+        return None
 
-    now = datetime.now(timezone.utc)
-    auth_session.status = status_value
+    now = session.info.pop("user_1688_auth_transition_now", None) or (used_at if status_value == User1688AuthSessionStatus.WAITING_FOR_LOGIN.value and used_at is not _UNSET else None) or datetime.now(timezone.utc)
+    guarded = status_value in {User1688AuthSessionStatus.WAITING_FOR_LOGIN.value, User1688AuthSessionStatus.CONNECTED.value, User1688AuthSessionStatus.EXPIRED.value, User1688AuthSessionStatus.FAILED.value}
+    if guarded:
+        extra_allowed = User1688AuthSessionStatus.FAILED.value if status_value in {User1688AuthSessionStatus.WAITING_FOR_LOGIN.value, User1688AuthSessionStatus.FAILED.value} else User1688AuthSessionStatus.CONNECTED.value if status_value == User1688AuthSessionStatus.CONNECTED.value else None
+        allowed = (User1688AuthSessionStatus.CREATED.value, User1688AuthSessionStatus.WAITING_FOR_LOGIN.value) + ((extra_allowed,) if extra_allowed else ())
+        newer = User1688AuthSession.__table__.alias()
+        unexpired = status_value == User1688AuthSessionStatus.EXPIRED.value or session.info.pop("user_1688_auth_transition_allow_elapsed", False) or User1688AuthSession.expires_at > now
+        no_newer = ~exists(select(1).where(newer.c.telegram_user_id == auth_session.telegram_user_id, newer.c.profile_dir == auth_session.profile_dir, or_(newer.c.created_at > auth_session.created_at, and_(newer.c.created_at == auth_session.created_at, newer.c.id > auth_session.id))))
+        result = await session.execute(update(User1688AuthSession).where(User1688AuthSession.id == auth_session.id, User1688AuthSession.telegram_user_id == auth_session.telegram_user_id, User1688AuthSession.profile_dir == resolve_user_1688_profile_dir(auth_session.telegram_user_id), User1688AuthSession.status.in_(allowed), unexpired, no_newer).values(status=status_value).execution_options(synchronize_session="fetch"))
+        if result.rowcount != 1: return None
+    else:
+        auth_session.status = status_value
     if used_at is not _UNSET:
         auth_session.used_at = used_at  # type: ignore[assignment]
     elif status_value == User1688AuthSessionStatus.WAITING_FOR_LOGIN.value and auth_session.used_at is None:

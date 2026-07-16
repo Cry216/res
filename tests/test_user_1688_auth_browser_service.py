@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -1120,7 +1121,7 @@ def test_stale_runtime_failure_cannot_overwrite_revoked_session(monkeypatch, tmp
         consumed_new = await consume_user_1688_auth_session_token(new.raw_token)
         assert consumed_new.session is not None
 
-        await session_module.mark_auth_session_failed(
+        transition = await session_module.mark_auth_session_failed(
             consumed_old.session.id,
             error="stale API runtime exited",
         )
@@ -1129,12 +1130,85 @@ def test_stale_runtime_failure_cannot_overwrite_revoked_session(monkeypatch, tmp
             old_record = await db_session.get(User1688AuthSession, consumed_old.session.id)
             user_session = await get_user_1688_session(42, session=db_session)
         assert old_record is not None
+        assert transition.applied is False
         assert old_record.status == User1688AuthSessionStatus.REVOKED.value
         assert old_record.last_error is None
         assert user_session is not None
         assert user_session.auth_status == User1688AuthStatus.WAITING_FOR_LOGIN.value
         assert user_session.last_auth_error is None
         await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_stopping_runtime_object_cannot_write_failed(monkeypatch) -> None:
+    async def run() -> None:
+        broker = User1688AuthBrowserBroker()
+        runtime = broker_module._AuthBrowserRuntime(1, 42, Path("profile"), datetime.now(timezone.utc) + timedelta(minutes=5), stopping=True)
+        broker._runtimes[1] = runtime
+        writes = []
+
+        async def fake_mark(*args, **kwargs):
+            writes.append((args, kwargs))
+
+        monkeypatch.setattr(broker_module, "mark_auth_session_failed", fake_mark)
+        await broker._fail(runtime, "stale runtime")
+        assert writes == []
+
+    asyncio.run(run())
+
+
+def test_registry_runtime_identity_mismatch_cannot_write_connected(monkeypatch) -> None:
+    async def run() -> None:
+        broker = User1688AuthBrowserBroker()
+        registered = broker_module._AuthBrowserRuntime(1, 42, Path("profile"), datetime.now(timezone.utc) + timedelta(minutes=5))
+        stale = broker_module._AuthBrowserRuntime(1, 42, Path("profile"), registered.expires_at)
+        broker._runtimes[1] = registered
+        writes = []
+
+        async def fake_mark(*args, **kwargs):
+            writes.append((args, kwargs))
+
+        monkeypatch.setattr(broker_module, "mark_auth_session_connected", fake_mark)
+        await broker._apply_page_detection(stale, detection=AuthPageDetection("connected", "https://m.1688.com", False, False, "connected"), screenshot_png=None, qr_expired=False, pages_count=1)
+        assert writes == []
+
+    asyncio.run(run())
+
+
+def test_old_session_start_or_restart_does_not_stop_newer_runtime_or_delete_profile(monkeypatch, tmp_path: Path) -> None:
+    async def run() -> None:
+        root = tmp_path / "profiles"
+        profile = root / "client_42"
+        profile.mkdir(parents=True)
+        cookie_marker = profile / "Cookies"
+        cookie_marker.write_text("keep", encoding="utf-8")
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(root))
+        old = SimpleNamespace(id=1, telegram_user_id=42, profile_dir=str(profile), status=User1688AuthSessionStatus.WAITING_FOR_LOGIN.value, expires_at=datetime.now(timezone.utc) + timedelta(minutes=5), last_error=None, is_expired=False)
+        broker = User1688AuthBrowserBroker()
+        newer = broker_module._AuthBrowserRuntime(2, 42, profile, old.expires_at)
+        broker._runtimes[2] = newer
+        stop_calls = []
+        cleanup_calls = []
+
+        async def is_current(auth_session_id, *_args, **_kwargs):
+            return auth_session_id == 2
+
+        async def fake_stop(*args, **kwargs):
+            stop_calls.append((args, kwargs))
+
+        async def fake_cleanup(*args, **kwargs):
+            cleanup_calls.append((args, kwargs))
+
+        monkeypatch.setattr(broker_module, "_auth_session_is_current", is_current)
+        monkeypatch.setattr(broker, "_stop_profile_runtimes", fake_stop)
+        monkeypatch.setattr(broker, "cleanup_profile_runtime", fake_cleanup)
+        assert (await broker.start(old)).status == "stale_runtime"
+        with pytest.raises(AuthBrowserQrRefreshError):
+            await broker.restart_runtime_for_session(old)
+        assert broker._runtimes[2] is newer
+        assert stop_calls == cleanup_calls == []
+        assert cookie_marker.read_text(encoding="utf-8") == "keep"
 
     asyncio.run(run())
 

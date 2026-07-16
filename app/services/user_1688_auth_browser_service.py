@@ -12,8 +12,9 @@ from urllib.parse import urlparse
 
 from app.browser.browser_session import open_persistent_1688_context_for_profile
 from app.db.models import User1688AuthSessionStatus
-from app.db.repositories import resolve_user_1688_profile_dir
+from app.db.repositories import get_latest_user_1688_auth_session, resolve_user_1688_profile_dir
 from app.services.browser_profile_lock import acquire_1688_browser_profile_lock
+import app.services.user_1688_session_service as user_1688_session_service
 from app.services.user_1688_session_service import (
     User1688AuthSessionView,
     mark_auth_session_connected,
@@ -191,6 +192,9 @@ class User1688AuthBrowserBroker:
         profile_dir = _validated_profile_dir(session)
         lifecycle_lock = await self._profile_lifecycle_lock(profile_dir)
         async with lifecycle_lock:
+            now = self._clock(); current = await self._guarded_transition(session, None, now, allow_elapsed=True)
+            if current is None: return AuthBrowserStatusView(auth_session_id=session.id, status="stale_runtime", screenshot_available=False, last_error="auth_session_no_longer_active")
+            session = current
             async with self._lock:
                 self._prune_finished_locked()
                 existing = self._runtimes.get(session.id)
@@ -257,10 +261,7 @@ class User1688AuthBrowserBroker:
                 return status
             return await self.start(session)
         if runtime_status == "connected":
-            await mark_auth_session_connected(
-                session.id,
-                completed_at=getattr(session, "completed_at", None),
-            )
+            await self._guarded_transition(runtime, mark_auth_session_connected, (now := self._clock()), runtime_owned=True, completed_at=now)
             return await self.get_runtime_state(session)
         if page is None:
             return await self.get_runtime_state(session)
@@ -394,20 +395,19 @@ class User1688AuthBrowserBroker:
 
         lifecycle_lock = await self._profile_lifecycle_lock(profile_dir)
         async with lifecycle_lock:
+            now = self._clock(); refreshed = await self._guarded_transition(session, mark_auth_session_waiting_for_login, now, used_at=now)
+            if refreshed is None or not refreshed.applied or refreshed.session is None: raise AuthBrowserQrRefreshError("auth_session_not_restartable", last_error="auth_session_no_longer_active")
             await self._stop_profile_runtimes(profile_dir)
             await self.cleanup_profile_runtime(profile_dir)
             try:
-                refreshed_session = await mark_auth_session_waiting_for_login(
-                    session.id,
-                    used_at=self._clock(),
-                )
+                refreshed_session = refreshed
             except ValueError as exc:
                 raise AuthBrowserQrRefreshError(
                     "auth_session_not_restartable",
                     last_error=str(exc),
                 ) from exc
             async with self._lock:
-                return self._spawn_runtime_locked(refreshed_session, profile_dir)
+                return self._spawn_runtime_locked(refreshed_session.session, profile_dir)
 
     async def refresh_qr_for_session(
         self,
@@ -509,6 +509,14 @@ class User1688AuthBrowserBroker:
         async with self._lock:
             return self._profile_locks.setdefault(key, asyncio.Lock())
 
+    async def _guarded_transition(self, subject: Any, transition: Any, now: datetime, *, runtime_owned: bool = False, allow_elapsed: bool = False, **kwargs: Any) -> Any:
+        auth_session_id = getattr(subject, "auth_session_id", getattr(subject, "id", None))
+        async with self._lock:
+            if runtime_owned and (self._runtimes.get(auth_session_id) is not subject or subject.stopping): return None
+            async with user_1688_session_service.AsyncSessionLocal() as session:
+                if session.info.update({"user_1688_auth_transition_now": now, "user_1688_auth_transition_allow_elapsed": allow_elapsed}) is not None or not await _auth_session_is_current(auth_session_id, subject.telegram_user_id, subject.profile_dir, session=session, now=now, allow_elapsed=allow_elapsed): return None
+                if transition is None: return subject
+                result = await transition(auth_session_id, session=session, **kwargs); await session.commit(); return result
     def _spawn_runtime_locked(
         self,
         session: User1688AuthSessionView,
@@ -612,7 +620,7 @@ class User1688AuthBrowserBroker:
                         if runtime.status == "connected":
                             return
                         if now >= runtime.expires_at:
-                            await mark_auth_session_expired(runtime.auth_session_id, expired_at=now)
+                            if await self._guarded_transition(runtime, mark_auth_session_expired, now, runtime_owned=True, allow_elapsed=True, expired_at=now) is None: return
                             await self._set_runtime(
                                 runtime,
                                 status="failed",
@@ -665,11 +673,8 @@ class User1688AuthBrowserBroker:
         if detection.qr_scanned and qr_scanned_at is None:
             qr_scanned_at = self._clock()
         if detection.status == "connected":
-            connected_session = await mark_auth_session_connected(
-                runtime.auth_session_id,
-                completed_at=self._clock(),
-            )
-            if str(connected_session.status) != User1688AuthSessionStatus.CONNECTED.value:
+            connected_session = await self._guarded_transition(runtime, mark_auth_session_connected, (now := self._clock()), runtime_owned=True, allow_elapsed=True, completed_at=now)
+            if connected_session is None or not connected_session.applied:
                 effective = replace(
                     detection,
                     status="failed",
@@ -708,7 +713,7 @@ class User1688AuthBrowserBroker:
         )
 
     async def _fail(self, runtime: _AuthBrowserRuntime, error: str) -> None:
-        await mark_auth_session_failed(runtime.auth_session_id, error=error, failed_at=self._clock())
+        await self._guarded_transition(runtime, mark_auth_session_failed, (now := self._clock()), runtime_owned=True, error=error, failed_at=now)
         await self._set_runtime(
             runtime,
             status="failed",
@@ -1127,4 +1132,7 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+async def _auth_session_is_current(auth_session_id: int, telegram_user_id: int, profile_dir: str | Path, *, session: Any, now: datetime, allow_elapsed: bool = False) -> bool:
+    latest = await get_latest_user_1688_auth_session(telegram_user_id, session=session)
+    return bool(latest and latest.id == auth_session_id and Path(latest.profile_dir).resolve(strict=False) == Path(profile_dir).resolve(strict=False) and latest.status not in {User1688AuthSessionStatus.REVOKED.value, User1688AuthSessionStatus.EXPIRED.value} and (allow_elapsed or (expires_at := _as_utc(latest.expires_at)) is not None and expires_at > _as_utc(now)))
 user_1688_auth_browser_broker = User1688AuthBrowserBroker()

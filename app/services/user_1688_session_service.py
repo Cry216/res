@@ -71,8 +71,9 @@ class User1688AuthSessionCreateResult:
     session: User1688AuthSessionView
     raw_token: str
     auth_link: str
-
-
+@dataclass(frozen=True, slots=True)
+class User1688AuthSessionTransitionResult:
+    applied: bool; session: User1688AuthSessionView | None = None
 class User1688AuthSessionConsumeStatus(str, Enum):
     VALID = "valid"
     INVALID = "invalid"
@@ -247,7 +248,7 @@ async def mark_auth_session_waiting_for_login(
     *,
     used_at: datetime | None = None,
     session: AsyncSession | None = None,
-) -> User1688AuthSessionView:
+) -> User1688AuthSessionTransitionResult:
     if session is None:
         async with AsyncSessionLocal() as local_session:
             result = await _mark_auth_session_waiting_for_login(
@@ -266,7 +267,7 @@ async def mark_auth_session_connected(
     *,
     completed_at: datetime | None = None,
     session: AsyncSession | None = None,
-) -> User1688AuthSessionView:
+) -> User1688AuthSessionTransitionResult:
     if session is None:
         async with AsyncSessionLocal() as local_session:
             result = await _mark_auth_session_connected(
@@ -285,7 +286,7 @@ async def mark_auth_session_expired(
     *,
     expired_at: datetime | None = None,
     session: AsyncSession | None = None,
-) -> User1688AuthSessionView:
+) -> User1688AuthSessionTransitionResult:
     if session is None:
         async with AsyncSessionLocal() as local_session:
             result = await _mark_auth_session_expired(
@@ -305,7 +306,7 @@ async def mark_auth_session_failed(
     error: str,
     failed_at: datetime | None = None,
     session: AsyncSession | None = None,
-) -> User1688AuthSessionView:
+) -> User1688AuthSessionTransitionResult:
     if session is None:
         async with AsyncSessionLocal() as local_session:
             result = await _mark_auth_session_failed(
@@ -460,9 +461,10 @@ async def _consume_user_1688_auth_session_token(
         auth_session_id=auth_session.id,
         used_at=check_now,
     )
+    if not waiting.applied: return User1688AuthSessionConsumeResult(status=User1688AuthSessionConsumeStatus.ALREADY_USED)
     return User1688AuthSessionConsumeResult(
         status=User1688AuthSessionConsumeStatus.VALID,
-        session=waiting,
+        session=waiting.session,
     )
 
 
@@ -514,13 +516,14 @@ async def _mark_auth_session_waiting_for_login(
     *,
     auth_session_id: int,
     used_at: datetime | None,
-) -> User1688AuthSessionView:
+) -> User1688AuthSessionTransitionResult:
     auth_session = await set_user_1688_auth_session_status(
         auth_session_id=auth_session_id,
         status=User1688AuthSessionStatus.WAITING_FOR_LOGIN,
         used_at=used_at or datetime.now(timezone.utc),
         session=session,
     )
+    if auth_session is None: return User1688AuthSessionTransitionResult(applied=False)
     await set_user_1688_auth_status(
         telegram_user_id=auth_session.telegram_user_id,
         auth_status=User1688AuthStatus.WAITING_FOR_LOGIN,
@@ -528,7 +531,7 @@ async def _mark_auth_session_waiting_for_login(
         last_auth_error=None,
         session=session,
     )
-    return _auth_session_view(auth_session)
+    return User1688AuthSessionTransitionResult(applied=True, session=_auth_session_view(auth_session))
 
 
 async def _mark_auth_session_connected(
@@ -536,7 +539,7 @@ async def _mark_auth_session_connected(
     *,
     auth_session_id: int,
     completed_at: datetime | None,
-) -> User1688AuthSessionView:
+) -> User1688AuthSessionTransitionResult:
     auth_session = await set_user_1688_auth_session_status(
         auth_session_id=auth_session_id,
         status=User1688AuthSessionStatus.CONNECTED,
@@ -544,12 +547,13 @@ async def _mark_auth_session_connected(
         last_error=None,
         session=session,
     )
+    if auth_session is None: return User1688AuthSessionTransitionResult(applied=False)
     await mark_user_1688_connected(
         telegram_user_id=auth_session.telegram_user_id,
         connected_at=auth_session.completed_at,
         session=session,
     )
-    return _auth_session_view(auth_session)
+    return User1688AuthSessionTransitionResult(applied=True, session=_auth_session_view(auth_session))
 
 
 async def _mark_auth_session_expired(
@@ -557,13 +561,14 @@ async def _mark_auth_session_expired(
     *,
     auth_session_id: int,
     expired_at: datetime | None = None,
-) -> User1688AuthSessionView:
+) -> User1688AuthSessionTransitionResult:
     auth_session = await set_user_1688_auth_session_status(
         auth_session_id=auth_session_id,
         status=User1688AuthSessionStatus.EXPIRED,
         last_error="auth_session_expired",
         session=session,
     )
+    if auth_session is None: return User1688AuthSessionTransitionResult(applied=False)
     await set_user_1688_auth_status(
         telegram_user_id=auth_session.telegram_user_id,
         auth_status=User1688AuthStatus.EXPIRED,
@@ -571,7 +576,7 @@ async def _mark_auth_session_expired(
         last_auth_error="auth_session_expired",
         session=session,
     )
-    return _auth_session_view(auth_session)
+    return User1688AuthSessionTransitionResult(applied=True, session=_auth_session_view(auth_session))
 
 
 async def _mark_auth_session_failed(
@@ -580,7 +585,7 @@ async def _mark_auth_session_failed(
     auth_session_id: int,
     error: str,
     failed_at: datetime | None,
-) -> User1688AuthSessionView:
+) -> User1688AuthSessionTransitionResult:
     failure_time = failed_at or datetime.now(timezone.utc)
     auth_session = await set_user_1688_auth_session_status(
         auth_session_id=auth_session_id,
@@ -588,13 +593,14 @@ async def _mark_auth_session_failed(
         last_error=str(error or "auth_browser_failed"),
         session=session,
     )
+    if auth_session is None: return User1688AuthSessionTransitionResult(applied=False)
     await mark_user_1688_failed(
         telegram_user_id=auth_session.telegram_user_id,
         error=str(error or "auth_browser_failed"),
         failed_at=failure_time,
         session=session,
     )
-    return _auth_session_view(auth_session)
+    return User1688AuthSessionTransitionResult(applied=True, session=_auth_session_view(auth_session))
 
 
 def _session_view(

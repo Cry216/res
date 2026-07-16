@@ -759,6 +759,105 @@ def test_user_1688_auth_session_raw_lookup_preserves_all_states(tmp_path) -> Non
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    "transition_name",
+    ["waiting_for_login", "connected", "expired", "failed"],
+)
+def test_superseded_auth_session_transition_is_skipped_without_user_status_write(
+    transition_name, tmp_path, monkeypatch
+) -> None:
+    async def run() -> None:
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(tmp_path / "profiles"))
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/guard_{transition_name}.db")
+        Session = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        now = datetime.now(timezone.utc)
+        async with Session() as session:
+            await set_user_1688_auth_status(telegram_user_id=42, auth_status=User1688AuthStatus.WAITING_FOR_LOGIN, session=session)
+            old = await create_user_1688_auth_session(42, now=now, session=session)
+            await create_user_1688_auth_session(42, now=now + timedelta(seconds=1), session=session)
+            transition = getattr(user_1688_session_module, f"mark_auth_session_{transition_name}")
+            kwargs = {"error": "stale runtime"} if transition_name == "failed" else {}
+            result = await transition(old.session.id, session=session, **kwargs)
+            old_record = await session.get(User1688AuthSession, old.session.id)
+            user_record = await get_user_1688_session(42, session=session)
+        assert result.applied is False
+        assert old_record.status == User1688AuthSessionStatus.CREATED.value
+        assert user_record.auth_status == User1688AuthStatus.WAITING_FOR_LOGIN.value
+        assert user_record.last_auth_error is None
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_latest_auth_session_transitions_normally(tmp_path, monkeypatch) -> None:
+    async def run() -> None:
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(tmp_path / "profiles"))
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/guard_latest.db")
+        Session = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with Session() as session:
+            created = await create_user_1688_auth_session(42, session=session)
+            waiting = await user_1688_session_module.mark_auth_session_waiting_for_login(created.session.id, session=session)
+            connected = await user_1688_session_module.mark_auth_session_connected(created.session.id, session=session)
+            user_record = await get_user_1688_session(42, session=session)
+        assert waiting.applied and waiting.session.status == User1688AuthSessionStatus.WAITING_FOR_LOGIN.value
+        assert connected.applied and connected.session.status == User1688AuthSessionStatus.CONNECTED.value
+        assert user_record.auth_status == User1688AuthStatus.CONNECTED.value
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_conditional_transition_rejects_newer_session_committed_after_stale_read(tmp_path, monkeypatch) -> None:
+    async def run() -> None:
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(tmp_path / "profiles"))
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/guard_race.db")
+        Session = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        now = datetime.now(timezone.utc)
+        async with Session() as writer:
+            old = await create_user_1688_auth_session(42, now=now, session=writer)
+            await writer.commit()
+        async with Session() as stale_reader:
+            await stale_reader.get(User1688AuthSession, old.session.id)
+            async with Session() as writer:
+                await create_user_1688_auth_session(42, now=now + timedelta(seconds=1), session=writer)
+                await writer.commit()
+            result = await user_1688_session_module.mark_auth_session_waiting_for_login(old.session.id, session=stale_reader)
+            old_record = await stale_reader.get(User1688AuthSession, old.session.id)
+        assert result.applied is False
+        assert old_record.status == User1688AuthSessionStatus.CREATED.value
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_missing_auth_session_transition_is_skipped_without_other_writes(tmp_path, monkeypatch) -> None:
+    async def run() -> None:
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(tmp_path / "profiles"))
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/guard_missing.db")
+        Session = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with Session() as session:
+            await set_user_1688_auth_status(telegram_user_id=42, auth_status=User1688AuthStatus.WAITING_FOR_LOGIN, session=session)
+            existing = await create_user_1688_auth_session(42, session=session)
+            result = await user_1688_session_module.mark_auth_session_failed(999999, error="missing runtime", session=session)
+            existing_record = await session.get(User1688AuthSession, existing.session.id)
+            user_record = await get_user_1688_session(42, session=session)
+        assert result.applied is False and result.session is None
+        assert existing_record.status == User1688AuthSessionStatus.CREATED.value
+        assert user_record.auth_status == User1688AuthStatus.WAITING_FOR_LOGIN.value
+        assert user_record.last_auth_error is None
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
 def test_user_1688_auth_sessions_bind_to_distinct_users_and_profiles(tmp_path, monkeypatch) -> None:
     async def run() -> None:
         profile_root = tmp_path / "browser_profiles_commercial"
