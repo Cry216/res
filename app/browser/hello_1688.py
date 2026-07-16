@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 from app.core import config as settings
 from app.core.config import ROOT_DIR
 from app.db.repositories import get_latest_supplier_chat, update_supplier_chat_status
+from app.services.browser_profile_lock import acquire_1688_browser_profile_lock
 
 try:
     import undetected_chromedriver as uc
@@ -645,15 +646,50 @@ async def send_1688_message_with_uc(
     allow_unverified_chat_send: bool | None = None,
 ) -> Hello1688Result:
     profile_path = str(_browser_profile_dir(user_id))
-    if allow_unverified_chat_send is None:
-        return await asyncio.to_thread(_sync_run_hello_1688, url, profile_path, message_text)
-    return await asyncio.to_thread(
-        _sync_run_hello_1688,
-        url,
-        profile_path,
-        message_text,
-        allow_unverified_chat_send,
+    lease = await acquire_1688_browser_profile_lock(
+        telegram_user_id=user_id,
+        wait_seconds=0,
     )
+    if not lease.acquired:
+        logger.info("first_contact_browser_profile_busy user_id=%s profile=%s", user_id, profile_path)
+        return Hello1688Result(
+            success=False,
+            error="browser_profile_busy",
+            browser_start_reason="profile_already_open",
+            user_data_dir=profile_path,
+            browser_profile_busy=True,
+            final_result="browser_profile_busy",
+        )
+
+    try:
+        args = (url, profile_path, message_text)
+        if allow_unverified_chat_send is not None:
+            args += (allow_unverified_chat_send,)
+        worker = asyncio.create_task(asyncio.to_thread(_sync_run_hello_1688, *args))
+        return await _await_first_contact_browser_worker(worker)
+    finally:
+        lease.release()
+
+
+async def _await_first_contact_browser_worker(
+    worker: asyncio.Task[Hello1688Result],
+) -> Hello1688Result:
+    cancelled = False
+    while True:
+        try:
+            result = await asyncio.shield(worker)
+            break
+        except asyncio.CancelledError:
+            if worker.done():
+                raise
+            cancelled = True
+        except BaseException:
+            if cancelled:
+                raise asyncio.CancelledError
+            raise
+    if cancelled:
+        raise asyncio.CancelledError
+    return result
 
 
 async def send_saved_1688_chat_message_with_uc(
