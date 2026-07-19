@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 from dataclasses import dataclass, field, replace
@@ -33,6 +34,8 @@ AuthBrowserPublicStatus = Literal[
     "browser_starting",
     "waiting_for_scan",
     "waiting_for_phone_confirm",
+    "security_verification_required",
+    "email_verification_required",
     "connected",
     "login_required",
     "stale_runtime",
@@ -94,6 +97,54 @@ _AUTH_SUCCESS_TEXT_MARKERS = (
     "\u767b\u5f55\u6210\u529f",
     "\u6b22\u8fce\u60a8",
 )
+_SECURITY_CHALLENGE_TEXT_MARKERS = (
+    ("login_verification_operation", "\u5373\u5c06\u8fdb\u884c\u767b\u5f55\u9a8c\u8bc1\u64cd\u4f5c"),
+    ("security_product_check", "\u6b63\u5728\u68c0\u6d4b\u4f60\u7684\u5b89\u5168\u4ea7\u54c1"),
+    ("identity_confirmation", "\u4e3a\u786e\u8ba4\u662f\u4f60\u672c\u4eba\u64cd\u4f5c\uff0c\u8bf7\u5b8c\u6210\u4ee5\u4e0b\u9a8c\u8bc1"),
+)
+_EMAIL_CHALLENGE_TEXT_MARKERS = (
+    ("email_verification", "\u90ae\u7bb1\u9a8c\u8bc1\u7801\u9a8c\u8bc1"),
+    ("request_code", "\u70b9\u51fb\u514d\u8d39\u83b7\u53d6"),
+    ("six_digit_code", "6\u4f4d\u6570\u5b57"),
+)
+_SECURITY_CHALLENGE_TITLE_MARKERS = (
+    ("title_security_verification", "\u767b\u5f55\u9a8c\u8bc1"),
+    ("title_security_check", "\u5b89\u5168\u9a8c\u8bc1"),
+)
+_EMAIL_CHALLENGE_TITLE_MARKERS = (
+    ("title_email_verification", "\u90ae\u7bb1\u9a8c\u8bc1"),
+)
+_SECURITY_CHALLENGE_URL_MARKERS = (
+    "security",
+    "verification",
+    "challenge",
+    "risk",
+    "safe",
+    "login_check",
+    "account_check",
+)
+_SECURITY_CHALLENGE_DOM_SELECTORS = (
+    ("security_form", 'form[action*="verify" i], form[action*="security" i]'),
+    ("security_frame", 'iframe[src*="verify" i], iframe[src*="security" i]'),
+)
+_EMAIL_CHALLENGE_DOM_SELECTORS = (
+    ("email_field", 'input[type="email"], input[name*="email" i]'),
+    ("otp_field", 'input[autocomplete="one-time-code"], input[maxlength="6"], input[name*="code" i], input[id*="code" i]'),
+    ("request_code_control", 'button:has-text("\u70b9\u51fb\u514d\u8d39\u83b7\u53d6"), [role="button"]:has-text("\u70b9\u51fb\u514d\u8d39\u83b7\u53d6")'),
+)
+_SECURITY_CHALLENGE_STATUSES = {
+    "security_verification_required",
+    "email_verification_required",
+}
+_EMAIL_VALUE_PATTERN = re.compile(
+    r"(?i)(?<![\w.+-])[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}(?![\w.-])"
+)
+_SIX_DIGIT_VALUE_PATTERN = re.compile(r"(?<!\d)\d{6}(?!\d)")
+_SECRET_ASSIGNMENT_PATTERN = re.compile(
+    r"(?i)\b(token|otp|code|cookie|session|auth)\b\s*[:=]\s*[^\s,;]+"
+)
+
+
 @dataclass(frozen=True, slots=True)
 class AuthPageDetection:
     status: AuthBrowserPublicStatus
@@ -102,6 +153,10 @@ class AuthPageDetection:
     phone_confirmation_pending: bool
     reason: str
     qr_state_text: str | None = None
+    security_challenge_detected: bool = False
+    email_challenge_detected: bool = False
+    challenge_evidence: tuple[str, ...] = ()
+    page_title: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +174,8 @@ class AuthBrowserStatusView:
     login_detection_reason: str | None = None
     pages_count: int = 0
     qr_state_text: str | None = None
+    security_challenge_detected: bool = False
+    email_challenge_detected: bool = False
 
     @property
     def error(self) -> str | None:
@@ -147,6 +204,7 @@ class _AuthBrowserRuntime:
     telegram_user_id: int
     profile_dir: Path
     expires_at: datetime
+    auth_public_id: str = "unknown"
     status: AuthBrowserPublicStatus = "waiting"
     screenshot_png: bytes | None = None
     qr_expired: bool = False
@@ -165,6 +223,8 @@ class _AuthBrowserRuntime:
     qr_scanned_at: datetime | None = None
     phone_confirm_attempted_at: datetime | None = None
     cold_verification_requested: bool = False
+    security_challenge_detected: bool = False
+    email_challenge_detected: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,11 +308,23 @@ class User1688AuthBrowserBroker:
             runtime = self._runtimes.get(session.id)
             if runtime is None:
                 runtime_status = None
+                runtime_active = False
+                page = None
+                cold_verification_requested = False
             else:
                 runtime_status = runtime.status
                 runtime_active = _runtime_is_active(runtime)
                 page = runtime.page
                 cold_verification_requested = runtime.cold_verification_requested
+
+        _log_auth_event(
+            "manual_check_requested",
+            runtime=runtime,
+            session=session,
+            runtime_active=runtime_active,
+            runtime_status=runtime_status,
+            cold_verification_requested=cold_verification_requested,
+        )
 
         if runtime is None or (not runtime_active and runtime_status not in {"connected", "failed"}):
             if str(session.status) == User1688AuthSessionStatus.CONNECTED.value:
@@ -286,6 +358,7 @@ class User1688AuthBrowserBroker:
                 auth_flow_started=True,
                 qr_scanned_seen=runtime.qr_scanned_seen,
             )
+            await _log_auth_inspection(runtime, "manual_check_warm_inspection", inspection)
             if inspection.detection.status == "connected" and inspection.page is not page:
                 await self._set_runtime_page(runtime, inspection.page)
             authenticated_candidate = await self._apply_page_detection(
@@ -295,7 +368,11 @@ class User1688AuthBrowserBroker:
                 qr_expired=inspection.qr_expired,
                 pages_count=inspection.pages_count,
             )
-            if not authenticated_candidate and runtime.qr_scanned_seen:
+            if (
+                not authenticated_candidate
+                and runtime.qr_scanned_seen
+                and inspection.detection.status not in _SECURITY_CHALLENGE_STATUSES
+            ):
                 await self._verify_post_confirm_login(runtime, inspection.page)
         return await self.get_runtime_state(session)
 
@@ -318,6 +395,12 @@ class User1688AuthBrowserBroker:
                 auth_flow_started=True,
                 qr_scanned_seen=True,
             )
+            await _log_auth_inspection(
+                runtime,
+                "post_confirm_probe",
+                inspection,
+                attempt=attempt + 1,
+            )
             if inspection.detection.status == "connected" and inspection.page is not probe_page:
                 await self._set_runtime_page(runtime, inspection.page)
             authenticated_candidate = await self._apply_page_detection(
@@ -328,6 +411,8 @@ class User1688AuthBrowserBroker:
                 pages_count=inspection.pages_count,
             )
             if authenticated_candidate:
+                return
+            if inspection.detection.status in _SECURITY_CHALLENGE_STATUSES:
                 return
 
             if not navigated and _is_login_page(inspection.page):
@@ -356,6 +441,12 @@ class User1688AuthBrowserBroker:
             status="waiting_for_phone_confirm",
             qr_scanned=True,
             login_detection_reason=final_reason,
+        )
+        _log_auth_event(
+            "cold_verification_skipped",
+            runtime=runtime,
+            reason=final_reason,
+            warm_status="waiting_for_phone_confirm",
         )
 
     async def get_status(self, session: User1688AuthSessionView) -> AuthBrowserStatusView:
@@ -402,6 +493,19 @@ class User1688AuthBrowserBroker:
                 status=_status_from_db_session(session),
                 last_error=session.last_error,
             )
+
+        async with self._lock:
+            active_runtime = self._runtimes.get(session.id)
+            if (
+                active_runtime is not None
+                and _runtime_is_active(active_runtime)
+                and active_runtime.status in _SECURITY_CHALLENGE_STATUSES
+            ):
+                raise AuthBrowserQrRefreshError(
+                    "security_verification_in_progress",
+                    status=active_runtime.status,
+                    last_error="security_verification_in_progress",
+                )
 
         lifecycle_lock = await self._profile_lifecycle_lock(profile_dir)
         async with lifecycle_lock:
@@ -458,6 +562,12 @@ class User1688AuthBrowserBroker:
                     status=runtime.status,
                     last_error=runtime.error,
                     recoverable=runtime.status == "failed",
+                )
+            if runtime.status in _SECURITY_CHALLENGE_STATUSES:
+                raise AuthBrowserQrRefreshError(
+                    "security_verification_in_progress",
+                    status=runtime.status,
+                    last_error="security_verification_in_progress",
                 )
             page = runtime.page
             if page is None:
@@ -538,6 +648,7 @@ class User1688AuthBrowserBroker:
             telegram_user_id=session.telegram_user_id,
             profile_dir=profile_dir,
             expires_at=_as_utc(session.expires_at) or self._clock(),
+            auth_public_id=_mask_auth_public_id(getattr(session, "public_id", None)),
             status=status,
             error=session.last_error,
         )
@@ -626,6 +737,15 @@ class User1688AuthBrowserBroker:
                                 auth_flow_started=True,
                                 qr_scanned_seen=runtime.qr_scanned_seen,
                             )
+                            if (
+                                inspection.detection.status == "connected"
+                                or inspection.detection.reason != runtime.login_detection_reason
+                            ):
+                                await _log_auth_inspection(
+                                    runtime,
+                                    "automatic_warm_inspection",
+                                    inspection,
+                                )
                             if inspection.detection.status == "connected" and inspection.page is not page:
                                 await self._set_runtime_page(runtime, inspection.page)
                             authenticated_candidate = await self._apply_page_detection(
@@ -652,6 +772,7 @@ class User1688AuthBrowserBroker:
                 finally:
                     async with runtime.page_lock:
                         await self._set_runtime_page(runtime, None)
+            _log_auth_shutdown(runtime, "warm_browser_shutdown", primary_shutdown_result)
             if not primary_shutdown_result.success:
                 await self._fail(runtime, "auth_primary_shutdown_failed")
                 return
@@ -684,6 +805,11 @@ class User1688AuthBrowserBroker:
         shutdown_result = BrowserContextShutdownResult()
         inspection: _AuthPageInspection | None = None
         stage = "startup"
+        _log_auth_event(
+            "cold_verification_started",
+            runtime=runtime,
+            reason="strong_warm_authentication_evidence",
+        )
         try:
             async with open_persistent_1688_context_for_profile(
                 runtime.profile_dir,
@@ -698,6 +824,11 @@ class User1688AuthBrowserBroker:
                     page,
                     auth_flow_started=True,
                     qr_scanned_seen=runtime.qr_scanned_seen,
+                )
+                await _log_auth_inspection(
+                    runtime,
+                    "cold_verification_inspection",
+                    inspection,
                 )
                 await self._set_runtime(
                     runtime,
@@ -715,6 +846,13 @@ class User1688AuthBrowserBroker:
         except asyncio.CancelledError:
             raise
         except Exception:
+            _log_auth_shutdown(runtime, "cold_browser_shutdown", shutdown_result)
+            _log_auth_event(
+                "cold_verification_result",
+                runtime=runtime,
+                outcome="error",
+                stage=stage,
+            )
             logger.warning(
                 "user_1688_auth_cold_verification_failed auth_session_id=%s stage=%s",
                 runtime.auth_session_id,
@@ -729,6 +867,7 @@ class User1688AuthBrowserBroker:
             )
             return
 
+        _log_auth_shutdown(runtime, "cold_browser_shutdown", shutdown_result)
         if not shutdown_result.success:
             await self._fail(runtime, "auth_verification_shutdown_failed")
             return
@@ -769,6 +908,13 @@ class User1688AuthBrowserBroker:
                 ),
                 cold_verification_requested=False,
             )
+            _log_auth_event(
+                "cold_verification_result",
+                runtime=runtime,
+                outcome="not_connected",
+                cold_status=detection.status,
+                reason=runtime.login_detection_reason,
+            )
             return
 
         now = _as_utc(self._clock()) or _utc_now()
@@ -778,6 +924,11 @@ class User1688AuthBrowserBroker:
             now,
             runtime_owned=True,
             completed_at=now,
+        )
+        _log_auth_event(
+            "guarded_connected_transition",
+            runtime=runtime,
+            applied=bool(connected_session and connected_session.applied),
         )
         if connected_session is None or not connected_session.applied:
             await self._set_runtime(
@@ -799,6 +950,15 @@ class User1688AuthBrowserBroker:
         runtime.pages_count = inspection.pages_count
         runtime.qr_state_text = detection.qr_state_text
         runtime.cold_verification_requested = False
+        runtime.security_challenge_detected = False
+        runtime.email_challenge_detected = False
+        _log_auth_event(
+            "cold_verification_result",
+            runtime=runtime,
+            outcome="connected",
+            cold_status=detection.status,
+            reason=runtime.login_detection_reason,
+        )
 
     async def _apply_page_detection(
         self,
@@ -810,15 +970,52 @@ class User1688AuthBrowserBroker:
         pages_count: int,
     ) -> bool:
         effective = detection
+        challenge_was_active = (
+            runtime.status in _SECURITY_CHALLENGE_STATUSES
+            or runtime.security_challenge_detected
+        )
         qr_scanned_seen = runtime.qr_scanned_seen or detection.qr_scanned
         qr_scanned_at = runtime.qr_scanned_at
         if detection.qr_scanned and qr_scanned_at is None:
             qr_scanned_at = self._clock()
         if detection.status == "connected":
+            _log_auth_event(
+                "warm_authentication_evidence_accepted",
+                runtime=runtime,
+                current_url=detection.current_url,
+                reason=detection.reason,
+                strong_positive_markers=(detection.reason,),
+                negative_markers=(),
+                cold_verification_requested=True,
+            )
             effective = replace(
                 detection,
                 status="waiting",
                 reason="cold_verification_pending",
+            )
+        elif detection.status in _SECURITY_CHALLENGE_STATUSES:
+            _log_auth_event(
+                "warm_authentication_evidence_rejected",
+                runtime=runtime,
+                current_url=detection.current_url,
+                reason=detection.reason,
+                security_challenge_detected=detection.security_challenge_detected,
+                email_challenge_detected=detection.email_challenge_detected,
+                challenge_evidence=detection.challenge_evidence,
+                cold_verification_requested=False,
+            )
+        elif challenge_was_active and detection.status == "waiting_for_scan":
+            qr_scanned_seen = False
+            qr_scanned_at = None
+            effective = replace(
+                detection,
+                qr_scanned=False,
+                phone_confirmation_pending=False,
+                reason=(
+                    "security_challenge_timed_out_qr_expired"
+                    if qr_expired
+                    else "security_challenge_timed_out_returned_to_qr"
+                ),
             )
         elif qr_scanned_seen and detection.status in {"waiting_for_scan", "login_required"}:
             effective = replace(
@@ -850,6 +1047,13 @@ class User1688AuthBrowserBroker:
             login_detection_reason=effective.reason,
             pages_count=pages_count,
             qr_state_text=effective.qr_state_text if effective.qr_state_text is not None else ...,
+            security_challenge_detected=effective.security_challenge_detected,
+            email_challenge_detected=effective.email_challenge_detected,
+            phone_confirm_attempted_at=(
+                None
+                if challenge_was_active and detection.status == "waiting_for_scan"
+                else ...
+            ),
             cold_verification_requested=True if detection.status == "connected" else None,
         )
         return detection.status == "connected"
@@ -878,6 +1082,8 @@ class User1688AuthBrowserBroker:
         login_detection_reason: str | None | object = ...,
         pages_count: int | None = None,
         qr_state_text: str | None | object = ...,
+        security_challenge_detected: bool | None = None,
+        email_challenge_detected: bool | None = None,
         qr_scanned_seen: bool | None = None,
         qr_scanned_at: datetime | None | object = ...,
         phone_confirm_attempted_at: datetime | None | object = ...,
@@ -904,6 +1110,10 @@ class User1688AuthBrowserBroker:
                 runtime.pages_count = max(0, int(pages_count))
             if qr_state_text is not ...:
                 runtime.qr_state_text = qr_state_text  # type: ignore[assignment]
+            if security_challenge_detected is not None:
+                runtime.security_challenge_detected = bool(security_challenge_detected)
+            if email_challenge_detected is not None:
+                runtime.email_challenge_detected = bool(email_challenge_detected)
             if qr_scanned_seen is not None:
                 runtime.qr_scanned_seen = bool(qr_scanned_seen)
             if qr_scanned_at is not ...:
@@ -941,11 +1151,74 @@ async def inspect_1688_auth_page(
 ) -> AuthPageDetection:
     raw_current_url = str(getattr(page, "url", "") or "")
     parsed = urlparse(raw_current_url)
-    current_url = parsed._replace(params="", query="", fragment="").geturl()
+    current_url = _sanitize_auth_url(raw_current_url)
     host = (parsed.hostname or "").casefold()
     path = (parsed.path or "").casefold()
     body_text = await _safe_body_text(page)
     compact_body = re.sub(r"\s+", "", body_text).casefold()
+    page_title = await _safe_page_title(page)
+    compact_title = re.sub(r"\s+", "", page_title or "").casefold()
+    security_dom_evidence, email_dom_evidence = await _challenge_dom_evidence(page)
+    security_text_evidence = tuple(
+        f"text_{key}"
+        for key, marker in _SECURITY_CHALLENGE_TEXT_MARKERS
+        if marker in compact_body
+    )
+    email_text_evidence = tuple(
+        f"text_{key}"
+        for key, marker in _EMAIL_CHALLENGE_TEXT_MARKERS
+        if marker in compact_body
+    )
+    security_title_evidence = tuple(
+        key
+        for key, marker in _SECURITY_CHALLENGE_TITLE_MARKERS
+        if marker in compact_title
+    )
+    email_title_evidence = tuple(
+        key
+        for key, marker in _EMAIL_CHALLENGE_TITLE_MARKERS
+        if marker in compact_title
+    )
+    url_target = f"{host}{path}"
+    security_url_evidence = tuple(
+        f"url_{marker}"
+        for marker in _SECURITY_CHALLENGE_URL_MARKERS
+        if marker in url_target
+    )
+    if host in {"passport.taobao.com", "aq.taobao.com", "sec.taobao.com"}:
+        security_url_evidence = (*security_url_evidence, "url_security_host")
+    email_text_keys = set(email_text_evidence)
+    email_text_detected = (
+        "text_email_verification" in email_text_keys
+        or {
+            "text_request_code",
+            "text_six_digit_code",
+        }.issubset(email_text_keys)
+    )
+    email_challenge_detected = bool(
+        email_text_detected
+        or email_title_evidence
+        or (email_dom_evidence and (security_text_evidence or security_url_evidence))
+    )
+    security_challenge_detected = bool(
+        email_challenge_detected
+        or security_text_evidence
+        or security_title_evidence
+        or (security_url_evidence and (security_dom_evidence or email_dom_evidence))
+    )
+    challenge_evidence = tuple(
+        dict.fromkeys(
+            (
+                *security_text_evidence,
+                *email_text_evidence,
+                *security_title_evidence,
+                *email_title_evidence,
+                *security_url_evidence,
+                *security_dom_evidence,
+                *email_dom_evidence,
+            )
+        )
+    )
 
     login_ui_visible = any(marker in compact_body for marker in _LOGIN_UI_MARKERS)
     login_required_ui_visible = any(
@@ -960,6 +1233,29 @@ async def inspect_1688_auth_page(
         marker in compact_body for marker in _QR_SCANNED_SUCCESS_MARKERS
     )
     qr_expired = any(marker in compact_body for marker in _QR_EXPIRED_MARKERS)
+
+    if security_challenge_detected:
+        return AuthPageDetection(
+            status=(
+                "email_verification_required"
+                if email_challenge_detected
+                else "security_verification_required"
+            ),
+            current_url=current_url,
+            qr_scanned=bool(qr_scanned_seen or qr_scanned),
+            phone_confirmation_pending=False,
+            reason=(
+                "email_verification_required"
+                if email_challenge_detected
+                else "security_verification_required"
+            ),
+            qr_state_text=qr_state_text,
+            security_challenge_detected=True,
+            email_challenge_detected=email_challenge_detected,
+            challenge_evidence=challenge_evidence,
+            page_title=page_title,
+        )
+
     cookies = await _safe_cookies(page)
     cookie_names = {
         str(cookie.get("name") or "").casefold()
@@ -1060,12 +1356,16 @@ async def _inspect_auth_context_pages(
     best_negative: tuple[Any, AuthPageDetection] | None = None
     best_negative_priority = 0
     priorities = {
+        "email_verification_required": 7,
+        "security_verification_required": 6,
         "connected": 5,
         "waiting_for_phone_confirm": 4,
         "waiting_for_scan": 3,
         "login_required": 2,
     }
     negative_priorities = {
+        "email_verification_required": 7,
+        "security_verification_required": 6,
         "qr_expired": 4,
         "qr_scanned_waiting_phone_confirmation": 3,
         "login_form_visible": 2,
@@ -1165,6 +1465,120 @@ def _runtime_view(runtime: _AuthBrowserRuntime) -> AuthBrowserStatusView:
         login_detection_reason=runtime.login_detection_reason,
         pages_count=runtime.pages_count,
         qr_state_text=runtime.qr_state_text,
+        security_challenge_detected=runtime.security_challenge_detected,
+        email_challenge_detected=runtime.email_challenge_detected,
+    )
+
+
+def _mask_auth_public_id(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return "unknown"
+    if len(text) <= 6:
+        return f"{text[:2]}..."
+    return f"{text[:4]}...{text[-2:]}"
+
+
+def _log_auth_event(
+    event: str,
+    *,
+    runtime: _AuthBrowserRuntime | None = None,
+    session: Any | None = None,
+    **fields: Any,
+) -> None:
+    runtime_public_id = getattr(runtime, "auth_public_id", "unknown")
+    auth_public_id = (
+        runtime_public_id
+        if runtime_public_id != "unknown"
+        else _mask_auth_public_id(getattr(session, "public_id", None))
+    )
+    auth_session_id = getattr(
+        runtime,
+        "auth_session_id",
+        getattr(session, "id", None),
+    )
+    payload: dict[str, Any] = {
+        "event": str(event),
+        "auth_public_id": auth_public_id,
+        "auth_session_id": auth_session_id,
+    }
+    payload.update(
+        {
+            str(key): _safe_log_value(str(key), value)
+            for key, value in fields.items()
+        }
+    )
+    logger.info(
+        "user_1688_auth_event %s",
+        json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")),
+    )
+
+
+async def _log_auth_inspection(
+    runtime: _AuthBrowserRuntime,
+    event: str,
+    inspection: _AuthPageInspection,
+    **fields: Any,
+) -> None:
+    detection = inspection.detection
+    _log_auth_event(
+        event,
+        runtime=runtime,
+        current_url=detection.current_url,
+        page_title=detection.page_title or await _safe_page_title(inspection.page),
+        detected_auth_state=detection.status,
+        detected_qr_state=detection.qr_state_text,
+        phone_confirmation_markers_found=(
+            (detection.qr_state_text,)
+            if detection.phone_confirmation_pending and detection.qr_state_text
+            else ()
+        ),
+        strong_positive_markers=(
+            (detection.reason,) if detection.status == "connected" else ()
+        ),
+        negative_markers=(
+            () if detection.status == "connected" else (detection.reason,)
+        ),
+        security_challenge_detected=detection.security_challenge_detected,
+        email_challenge_detected=detection.email_challenge_detected,
+        security_challenge_evidence=(
+            detection.challenge_evidence
+            if detection.security_challenge_detected
+            else ()
+        ),
+        email_challenge_evidence=(
+            detection.challenge_evidence
+            if detection.email_challenge_detected
+            else ()
+        ),
+        warm_status=detection.status,
+        warm_reason=detection.reason,
+        pages_count=inspection.pages_count,
+        **fields,
+    )
+
+
+def _log_auth_shutdown(
+    runtime: _AuthBrowserRuntime,
+    event: str,
+    result: BrowserContextShutdownResult,
+) -> None:
+    _log_auth_event(
+        event,
+        runtime=runtime,
+        success=result.success,
+        context_closed=result.context_closed,
+        playwright_stopped=result.playwright_stopped,
+        context_close_error_type=(
+            type(result.context_close_error).__name__
+            if result.context_close_error is not None
+            else None
+        ),
+        playwright_stop_error_type=(
+            type(result.playwright_stop_error).__name__
+            if result.playwright_stop_error is not None
+            else None
+        ),
     )
 
 
@@ -1246,6 +1660,80 @@ async def _safe_body_text(page: Any) -> str:
         return str(await page.locator("body").inner_text(timeout=3_000) or "")
     except Exception:
         return ""
+
+
+async def _challenge_dom_evidence(page: Any) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    async def visible_evidence(
+        selectors: tuple[tuple[str, str], ...],
+    ) -> tuple[str, ...]:
+        found: list[str] = []
+        for key, selector in selectors:
+            try:
+                locator = page.locator(selector)
+                first = getattr(locator, "first", locator)
+                if await first.is_visible(timeout=500):
+                    found.append(f"dom_{key}")
+            except Exception:
+                continue
+        return tuple(found)
+
+    return (
+        await visible_evidence(_SECURITY_CHALLENGE_DOM_SELECTORS),
+        await visible_evidence(_EMAIL_CHALLENGE_DOM_SELECTORS),
+    )
+
+
+def _mask_sensitive_text(value: Any) -> str:
+    text = str(value or "")
+    text = _EMAIL_VALUE_PATTERN.sub("[email-redacted]", text)
+    text = _SIX_DIGIT_VALUE_PATTERN.sub("[otp-redacted]", text)
+    return _SECRET_ASSIGNMENT_PATTERN.sub(lambda match: f"{match.group(1)}=[redacted]", text)
+
+
+def _sanitize_auth_url(value: Any) -> str:
+    raw_url = str(value or "").strip()
+    if not raw_url:
+        return ""
+    parsed = urlparse(raw_url)
+    hostname = parsed.hostname or ""
+    safe_netloc = hostname
+    try:
+        if parsed.port is not None:
+            safe_netloc = f"{hostname}:{parsed.port}"
+    except ValueError:
+        pass
+    return parsed._replace(
+        netloc=safe_netloc,
+        path=_mask_sensitive_text(parsed.path),
+        params="",
+        query="",
+        fragment="",
+    ).geturl()
+
+
+def _safe_log_value(key: str, value: Any) -> Any:
+    if isinstance(value, (list, tuple, set)):
+        return [_safe_log_value(key, item) for item in value]
+    if isinstance(value, dict):
+        return {str(item_key): _safe_log_value(str(item_key), item) for item_key, item in value.items()}
+    if isinstance(value, str):
+        return _sanitize_auth_url(value) if key == "current_url" else _mask_sensitive_text(value)
+    return value
+
+
+async def _safe_page_title(page: Any) -> str | None:
+    title_method = getattr(page, "title", None)
+    if not callable(title_method):
+        return None
+    try:
+        title = re.sub(
+            r"\s+",
+            " ",
+            _mask_sensitive_text(await title_method() or ""),
+        ).strip()
+    except Exception:
+        return None
+    return title[:160] or None
 
 
 async def _safe_cookies(page: Any) -> list[dict[str, Any]]:

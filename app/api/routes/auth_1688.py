@@ -26,6 +26,10 @@ _HTML_MEDIA_TYPE = "text/html; charset=utf-8"
 _EXPIRED_LINK_MESSAGE = (
     "This login link expired. Go back to Telegram and run /connect_1688 again."
 )
+_SECURITY_VERIFICATION_MESSAGE = (
+    "Taobao requires additional security verification. Open the live VPS browser "
+    "through noVNC and complete the email verification manually."
+)
 
 AUTH_1688_SUCCESS_TITLE = "Подключение 1688"
 AUTH_1688_SUCCESS_LINES = (
@@ -240,6 +244,8 @@ async def open_1688_auth_link(raw_token: str) -> HTMLResponse:
             login_detection_reason=broker_status.login_detection_reason,
             pages_count=broker_status.pages_count,
             qr_state_text=broker_status.qr_state_text,
+            security_challenge_detected=broker_status.security_challenge_detected,
+            email_challenge_detected=broker_status.email_challenge_detected,
         ),
         media_type=_HTML_MEDIA_TYPE,
         headers={"Cache-Control": "no-store"},
@@ -312,6 +318,8 @@ def _auth_browser_page(
     login_detection_reason: str | None = None,
     pages_count: int = 0,
     qr_state_text: str | None = None,
+    security_challenge_detected: bool = False,
+    email_challenge_detected: bool = False,
 ) -> str:
     encoded_token = quote(str(raw_token), safe="")
     status_path = f"/auth/1688/{encoded_token}/status"
@@ -333,6 +341,8 @@ def _auth_browser_page(
     initial_reason_json = json.dumps(str(login_detection_reason or ""))
     initial_pages_count_json = json.dumps(max(0, int(pages_count)))
     initial_qr_state_text_json = json.dumps(str(qr_state_text or ""))
+    initial_security_challenge_json = json.dumps(bool(security_challenge_detected))
+    initial_email_challenge_json = json.dumps(bool(email_challenge_detected))
     initial_error_display = escape(str(last_error or "None"))
     initial_processes_display = escape(", ".join(str(item) for item in browser_process_ids) or "None")
     image_style = "" if screenshot_available else "display:none"
@@ -369,6 +379,8 @@ def _auth_browser_page(
         f"      <p>login_detection_reason: <code id=\"detection-reason\">{escape(str(login_detection_reason or 'None'))}</code></p>\n"
         f"      <p>pages_count: <strong id=\"pages-count\">{max(0, int(pages_count))}</strong></p>\n"
         f"      <p>qr_state_text: <code id=\"qr-state-text\">{escape(str(qr_state_text or 'None'))}</code></p>\n"
+        f"      <p>security_challenge_detected: <strong id=\"security-challenge\">{'Yes' if security_challenge_detected else 'No'}</strong></p>\n"
+        f"      <p>email_challenge_detected: <strong id=\"email-challenge\">{'Yes' if email_challenge_detected else 'No'}</strong></p>\n"
         f"      <p>Browser process IDs: <strong id=\"browser-processes\">{initial_processes_display}</strong></p>\n"
         f"      <p>last_error: <code class=\"error\" id=\"last-error\">{initial_error_display}</code></p>\n"
         '      <p id="result-message"></p>\n'
@@ -385,7 +397,7 @@ def _auth_browser_page(
         "    </main>\n"
         "    <script>\n"
         f"      const initialStatus = {initial_status_json};\n"
-        f"      let currentState = {{status:initialStatus,qr_expired:{initial_qr_expired_json},screenshot_available:{initial_screenshot_json},runtime_active:{initial_runtime_json},last_error:{initial_error_json},browser_process_ids:{initial_processes_json},current_url:{initial_url_json},qr_scanned:{initial_qr_scanned_json},phone_confirmation_pending:{initial_phone_pending_json},login_detection_reason:{initial_reason_json},pages_count:{initial_pages_count_json},qr_state_text:{initial_qr_state_text_json}}};\n"
+        f"      let currentState = {{status:initialStatus,qr_expired:{initial_qr_expired_json},screenshot_available:{initial_screenshot_json},runtime_active:{initial_runtime_json},last_error:{initial_error_json},browser_process_ids:{initial_processes_json},current_url:{initial_url_json},qr_scanned:{initial_qr_scanned_json},phone_confirmation_pending:{initial_phone_pending_json},login_detection_reason:{initial_reason_json},pages_count:{initial_pages_count_json},qr_state_text:{initial_qr_state_text_json},security_challenge_detected:{initial_security_challenge_json},email_challenge_detected:{initial_email_challenge_json}}};\n"
         f"      const statusUrl = {json.dumps(status_path)};\n"
         f"      const screenshotUrl = {json.dumps(screenshot_path)};\n"
         f"      const refreshQrUrl = {json.dumps(refresh_qr_path)};\n"
@@ -401,6 +413,8 @@ def _auth_browser_page(
         "      const detectionReasonNode = document.getElementById('detection-reason');\n"
         "      const pagesCountNode = document.getElementById('pages-count');\n"
         "      const qrStateTextNode = document.getElementById('qr-state-text');\n"
+        "      const securityChallengeNode = document.getElementById('security-challenge');\n"
+        "      const emailChallengeNode = document.getElementById('email-challenge');\n"
         "      const processNode = document.getElementById('browser-processes');\n"
         "      const errorNode = document.getElementById('last-error');\n"
         "      const messageNode = document.getElementById('result-message');\n"
@@ -410,7 +424,8 @@ def _auth_browser_page(
         "      const restartButton = document.getElementById('restart-browser');\n"
         "      let timer=null;\n"
         "      function stopPolling(message){if(timer!==null){clearInterval(timer);timer=null;}if(message){messageNode.textContent=message;messageNode.className='warning';}}\n"
-        "      function render(data){currentState={...currentState,...data};statusNode.textContent=currentState.status||initialStatus;screenshotNode.textContent=currentState.screenshot_available?'Yes':'No';qrExpiredNode.textContent=currentState.qr_expired?'Yes':'No';runtimeNode.textContent=currentState.runtime_active?'Yes':'No';qrScannedNode.textContent=currentState.qr_scanned?'Yes':'No';phonePendingNode.textContent=currentState.phone_confirmation_pending?'Yes':'No';currentUrlNode.textContent=currentState.current_url||'None';detectionReasonNode.textContent=currentState.login_detection_reason||'None';pagesCountNode.textContent=String(currentState.pages_count||0);qrStateTextNode.textContent=currentState.qr_state_text||'None';processNode.textContent=(currentState.browser_process_ids||[]).join(', ')||'None';errorNode.textContent=currentState.last_error||'None';restartButton.style.display=(currentState.status==='failed'||currentState.status==='stale_runtime')?'inline-block':'none';if(currentState.screenshot_available){shot.style.display='block';shot.src=screenshotUrl+'?v='+Date.now();}else{shot.style.display='none';shot.removeAttribute('src');}if(currentState.status==='connected'){messageNode.textContent='Connected. Return to Telegram and run /browser_status_1688.';messageNode.className='success';stopPolling();}else if(currentState.status==='waiting_for_phone_confirm'){messageNode.textContent='QR scanned. Confirm login on your phone.';messageNode.className='warning';}else if(currentState.status==='stale_runtime'){stopPolling('The auth runtime is unavailable while the exact-profile browser is still running. Use Restart auth browser.');}else if(currentState.status==='failed'){stopPolling(currentState.last_error||'The auth browser failed. Use Restart auth browser.');}}\n"
+        f"      const securityVerificationMessage = {json.dumps(_SECURITY_VERIFICATION_MESSAGE)};\n"
+        "      function render(data){currentState={...currentState,...data};const challenge=currentState.status==='security_verification_required'||currentState.status==='email_verification_required';statusNode.textContent=currentState.status||initialStatus;screenshotNode.textContent=currentState.screenshot_available?'Yes':'No';qrExpiredNode.textContent=currentState.qr_expired?'Yes':'No';runtimeNode.textContent=currentState.runtime_active?'Yes':'No';qrScannedNode.textContent=currentState.qr_scanned?'Yes':'No';phonePendingNode.textContent=currentState.phone_confirmation_pending?'Yes':'No';currentUrlNode.textContent=currentState.current_url||'None';detectionReasonNode.textContent=currentState.login_detection_reason||'None';pagesCountNode.textContent=String(currentState.pages_count||0);qrStateTextNode.textContent=currentState.qr_state_text||'None';securityChallengeNode.textContent=currentState.security_challenge_detected?'Yes':'No';emailChallengeNode.textContent=currentState.email_challenge_detected?'Yes':'No';processNode.textContent=(currentState.browser_process_ids||[]).join(', ')||'None';errorNode.textContent=currentState.last_error||'None';restartButton.style.display=(currentState.status==='failed'||currentState.status==='stale_runtime')?'inline-block':'none';refreshQrButton.style.display=challenge?'none':'inline-block';if(currentState.screenshot_available){shot.style.display='block';shot.src=screenshotUrl+'?v='+Date.now();}else{shot.style.display='none';shot.removeAttribute('src');}if(currentState.status==='connected'){messageNode.textContent='Connected. Return to Telegram and run /browser_status_1688.';messageNode.className='success';stopPolling();}else if(challenge){messageNode.textContent=securityVerificationMessage;messageNode.className='warning';}else if(currentState.status==='waiting_for_phone_confirm'){messageNode.textContent='QR scanned. Confirm login on your phone.';messageNode.className='warning';}else if(currentState.status==='stale_runtime'){stopPolling('The auth runtime is unavailable while the exact-profile browser is still running. Use Restart auth browser.');}else if(currentState.status==='failed'){stopPolling(currentState.last_error||'The auth browser failed. Use Restart auth browser.');}}\n"
         "      function errorDetail(data){const detail=data&&data.detail;if(detail&&typeof detail==='object'){return detail.message||detail.code;}return detail||data.message||data.error||'Request failed';}\n"
         "      async function refreshAuth(){\n"
         "        try {\n"
@@ -472,6 +487,12 @@ def _status_payload(status) -> dict[str, object]:
         "login_detection_reason": status.login_detection_reason,
         "pages_count": max(0, int(getattr(status, "pages_count", 0) or 0)),
         "qr_state_text": getattr(status, "qr_state_text", None),
+        "security_challenge_detected": bool(
+            getattr(status, "security_challenge_detected", False)
+        ),
+        "email_challenge_detected": bool(
+            getattr(status, "email_challenge_detected", False)
+        ),
     }
 
 
@@ -487,6 +508,7 @@ def _operation_error_message(code: str) -> str:
         ),
         "qr_refresh_control_not_found": "The 1688 QR refresh control was not found. Refresh status or restart the auth browser.",
         "qr_refresh_failed": "The 1688 QR refresh failed. Restart the auth browser and retry.",
+        "security_verification_in_progress": _SECURITY_VERIFICATION_MESSAGE,
     }
     return messages.get(str(code), "The auth browser request could not be completed.")
 

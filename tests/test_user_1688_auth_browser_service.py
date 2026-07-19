@@ -39,6 +39,18 @@ class FakeBodyLocator:
         return self.text
 
 
+class FakeVisibilityLocator:
+    def __init__(self, visible: bool) -> None:
+        self.visible = visible
+
+    @property
+    def first(self):
+        return self
+
+    async def is_visible(self, **_kwargs) -> bool:
+        return self.visible
+
+
 class FakeQrButton:
     def __init__(self, page, text: str) -> None:
         self.page = page
@@ -67,9 +79,18 @@ class FakeCookieContext:
 
 
 class FakeAuthPage:
-    def __init__(self, *, body_text: str = "", cookies=None) -> None:
+    def __init__(
+        self,
+        *,
+        body_text: str = "",
+        cookies=None,
+        title_text: str = "1688",
+        visible_selectors=(),
+    ) -> None:
         self.url = "about:blank"
         self.body_text = body_text
+        self.title_text = title_text
+        self.visible_selectors = set(visible_selectors)
         self.context = FakeCookieContext(cookies)
         self.actions: list[str] = []
 
@@ -84,9 +105,13 @@ class FakeAuthPage:
         self.actions.append("screenshot")
         return b"fake-auth-png"
 
+    async def title(self) -> str:
+        return self.title_text
+
     def locator(self, selector: str):
-        assert selector == "body"
-        return FakeBodyLocator(self.body_text)
+        if selector == "body":
+            return FakeBodyLocator(self.body_text)
+        return FakeVisibilityLocator(selector in self.visible_selectors)
 
 
 class FakeAuthContext:
@@ -945,6 +970,209 @@ def test_qr_expired_detection_handles_1688_chinese_markers() -> None:
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    ("body_text", "title_text", "url", "expected_status", "email_detected"),
+    [
+        (
+            "\u5373\u5c06\u8fdb\u884c\u767b\u5f55\u9a8c\u8bc1\u64cd\u4f5c "
+            "\u6b63\u5728\u68c0\u6d4b\u4f60\u7684\u5b89\u5168\u4ea7\u54c1 "
+            "\u4e3a\u786e\u8ba4\u662f\u4f60\u672c\u4eba\u64cd\u4f5c\uff0c\u8bf7\u5b8c\u6210\u4ee5\u4e0b\u9a8c\u8bc1",
+            "\u767b\u5f55\u9a8c\u8bc1",
+            "https://login.taobao.com/security/verify",
+            "security_verification_required",
+            False,
+        ),
+        (
+            "\u90ae\u7bb1\u9a8c\u8bc1\u7801\u9a8c\u8bc1 "
+            "\u4e3a\u786e\u8ba4\u662f\u4f60\u672c\u4eba\u64cd\u4f5c\uff0c\u8bf7\u5b8c\u6210\u4ee5\u4e0b\u9a8c\u8bc1 "
+            "\u70b9\u51fb\u514d\u8d39\u83b7\u53d6 6\u4f4d\u6570\u5b57 \u786e\u5b9a",
+            "\u90ae\u7bb1\u9a8c\u8bc1",
+            "https://passport.taobao.com/account_check/email",
+            "email_verification_required",
+            True,
+        ),
+    ],
+    ids=["security-inspection", "email-otp"],
+)
+def test_taobao_security_challenge_has_explicit_non_connected_status(
+    body_text: str,
+    title_text: str,
+    url: str,
+    expected_status: str,
+    email_detected: bool,
+) -> None:
+    async def run() -> None:
+        page = FakeAuthPage(
+            body_text=body_text,
+            title_text=title_text,
+            cookies=[{"name": "tracknick", "value": "cookie-hint-only"}],
+        )
+        page.url = url
+
+        detection = await inspect_1688_auth_page(page, qr_scanned_seen=True)
+
+        assert detection.status == expected_status
+        assert detection.reason == expected_status
+        assert detection.status not in {"connected", "waiting_for_phone_confirm"}
+        assert detection.qr_scanned is True
+        assert detection.phone_confirmation_pending is False
+        assert detection.security_challenge_detected is True
+        assert detection.email_challenge_detected is email_detected
+        assert detection.challenge_evidence
+
+    asyncio.run(run())
+
+
+def test_email_challenge_uses_url_title_and_dom_evidence() -> None:
+    async def run() -> None:
+        otp_selector = broker_module._EMAIL_CHALLENGE_DOM_SELECTORS[1][1]
+        page = FakeAuthPage(
+            title_text="\u90ae\u7bb1\u9a8c\u8bc1",
+            visible_selectors=(otp_selector,),
+        )
+        page.url = "https://passport.taobao.com/security/challenge"
+
+        detection = await inspect_1688_auth_page(page, qr_scanned_seen=True)
+
+        assert detection.status == "email_verification_required"
+        assert "title_email_verification" in detection.challenge_evidence
+        assert "url_security" in detection.challenge_evidence
+        assert "dom_otp_field" in detection.challenge_evidence
+
+    asyncio.run(run())
+
+
+def test_security_challenge_timeout_returns_to_qr_without_sticky_phone_state() -> None:
+    async def run() -> None:
+        broker = User1688AuthBrowserBroker()
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=73,
+            telegram_user_id=42,
+            profile_dir=Path("unused"),
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            status="email_verification_required",
+            qr_scanned=True,
+            qr_scanned_seen=True,
+            security_challenge_detected=True,
+            email_challenge_detected=True,
+        )
+        broker._runtimes[runtime.auth_session_id] = runtime
+        page = FakeAuthPage(body_text="\u626b\u7801\u767b\u5f55")
+        page.url = "https://login.taobao.com/member/signin.htm"
+        detection = await inspect_1688_auth_page(page, qr_scanned_seen=True)
+
+        connected = await broker._apply_page_detection(
+            runtime,
+            detection=detection,
+            screenshot_png=b"qr",
+            qr_expired=False,
+            pages_count=1,
+        )
+        status = await broker.get_runtime_state(
+            SimpleNamespace(
+                id=73,
+                telegram_user_id=42,
+                status=User1688AuthSessionStatus.WAITING_FOR_LOGIN.value,
+                last_error=None,
+            )
+        )
+
+        assert connected is False
+        assert status.status == "waiting_for_scan"
+        assert status.qr_scanned is False
+        assert status.phone_confirmation_pending is False
+        assert status.security_challenge_detected is False
+        assert status.email_challenge_detected is False
+        assert status.login_detection_reason == "security_challenge_timed_out_returned_to_qr"
+
+    asyncio.run(run())
+
+
+def test_check_login_preserves_email_challenge_runtime_and_masks_secrets(
+    monkeypatch,
+    tmp_path: Path,
+    caplog,
+) -> None:
+    async def run() -> None:
+        caplog.set_level("INFO", logger=broker_module.__name__)
+        profile_root = tmp_path / "browser_profiles_commercial"
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
+        broker = User1688AuthBrowserBroker(sleep=lambda _seconds: asyncio.sleep(0))
+        page = FakeAuthPage(
+            body_text=(
+                "\u90ae\u7bb1\u9a8c\u8bc1\u7801\u9a8c\u8bc1 "
+                "buyer@example.com 654321 \u70b9\u51fb\u514d\u8d39\u83b7\u53d6 6\u4f4d\u6570\u5b57 \u786e\u5b9a"
+            ),
+            title_text="Verify buyer@example.com OTP 654321",
+        )
+        page.url = (
+            "https://login.taobao.com/security/email"
+            "?token=top-secret-token&email=buyer@example.com"
+        )
+        keep_active = asyncio.Event()
+
+        async def active_task() -> None:
+            await keep_active.wait()
+
+        task = asyncio.create_task(active_task())
+        profile_dir = (profile_root / "client_42").resolve(strict=False)
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=74,
+            telegram_user_id=42,
+            profile_dir=profile_dir,
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            auth_public_id="publ...56",
+            status="waiting_for_phone_confirm",
+            page=page,
+            task=task,
+            qr_scanned=True,
+            qr_scanned_seen=True,
+        )
+        broker._runtimes[runtime.auth_session_id] = runtime
+        session = SimpleNamespace(
+            id=74,
+            telegram_user_id=42,
+            public_id="public-id-123456",
+            profile_dir=str(profile_dir),
+            expires_at=runtime.expires_at,
+            status=User1688AuthSessionStatus.WAITING_FOR_LOGIN.value,
+            last_error=None,
+            is_expired=False,
+        )
+
+        try:
+            status = await broker.check_login_for_session(session)
+            assert status.status == "email_verification_required"
+            assert status.security_challenge_detected is True
+            assert status.email_challenge_detected is True
+            assert status.runtime_active is True
+            assert runtime.page is page
+            assert runtime.task is task
+            assert runtime.cold_verification_requested is False
+            assert not any(action.startswith("goto:https://work.1688.com") for action in page.actions)
+
+            with pytest.raises(AuthBrowserQrRefreshError) as refresh_error:
+                await broker.refresh_qr_for_session(session)
+            assert refresh_error.value.code == "security_verification_in_progress"
+            with pytest.raises(AuthBrowserQrRefreshError) as restart_error:
+                await broker.restart_runtime_for_session(session)
+            assert restart_error.value.code == "security_verification_in_progress"
+
+            diagnostic_logs = "\n".join(record.getMessage() for record in caplog.records)
+            assert "buyer@example.com" not in diagnostic_logs
+            assert "654321" not in diagnostic_logs
+            assert "top-secret-token" not in diagnostic_logs
+            assert "[email-redacted]" in diagnostic_logs
+            assert "[otp-redacted]" in diagnostic_logs
+            assert '"email_challenge_detected":true' in diagnostic_logs
+            assert '"security_challenge_evidence"' in diagnostic_logs
+        finally:
+            keep_active.set()
+            await task
+
+    asyncio.run(run())
+
+
 def test_scanned_success_overrides_visible_login_form() -> None:
     async def run() -> None:
         page = FakeAuthPage(
@@ -1073,11 +1301,16 @@ def test_runtime_qr_scan_is_sticky_when_qr_later_expires() -> None:
     asyncio.run(run())
 
 
-def test_manual_post_confirm_check_without_connected_markers_stays_pending(monkeypatch) -> None:
+def test_manual_post_confirm_check_without_connected_markers_stays_pending(
+    monkeypatch,
+    caplog,
+) -> None:
     async def run() -> None:
+        caplog.set_level("INFO", logger=broker_module.__name__)
         broker = User1688AuthBrowserBroker(sleep=lambda _seconds: asyncio.sleep(0))
         page = FakeAuthPage(
-            body_text="\u4e8c\u7ef4\u7801\u5df2\u5931\u6548 \u5237\u65b0\u4e8c\u7ef4\u7801"
+            body_text="\u4e8c\u7ef4\u7801\u5df2\u5931\u6548 \u5237\u65b0\u4e8c\u7ef4\u7801",
+            title_text="Taobao QR Login",
         )
         page.url = "https://login.taobao.com/"
         keep_active = asyncio.Event()
@@ -1102,6 +1335,7 @@ def test_manual_post_confirm_check_without_connected_markers_stays_pending(monke
         session = SimpleNamespace(
             id=runtime.auth_session_id,
             telegram_user_id=42,
+            public_id="public-id-123456",
             status=User1688AuthSessionStatus.WAITING_FOR_LOGIN.value,
             last_error=None,
         )
@@ -1117,6 +1351,18 @@ def test_manual_post_confirm_check_without_connected_markers_stays_pending(monke
         assert status.login_detection_reason == "qr_expired_after_scan_post_confirm_check_needed"
         assert runtime.phone_confirm_attempted_at is not None
         assert "goto:https://work.1688.com/home" in page.actions
+        diagnostic_logs = "\n".join(
+            record.getMessage()
+            for record in caplog.records
+            if record.name == broker_module.__name__
+        )
+        assert "public-id-123456" not in diagnostic_logs
+        assert '"auth_public_id":"publ...56"' in diagnostic_logs
+        assert '"event":"manual_check_requested"' in diagnostic_logs
+        assert '"event":"manual_check_warm_inspection"' in diagnostic_logs
+        assert '"event":"cold_verification_skipped"' in diagnostic_logs
+        assert '"page_title":"Taobao QR Login"' in diagnostic_logs
+        assert '"negative_markers":["qr_expired"]' in diagnostic_logs
 
     asyncio.run(run())
 
@@ -1217,9 +1463,30 @@ def test_status_and_check_login_reconcile_scan_success_to_connected(
             assert waiting_user_session.auth_status == User1688AuthStatus.WAITING_FOR_LOGIN.value
             assert waiting_user_session.auth_completed_at is None
 
+            login_page.body_text = (
+                "\u90ae\u7bb1\u9a8c\u8bc1\u7801\u9a8c\u8bc1 "
+                "\u4e3a\u786e\u8ba4\u662f\u4f60\u672c\u4eba\u64cd\u4f5c\uff0c\u8bf7\u5b8c\u6210\u4ee5\u4e0b\u9a8c\u8bc1 "
+                "\u70b9\u51fb\u514d\u8d39\u83b7\u53d6 6\u4f4d\u6570\u5b57 \u786e\u5b9a"
+            )
+            login_page.url = "https://login.taobao.com/security/email"
+            challenge_response = await auth_1688_route.check_1688_login("safe-token")
+            challenge_payload = json.loads(challenge_response.body)
+            assert challenge_payload["status"] == "email_verification_required"
+            assert challenge_payload["security_challenge_detected"] is True
+            assert challenge_payload["email_challenge_detected"] is True
+            assert challenge_payload["phone_confirmation_pending"] is False
+            assert broker._runtimes[consumed.session.id].page is login_page
+            assert broker._runtimes[consumed.session.id].cold_verification_requested is False
+            async with Session() as db_session:
+                challenged_record = await db_session.get(User1688AuthSession, consumed.session.id)
+            assert challenged_record is not None
+            assert challenged_record.status == User1688AuthSessionStatus.WAITING_FOR_LOGIN.value
+            assert challenged_record.completed_at is None
+
             login_page.body_text = "public tab"
             login_page.url = "about:blank"
             connected_page.body_text = "\u9000\u51fa\u767b\u5f55 \u4e70\u5bb6\u4e2d\u5fc3"
+            connected_page.url = "https://work.1688.com/home"
             connected_response = await auth_1688_route.check_1688_login("safe-token")
             connected_payload = json.loads(connected_response.body)
 
@@ -1408,6 +1675,8 @@ def test_auth_status_and_refresh_routes_expose_qr_state_and_call_broker(monkeypa
             "login_detection_reason": None,
             "pages_count": 0,
             "qr_state_text": None,
+            "security_challenge_detected": False,
+            "email_challenge_detected": False,
         }
         assert json.loads(refresh_response.body) == {
             "ok": True,
@@ -1423,6 +1692,8 @@ def test_auth_status_and_refresh_routes_expose_qr_state_and_call_broker(monkeypa
             "login_detection_reason": None,
             "pages_count": 0,
             "qr_state_text": None,
+            "security_challenge_detected": False,
+            "email_challenge_detected": False,
         }
         assert broker.refresh_calls == [session]
 
@@ -1479,6 +1750,12 @@ def test_auth_browser_html_has_separate_qr_refresh_and_full_screenshot_link() ->
     assert "runtime_active" in html
     assert "last_error" in html
     assert "method:'POST'" in html
+    assert (
+        "Taobao requires additional security verification. Open the live VPS browser "
+        "through noVNC and complete the email verification manually."
+    ) in html
+    assert "security_challenge_detected" in html
+    assert "email_challenge_detected" in html
 
 
 def test_status_with_missing_runtime_starts_browser_again(monkeypatch) -> None:
@@ -1566,6 +1843,8 @@ def test_failed_session_exposes_last_error_in_status_html_and_screenshot(monkeyp
             "login_detection_reason": None,
             "pages_count": 0,
             "qr_state_text": None,
+            "security_challenge_detected": False,
+            "email_challenge_detected": False,
             "error": "auth_browser_failed",
             "message": failed.last_error,
         }
