@@ -51,6 +51,33 @@ class FakeVisibilityLocator:
         return self.visible
 
 
+class FakeAuthFrame:
+    def __init__(
+        self,
+        *,
+        url: str = "about:blank",
+        body_text: str = "",
+        title_text: str = "",
+        visible_selectors=(),
+        detached: bool = False,
+    ) -> None:
+        self.url = url
+        self.body_text = body_text
+        self.title_text = title_text
+        self.visible_selectors = set(visible_selectors)
+        self.detached = detached
+
+    def locator(self, selector: str):
+        if selector == "body":
+            return FakeBodyLocator(self.body_text)
+        if selector == "title":
+            return FakeBodyLocator(self.title_text)
+        return FakeVisibilityLocator(selector in self.visible_selectors)
+
+    def is_detached(self) -> bool:
+        return self.detached
+
+
 class FakeQrButton:
     def __init__(self, page, text: str) -> None:
         self.page = page
@@ -86,11 +113,13 @@ class FakeAuthPage:
         cookies=None,
         title_text: str = "1688",
         visible_selectors=(),
+        frames=(),
     ) -> None:
         self.url = "about:blank"
         self.body_text = body_text
         self.title_text = title_text
         self.visible_selectors = set(visible_selectors)
+        self.frames = list(frames)
         self.context = FakeCookieContext(cookies)
         self.actions: list[str] = []
 
@@ -154,7 +183,10 @@ async def _make_db(tmp_path: Path, monkeypatch, filename: str):
     return engine, Session
 
 
-def test_auth_browser_uses_exact_commercial_profile_and_marks_connected(monkeypatch, tmp_path: Path) -> None:
+def test_auth_browser_challenge_completion_uses_exact_profile_and_marks_connected(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
     async def run() -> None:
         profile_root = tmp_path / "browser_profiles_commercial"
         monkeypatch.setenv("PUBLIC_1688_AUTH_BASE_URL", "https://auth.example.com/auth/1688")
@@ -216,16 +248,25 @@ def test_auth_browser_uses_exact_commercial_profile_and_marks_connected(monkeypa
             events.append("connected_transition")
             return await real_mark_connected(*args, **kwargs)
 
-        states = iter(("waiting_for_scan", "connected", "connected"))
+        states = iter(("email_verification_required", "connected", "connected"))
 
         async def fake_detect(_page, **_kwargs):
             status = next(states)
             return AuthPageDetection(
                 status=status,
                 current_url=str(_page.url),
-                qr_scanned=False,
+                qr_scanned=status == "email_verification_required",
                 phone_confirmation_pending=False,
-                reason="test_state",
+                reason=(
+                    "email_verification_required"
+                    if status == "email_verification_required"
+                    else "test_state"
+                ),
+                security_challenge_detected=status == "email_verification_required",
+                email_challenge_detected=status == "email_verification_required",
+                challenge_evidence=("text_email_verification",)
+                if status == "email_verification_required"
+                else (),
             )
 
         async def no_delay(_seconds: float) -> None:
@@ -309,16 +350,32 @@ def test_strict_shutdown_failure_prevents_connected_transition(
         cold_page = FakeAuthPage(body_text="\u4e70\u5bb6\u4e2d\u5fc3")
         contexts = iter((FakeAuthContext(warm_page), FakeAuthContext(cold_page)))
         opened = 0
+        contexts_yielded = 0
+        contexts_exited = 0
+
+        class FakeLease:
+            acquired = True
+            held = True
+
+            def release(self) -> None:
+                self.held = False
+
+        lease = FakeLease()
+
+        async def fake_acquire(**_kwargs):
+            return lease
 
         @asynccontextmanager
         async def fake_context(_profile_dir: Path, *, strict_close_result=None):
-            nonlocal opened
+            nonlocal opened, contexts_yielded, contexts_exited
             opened += 1
             if failed_stage == "cold_start" and opened == 2:
                 raise RuntimeError("cold browser failed to start")
             try:
+                contexts_yielded += 1
                 yield next(contexts)
             finally:
+                contexts_exited += 1
                 _finish_strict_shutdown(
                     strict_close_result,
                     context_closed=not (failed_stage == "primary" and opened == 1),
@@ -342,6 +399,7 @@ def test_strict_shutdown_failure_prevents_connected_transition(
             return await original_inspect(page, **kwargs)
 
         monkeypatch.setattr(broker_module, "open_persistent_1688_context_for_profile", fake_context)
+        monkeypatch.setattr(broker_module, "acquire_1688_browser_profile_lock", fake_acquire)
         monkeypatch.setattr(broker_module, "_cleanup_profile", fake_cleanup)
         monkeypatch.setattr(broker_module, "inspect_1688_auth_page", warm_candidate)
         broker = User1688AuthBrowserBroker(sleep=lambda _seconds: asyncio.sleep(0))
@@ -351,6 +409,8 @@ def test_strict_shutdown_failure_prevents_connected_transition(
         status = await broker.get_runtime_state(consumed.session)
 
         assert opened == expected_opens
+        assert contexts_exited == contexts_yielded
+        assert lease.held is False
         assert status.status == "failed"
         assert status.login_detection_reason == expected_reason
         async with Session() as db_session:
@@ -1038,6 +1098,188 @@ def test_email_challenge_uses_url_title_and_dom_evidence() -> None:
         assert "title_email_verification" in detection.challenge_evidence
         assert "url_security" in detection.challenge_evidence
         assert "dom_otp_field" in detection.challenge_evidence
+
+    asyncio.run(run())
+
+
+def test_unusual_login_url_is_strong_security_evidence_before_email_form_renders() -> None:
+    async def run() -> None:
+        page = FakeAuthPage(body_text="")
+        page.url = "https://login.taobao.com/member/login_unusual.htm"
+        delays: list[float] = []
+
+        async def record_delay(delay_seconds: float) -> None:
+            delays.append(delay_seconds)
+
+        detection = await inspect_1688_auth_page(page, qr_scanned_seen=True)
+        inspection = await broker_module._inspect_auth_context_pages(
+            page,
+            auth_flow_started=True,
+            qr_scanned_seen=True,
+            sleep=record_delay,
+        )
+
+        assert detection.status == "security_verification_required"
+        assert detection.reason == "security_verification_required"
+        assert detection.qr_scanned is True
+        assert detection.phone_confirmation_pending is False
+        assert detection.security_challenge_detected is True
+        assert detection.email_challenge_detected is False
+        assert "url_login_unusual" in detection.challenge_evidence
+        assert inspection.detection.status == "security_verification_required"
+        assert delays == list(broker_module._CHALLENGE_REINSPECTION_DELAYS_SECONDS)
+
+    asyncio.run(run())
+
+
+def test_delayed_email_challenge_in_nested_frame_is_detected_and_logged_safely(
+    caplog,
+) -> None:
+    async def run() -> None:
+        caplog.set_level("INFO", logger=broker_module.__name__)
+        outer_frame = FakeAuthFrame(url="https://login.taobao.com/frame/outer")
+        nested_frame = FakeAuthFrame(
+            url="https://login.taobao.com/frame/buyer@example.com/654321",
+            title_text="Pending buyer@example.com OTP 654321",
+        )
+        page = FakeAuthPage(
+            body_text="\u626b\u63cf\u6210\u529f",
+            frames=(outer_frame, nested_frame),
+        )
+        page.url = "https://login.taobao.com/member/login_unusual.htm"
+        delays: list[float] = []
+
+        async def render_email_form(delay_seconds: float) -> None:
+            delays.append(delay_seconds)
+            nested_frame.body_text = (
+                "\u90ae\u7bb1\u9a8c\u8bc1\u7801\u9a8c\u8bc1 "
+                "\u4e3a\u786e\u8ba4\u662f\u4f60\u672c\u4eba\u64cd\u4f5c\uff0c\u8bf7\u5b8c\u6210\u4ee5\u4e0b\u9a8c\u8bc1 "
+                "buyer@example.com 654321 \u70b9\u51fb\u514d\u8d39\u83b7\u53d6 6\u4f4d\u6570\u5b57 \u786e\u5b9a"
+            )
+            nested_frame.title_text = "\u90ae\u7bb1\u9a8c\u8bc1 buyer@example.com 654321"
+
+        inspection = await broker_module._inspect_auth_context_pages(
+            page,
+            auth_flow_started=True,
+            qr_scanned_seen=True,
+            sleep=render_email_form,
+        )
+        runtime = broker_module._AuthBrowserRuntime(
+            75,
+            42,
+            Path("unused"),
+            datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+        await broker_module._log_auth_inspection(
+            runtime,
+            "nested_frame_email_inspection",
+            inspection,
+        )
+
+        assert delays == [broker_module._CHALLENGE_REINSPECTION_DELAYS_SECONDS[0]]
+        assert inspection.page is page
+        assert inspection.pages_count == 1
+        assert inspection.detection.status == "email_verification_required"
+        assert inspection.detection.email_challenge_detected is True
+        assert [surface.surface_type for surface in inspection.surface_classifications] == [
+            "page",
+            "frame",
+            "frame",
+        ]
+        diagnostic_logs = "\n".join(record.getMessage() for record in caplog.records)
+        assert "buyer@example.com" not in diagnostic_logs
+        assert "654321" not in diagnostic_logs
+        assert "[email-redacted]" in diagnostic_logs
+        assert "[otp-redacted]" in diagnostic_logs
+        assert '"classification":"email_verification_required"' in diagnostic_logs
+        assert '"matched_markers"' in diagnostic_logs
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("operation", ["refresh", "restart"])
+def test_visible_frame_challenge_overrides_sticky_phone_state_and_blocks_browser_actions(
+    monkeypatch,
+    tmp_path: Path,
+    operation: str,
+) -> None:
+    async def run() -> None:
+        profile_root = tmp_path / "browser_profiles_commercial"
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
+        email_frame = FakeAuthFrame(
+            url="https://login.taobao.com/member/email_verify.htm",
+            body_text=(
+                "\u90ae\u7bb1\u9a8c\u8bc1\u7801\u9a8c\u8bc1 "
+                "\u4e3a\u786e\u8ba4\u662f\u4f60\u672c\u4eba\u64cd\u4f5c\uff0c\u8bf7\u5b8c\u6210\u4ee5\u4e0b\u9a8c\u8bc1 "
+                "\u70b9\u51fb\u514d\u8d39\u83b7\u53d6 6\u4f4d\u6570\u5b57 \u786e\u5b9a"
+            ),
+            title_text="\u90ae\u7bb1\u9a8c\u8bc1",
+        )
+        page = FakeAuthPage(body_text="\u626b\u63cf\u6210\u529f", frames=(email_frame,))
+        page.url = "https://login.taobao.com/member/login_unusual.htm"
+        keep_active = asyncio.Event()
+        task = asyncio.create_task(keep_active.wait())
+        profile_dir = (profile_root / "client_42").resolve(strict=False)
+        broker = User1688AuthBrowserBroker(sleep=lambda _seconds: asyncio.sleep(0))
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=76,
+            telegram_user_id=42,
+            profile_dir=profile_dir,
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            status="waiting_for_phone_confirm",
+            page=page,
+            task=task,
+            qr_scanned=True,
+            qr_scanned_seen=True,
+            login_detection_reason="phone_confirm_not_detected",
+        )
+        broker._runtimes[runtime.auth_session_id] = runtime
+        session = SimpleNamespace(
+            id=runtime.auth_session_id,
+            telegram_user_id=42,
+            profile_dir=str(profile_dir),
+            status=User1688AuthSessionStatus.WAITING_FOR_LOGIN.value,
+            expires_at=runtime.expires_at,
+            last_error=None,
+            is_expired=False,
+        )
+        destructive_calls: list[str] = []
+
+        async def forbidden_click(_page) -> bool:
+            destructive_calls.append("qr_click")
+            return True
+
+        async def forbidden_stop(*_args, **_kwargs) -> None:
+            destructive_calls.append("stop")
+
+        async def forbidden_cleanup(*_args, **_kwargs) -> None:
+            destructive_calls.append("cleanup")
+
+        monkeypatch.setattr(broker_module, "_click_qr_refresh", forbidden_click)
+        monkeypatch.setattr(broker, "_stop_profile_runtimes", forbidden_stop)
+        monkeypatch.setattr(broker, "cleanup_profile_runtime", forbidden_cleanup)
+
+        try:
+            with pytest.raises(AuthBrowserQrRefreshError) as error:
+                if operation == "refresh":
+                    await broker.refresh_qr_for_session(session)
+                else:
+                    await broker.restart_runtime_for_session(session)
+
+            assert error.value.code == "security_verification_in_progress"
+            assert error.value.status == "email_verification_required"
+            assert runtime.status == "email_verification_required"
+            assert runtime.security_challenge_detected is True
+            assert runtime.email_challenge_detected is True
+            assert runtime.phone_confirmation_pending is False
+            assert runtime.login_detection_reason == "email_verification_required"
+            assert runtime.page is page
+            assert runtime.task is task
+            assert destructive_calls == []
+            assert not any(action.startswith("goto:") for action in page.actions)
+        finally:
+            keep_active.set()
+            await task
 
     asyncio.run(run())
 
@@ -2262,6 +2504,18 @@ def test_auth_browser_timeout_closes_context_cleans_profile_and_marks_expired(mo
         page = FakeAuthPage()
         context_closed = False
 
+        class FakeLease:
+            acquired = True
+            held = True
+
+            def release(self) -> None:
+                self.held = False
+
+        lease = FakeLease()
+
+        async def fake_acquire(**_kwargs):
+            return lease
+
         @asynccontextmanager
         async def fake_context(_profile_dir: Path, *, strict_close_result=None):
             nonlocal context_closed
@@ -2295,6 +2549,7 @@ def test_auth_browser_timeout_closes_context_cleans_profile_and_marks_expired(mo
             )
 
         monkeypatch.setattr(broker_module, "open_persistent_1688_context_for_profile", fake_context)
+        monkeypatch.setattr(broker_module, "acquire_1688_browser_profile_lock", fake_acquire)
         monkeypatch.setattr(broker_module, "_cleanup_profile", fake_cleanup)
         monkeypatch.setattr(broker_module, "inspect_1688_auth_page", waiting_state)
         broker = User1688AuthBrowserBroker(
@@ -2307,6 +2562,7 @@ def test_auth_browser_timeout_closes_context_cleans_profile_and_marks_expired(mo
         await broker.wait_until_complete(consumed.session.id)
         assert context_closed is True
         assert cleanup_calls == [42, 42]
+        assert lease.held is False
 
         async with Session() as db_session:
             auth_record = (
