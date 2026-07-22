@@ -54,6 +54,8 @@ class FakeAuthBrowserBroker:
         self.start_calls = []
         self.refresh_calls = []
         self.restart_calls = []
+        self.email_code_request_calls = []
+        self.email_code_submit_calls = []
         self.statuses: dict[int, str] = {}
         self.screenshots: dict[int, bytes] = {}
         self.last_errors: dict[int, str] = {}
@@ -100,6 +102,31 @@ class FakeAuthBrowserBroker:
     async def restart_runtime_for_session(self, session):
         self.restart_calls.append(session)
         return AuthBrowserStatusView(session.id, "browser_starting", False, runtime_active=True)
+
+    async def request_email_verification_code_for_session(self, session):
+        self.email_code_request_calls.append(session)
+        return AuthBrowserStatusView(
+            session.id,
+            "email_verification_required",
+            False,
+            runtime_active=True,
+            security_challenge_detected=True,
+            email_challenge_detected=True,
+            masked_email="b***r@example.com",
+            email_code_request_cooldown_seconds=60,
+        )
+
+    async def submit_email_verification_code_for_session(self, session, code):
+        self.email_code_submit_calls.append((session, len(code)))
+        return AuthBrowserStatusView(
+            session.id,
+            "email_verification_required",
+            False,
+            runtime_active=True,
+            security_challenge_detected=True,
+            email_challenge_detected=True,
+            masked_email="b***r@example.com",
+        )
 
 
 @pytest.fixture
@@ -1187,50 +1214,123 @@ def test_auth_1688_status_and_screenshot_routes_are_token_bound(
             "status": "waiting_for_scan",
             "screenshot_available": True,
             "qr_expired": False,
-            "runtime_active": True,
-            "browser_process_ids": [],
-            "last_error": None,
-            "current_url": None,
             "qr_scanned": False,
             "phone_confirmation_pending": False,
-            "login_detection_reason": None,
-            "pages_count": 0,
-            "qr_state_text": None,
+            "masked_email": None,
+            "email_code_request_cooldown_seconds": 0,
+            "message": None,
         }
         assert second_status.json() == {
             "status": "connected",
             "screenshot_available": True,
             "qr_expired": False,
-            "runtime_active": False,
-            "browser_process_ids": [],
-            "last_error": None,
-            "current_url": None,
             "qr_scanned": False,
             "phone_confirmation_pending": False,
-            "login_detection_reason": None,
-            "pages_count": 0,
-            "qr_state_text": None,
+            "masked_email": None,
+            "email_code_request_cooldown_seconds": 0,
+            "message": None,
         }
         assert first_refresh.json() == {
             "ok": True,
             "status": "waiting_for_scan",
             "screenshot_available": True,
             "qr_expired": False,
-            "runtime_active": True,
-            "browser_process_ids": [],
-            "last_error": None,
-            "current_url": None,
             "qr_scanned": False,
             "phone_confirmation_pending": False,
-            "login_detection_reason": None,
-            "pages_count": 0,
-            "qr_state_text": None,
+            "masked_email": None,
+            "email_code_request_cooldown_seconds": 0,
+            "message": None,
         }
         assert [session.id for session in fake_auth_browser_broker.refresh_calls] == [first_id]
         assert first_shot.content == b"first-png"
         assert second_shot.content == b"second-png"
         assert first_shot.headers["content-type"] == "image/png"
         assert first_shot.headers["cache-control"] == "no-store, max-age=0"
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_auth_1688_email_otp_routes_are_token_csrf_and_session_bound(
+    tmp_path,
+    monkeypatch,
+    fake_auth_browser_broker,
+) -> None:
+    async def run() -> None:
+        engine, Session = await _make_user_1688_auth_test_db(
+            tmp_path,
+            monkeypatch,
+            "auth_1688_email_otp_routes.db",
+        )
+        now = datetime.now(timezone.utc)
+        async with Session() as session:
+            active = await create_user_1688_auth_session(42, now=now, session=session)
+            expired = await create_user_1688_auth_session(
+                77,
+                now=now - timedelta(minutes=20),
+                expires_in=timedelta(minutes=15),
+                session=session,
+            )
+            revoked = await create_user_1688_auth_session(88, now=now, session=session)
+            await revoke_user_1688_auth_sessions(88, revoked_at=now, now=now, session=session)
+            await session.commit()
+
+        await _open_auth_1688_page(active.raw_token)
+        active_id = fake_auth_browser_broker.start_calls[0].id
+        fake_auth_browser_broker.statuses[active_id] = "email_verification_required"
+        fake_auth_browser_broker.screenshots[active_id] = b"must-not-be-served-during-challenge"
+        action_headers = {
+            "X-1688-Auth-Action": "email-otp",
+            "Sec-Fetch-Site": "same-origin",
+            "Origin": "http://testserver",
+        }
+        transport = httpx.ASGITransport(app=api_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            request_code = await client.post(
+                f"/auth/1688/{quote(active.raw_token, safe='')}/email-verification/request-code",
+                headers=action_headers,
+            )
+            submit_code = await client.post(
+                f"/auth/1688/{quote(active.raw_token, safe='')}/email-verification/submit-code",
+                headers=action_headers,
+                json={"code": "739104"},
+            )
+            challenge_screenshot = await client.get(
+                f"/auth/1688/{quote(active.raw_token, safe='')}/screenshot"
+            )
+            missing_csrf = await client.post(
+                f"/auth/1688/{quote(active.raw_token, safe='')}/email-verification/request-code"
+            )
+            wrong = await client.post(
+                "/auth/1688/wrong-token/email-verification/request-code",
+                headers=action_headers,
+            )
+            expired_response = await client.post(
+                f"/auth/1688/{quote(expired.raw_token, safe='')}/email-verification/request-code",
+                headers=action_headers,
+            )
+            revoked_response = await client.post(
+                f"/auth/1688/{quote(revoked.raw_token, safe='')}/email-verification/request-code",
+                headers=action_headers,
+            )
+
+        assert request_code.status_code == 200
+        assert request_code.json()["masked_email"] == "b***r@example.com"
+        assert request_code.json()["retry_after_seconds"] == 60
+        assert submit_code.status_code == 200
+        assert "739104" not in submit_code.text
+        assert challenge_screenshot.status_code == 409
+        assert b"must-not-be-served-during-challenge" not in challenge_screenshot.content
+        assert challenge_screenshot.json()["error"] == "screenshot_unavailable_during_verification"
+        assert missing_csrf.status_code == 403
+        assert wrong.status_code == 404
+        assert expired_response.status_code == 410
+        assert revoked_response.status_code == 403
+        assert [item.id for item in fake_auth_browser_broker.email_code_request_calls] == [active_id]
+        assert [
+            (item.id, code_length)
+            for item, code_length in fake_auth_browser_broker.email_code_submit_calls
+        ] == [(active_id, 6)]
         await engine.dispose()
 
     asyncio.run(run())

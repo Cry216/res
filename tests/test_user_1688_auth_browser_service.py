@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from starlette.requests import Request
 
 from app.api.routes import auth_1688 as auth_1688_route
 from app.db.models import Base, User1688AuthSession, User1688AuthSessionStatus, User1688AuthStatus
@@ -17,6 +18,7 @@ from app.db.repositories import get_user_1688_session
 import app.services.user_1688_auth_browser_service as broker_module
 import app.services.user_1688_session_service as session_module
 from app.services.user_1688_auth_browser_service import (
+    AuthBrowserEmailOtpError,
     AuthPageDetection,
     AuthBrowserQrRefreshError,
     AuthBrowserStatusView,
@@ -50,6 +52,75 @@ class FakeVisibilityLocator:
     async def is_visible(self, **_kwargs) -> bool:
         return self.visible
 
+    async def count(self) -> int:
+        return 1 if self.visible else 0
+
+    def nth(self, _index: int):
+        return self
+
+
+class FakeActionLocator:
+    def __init__(
+        self,
+        actions: list[str],
+        *,
+        action: str,
+        text: str = "",
+        visible: bool = True,
+        enabled: bool = True,
+        editable: bool = True,
+        on_click=None,
+    ) -> None:
+        self.actions = actions
+        self.action = action
+        self.text = text
+        self.visible = visible
+        self.enabled = enabled
+        self.editable = editable
+        self.on_click = on_click
+        self.fill_count = 0
+        self.filled_lengths: list[int] = []
+
+    async def is_visible(self, **_kwargs) -> bool:
+        return self.visible
+
+    async def is_enabled(self, **_kwargs) -> bool:
+        return self.enabled
+
+    async def is_editable(self, **_kwargs) -> bool:
+        return self.editable and self.enabled
+
+    async def inner_text(self, **_kwargs) -> str:
+        return self.text
+
+    async def get_attribute(self, name: str, **_kwargs):
+        return self.text if name == "value" else None
+
+    async def click(self, **_kwargs) -> None:
+        self.actions.append(self.action)
+        if self.on_click is not None:
+            self.on_click()
+
+    async def fill(self, value: str, **_kwargs) -> None:
+        self.fill_count += 1
+        self.filled_lengths.append(len(value))
+        self.actions.append("otp_cleared" if not value else "otp_filled")
+
+
+class FakeLocatorCollection:
+    def __init__(self, locators=()) -> None:
+        self.locators = list(locators)
+
+    @property
+    def first(self):
+        return self.locators[0] if self.locators else FakeVisibilityLocator(False)
+
+    async def count(self) -> int:
+        return len(self.locators)
+
+    def nth(self, index: int):
+        return self.locators[index]
+
 
 class FakeAuthFrame:
     def __init__(
@@ -59,12 +130,14 @@ class FakeAuthFrame:
         body_text: str = "",
         title_text: str = "",
         visible_selectors=(),
+        selector_locators=None,
         detached: bool = False,
     ) -> None:
         self.url = url
         self.body_text = body_text
         self.title_text = title_text
         self.visible_selectors = set(visible_selectors)
+        self.selector_locators = dict(selector_locators or {})
         self.detached = detached
 
     def locator(self, selector: str):
@@ -72,6 +145,8 @@ class FakeAuthFrame:
             return FakeBodyLocator(self.body_text)
         if selector == "title":
             return FakeBodyLocator(self.title_text)
+        if selector in self.selector_locators:
+            return FakeLocatorCollection(self.selector_locators[selector])
         return FakeVisibilityLocator(selector in self.visible_selectors)
 
     def is_detached(self) -> bool:
@@ -113,12 +188,14 @@ class FakeAuthPage:
         cookies=None,
         title_text: str = "1688",
         visible_selectors=(),
+        selector_locators=None,
         frames=(),
     ) -> None:
         self.url = "about:blank"
         self.body_text = body_text
         self.title_text = title_text
         self.visible_selectors = set(visible_selectors)
+        self.selector_locators = dict(selector_locators or {})
         self.frames = list(frames)
         self.context = FakeCookieContext(cookies)
         self.actions: list[str] = []
@@ -140,6 +217,8 @@ class FakeAuthPage:
     def locator(self, selector: str):
         if selector == "body":
             return FakeBodyLocator(self.body_text)
+        if selector in self.selector_locators:
+            return FakeLocatorCollection(self.selector_locators[selector])
         return FakeVisibilityLocator(selector in self.visible_selectors)
 
 
@@ -181,6 +260,104 @@ async def _make_db(tmp_path: Path, monkeypatch, filename: str):
         await connection.run_sync(Base.metadata.create_all)
     monkeypatch.setattr(session_module, "AsyncSessionLocal", Session)
     return engine, Session
+
+
+_EMAIL_CHALLENGE_BODY = (
+    "\u90ae\u7bb1\u9a8c\u8bc1\u7801\u9a8c\u8bc1 "
+    "\u4e3a\u786e\u8ba4\u662f\u4f60\u672c\u4eba\u64cd\u4f5c\uff0c\u8bf7\u5b8c\u6210\u4ee5\u4e0b\u9a8c\u8bc1 "
+    "b***r@example.com \u70b9\u51fb\u514d\u8d39\u83b7\u53d6 6\u4f4d\u6570\u5b57 \u786e\u5b9a"
+)
+
+
+async def _install_live_email_runtime(
+    monkeypatch,
+    tmp_path: Path,
+    page: FakeAuthPage,
+    *,
+    clock=None,
+):
+    profile_root = tmp_path / "browser_profiles_commercial"
+    profile_dir = (profile_root / "client_42").resolve(strict=False)
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
+    now = datetime(2026, 7, 22, 10, 0, tzinfo=timezone.utc)
+    session = SimpleNamespace(
+        id=701,
+        telegram_user_id=42,
+        public_id="public-email-test",
+        profile_dir=str(profile_dir),
+        status=User1688AuthSessionStatus.WAITING_FOR_LOGIN.value,
+        expires_at=now + timedelta(minutes=5),
+        last_error=None,
+        is_expired=False,
+    )
+    FakeAuthContext(page)
+    blocker = asyncio.Event()
+    runtime_task = asyncio.create_task(blocker.wait())
+    broker = User1688AuthBrowserBroker(
+        clock=clock or (lambda: now),
+        sleep=lambda _seconds: asyncio.sleep(0),
+    )
+    runtime = broker_module._AuthBrowserRuntime(
+        auth_session_id=session.id,
+        telegram_user_id=session.telegram_user_id,
+        profile_dir=profile_dir,
+        expires_at=session.expires_at,
+        status="email_verification_required",
+        task=runtime_task,
+        page=page,
+        qr_scanned=True,
+        qr_scanned_seen=True,
+        security_challenge_detected=True,
+        email_challenge_detected=True,
+    )
+    broker._runtimes[session.id] = runtime
+
+    async def current(subject, *_args, **_kwargs):
+        return subject
+
+    async def no_processes(_user_id: int):
+        return ()
+
+    monkeypatch.setattr(broker, "_guarded_transition", current)
+    monkeypatch.setattr(broker_module, "_profile_process_ids", no_processes)
+    return broker, runtime, session, runtime_task
+
+
+async def _stop_fake_runtime(task: asyncio.Task) -> None:
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
+def _email_otp_request(*, code: str | None = None, csrf: bool = True, origin: str | None = None) -> Request:
+    body = b"" if code is None else json.dumps({"code": code}).encode("utf-8")
+    headers = [(b"host", b"auth.example.com"), (b"content-type", b"application/json")]
+    if csrf:
+        headers.append((b"x-1688-auth-action", b"email-otp"))
+        headers.append((b"sec-fetch-site", b"same-origin"))
+    if origin is not None:
+        headers.append((b"origin", origin.encode("ascii")))
+    received = False
+
+    async def receive():
+        nonlocal received
+        if received:
+            return {"type": "http.request", "body": b"", "more_body": False}
+        received = True
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "scheme": "https",
+            "path": "/auth/1688/safe-token/email-verification",
+            "headers": headers,
+            "server": ("auth.example.com", 443),
+            "client": ("127.0.0.1", 12345),
+        },
+        receive,
+    )
 
 
 def test_auth_browser_challenge_completion_uses_exact_profile_and_marks_connected(
@@ -316,6 +493,471 @@ def test_auth_browser_challenge_completion_uses_exact_profile_and_marks_connecte
         assert user_session is not None
         assert user_session.auth_status == User1688AuthStatus.CONNECTED.value
         await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_email_code_request_clicks_one_visible_main_page_control(monkeypatch, tmp_path: Path) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        request_control = FakeActionLocator(
+            actions,
+            action="request_code_clicked",
+            text="\u70b9\u51fb\u514d\u8d39\u83b7\u53d6",
+        )
+        page = FakeAuthPage(
+            body_text=_EMAIL_CHALLENGE_BODY,
+            selector_locators={
+                broker_module._EMAIL_CODE_REQUEST_SELECTOR: [request_control],
+            },
+        )
+        page.url = "https://passport.taobao.com/iv/identity_verify.htm"
+        broker, runtime, session, task = await _install_live_email_runtime(
+            monkeypatch, tmp_path, page
+        )
+        try:
+            status = await broker.request_email_verification_code_for_session(session)
+            assert actions == ["request_code_clicked"]
+            assert status.status == "email_verification_required"
+            assert status.masked_email == "b***r@example.com"
+            assert status.email_code_request_cooldown_seconds == 60
+            assert runtime.page is page
+            assert runtime.task is task
+        finally:
+            await _stop_fake_runtime(task)
+
+    asyncio.run(run())
+
+
+def test_email_code_request_clicks_visible_iframe_control(monkeypatch, tmp_path: Path) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        control = FakeActionLocator(
+            actions,
+            action="iframe_request_clicked",
+            text="\u70b9\u51fb\u514d\u8d39\u83b7\u53d6",
+        )
+        frame = FakeAuthFrame(
+            url="https://passport.taobao.com/iv/identity_verify.htm",
+            body_text=_EMAIL_CHALLENGE_BODY,
+            selector_locators={broker_module._EMAIL_CODE_REQUEST_SELECTOR: [control]},
+        )
+        page = FakeAuthPage(body_text="public shell", frames=[frame])
+        broker, _runtime, session, task = await _install_live_email_runtime(
+            monkeypatch, tmp_path, page
+        )
+        try:
+            await broker.request_email_verification_code_for_session(session)
+            assert actions == ["iframe_request_clicked"]
+        finally:
+            await _stop_fake_runtime(task)
+
+    asyncio.run(run())
+
+
+def test_email_code_request_rejects_ambiguous_controls_and_captcha(monkeypatch, tmp_path: Path) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        controls = [
+            FakeActionLocator(actions, action="must_not_click", text="\u70b9\u51fb\u514d\u8d39\u83b7\u53d6"),
+            FakeActionLocator(actions, action="must_not_click", text="\u70b9\u51fb\u514d\u8d39\u83b7\u53d6"),
+        ]
+        page = FakeAuthPage(
+            body_text=_EMAIL_CHALLENGE_BODY,
+            selector_locators={broker_module._EMAIL_CODE_REQUEST_SELECTOR: controls},
+        )
+        broker, _runtime, session, task = await _install_live_email_runtime(
+            monkeypatch, tmp_path, page
+        )
+        try:
+            with pytest.raises(AuthBrowserEmailOtpError) as ambiguous:
+                await broker.request_email_verification_code_for_session(session)
+            assert ambiguous.value.code == "manual_verification_required"
+            assert actions == []
+
+            page.body_text = f"{_EMAIL_CHALLENGE_BODY} \u8bf7\u62d6\u52a8\u6ed1\u5757"
+            page.selector_locators[broker_module._EMAIL_CODE_REQUEST_SELECTOR] = [controls[0]]
+            with pytest.raises(AuthBrowserEmailOtpError) as captcha:
+                await broker.request_email_verification_code_for_session(session)
+            assert captcha.value.code == "manual_verification_required"
+            assert actions == []
+
+            page.body_text = _EMAIL_CHALLENGE_BODY
+            page.selector_locators[broker_module._EMAIL_CODE_REQUEST_SELECTOR] = [
+                FakeActionLocator(
+                    actions,
+                    action="must_not_click",
+                    text="\u70b9\u51fb\u514d\u8d39\u83b7\u53d6",
+                    enabled=False,
+                )
+            ]
+            with pytest.raises(AuthBrowserEmailOtpError) as disabled:
+                await broker.request_email_verification_code_for_session(session)
+            assert disabled.value.code == "email_code_request_cooldown"
+            assert disabled.value.retry_after_seconds == 60
+            assert actions == []
+        finally:
+            await _stop_fake_runtime(task)
+
+    asyncio.run(run())
+
+
+def test_email_code_request_enforces_runtime_cooldown(monkeypatch, tmp_path: Path) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        control = FakeActionLocator(
+            actions,
+            action="request_code_clicked",
+            text="\u70b9\u51fb\u514d\u8d39\u83b7\u53d6",
+        )
+        page = FakeAuthPage(
+            body_text=_EMAIL_CHALLENGE_BODY,
+            selector_locators={broker_module._EMAIL_CODE_REQUEST_SELECTOR: [control]},
+        )
+        broker, _runtime, session, task = await _install_live_email_runtime(
+            monkeypatch, tmp_path, page
+        )
+        try:
+            await broker.request_email_verification_code_for_session(session)
+            with pytest.raises(AuthBrowserEmailOtpError) as repeated:
+                await broker.request_email_verification_code_for_session(session)
+            assert repeated.value.code == "email_code_request_cooldown"
+            assert repeated.value.retry_after_seconds == 60
+            assert actions == ["request_code_clicked"]
+        finally:
+            await _stop_fake_runtime(task)
+
+    asyncio.run(run())
+
+
+def test_email_otp_submit_fills_iframe_confirms_and_enters_existing_reconciliation(
+    monkeypatch,
+    tmp_path: Path,
+    caplog,
+) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        page = FakeAuthPage(body_text="public shell")
+
+        def complete_challenge() -> None:
+            page.body_text = "\u9000\u51fa\u767b\u5f55 \u4e70\u5bb6\u4e2d\u5fc3"
+            page.url = "https://work.1688.com/home"
+            frame.detached = True
+
+        otp_input = FakeActionLocator(actions, action="unused_input")
+        confirm = FakeActionLocator(
+            actions,
+            action="confirm_clicked",
+            text="\u786e\u5b9a",
+            on_click=complete_challenge,
+        )
+        frame = FakeAuthFrame(
+            url="https://passport.taobao.com/iv/identity_verify.htm",
+            body_text=_EMAIL_CHALLENGE_BODY,
+            selector_locators={
+                broker_module._EMAIL_OTP_INPUT_SELECTOR: [otp_input],
+                broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [confirm],
+            },
+        )
+        page.frames = [frame]
+        broker, runtime, session, task = await _install_live_email_runtime(
+            monkeypatch, tmp_path, page
+        )
+        try:
+            status = await broker.submit_email_verification_code_for_session(session, "739104")
+            assert actions == ["otp_filled", "confirm_clicked"]
+            assert otp_input.fill_count == 1
+            assert otp_input.filled_lengths == [6]
+            assert status.status == "waiting"
+            assert runtime.cold_verification_requested is True
+            assert runtime.suppress_challenge_screenshots is False
+            assert "screenshot" not in page.actions
+            assert "739104" not in caplog.text
+        finally:
+            await _stop_fake_runtime(task)
+
+    asyncio.run(run())
+
+
+def test_email_otp_submit_completes_existing_warm_shutdown_cold_verification_flow(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        profile_root = tmp_path / "browser_profiles_commercial"
+        monkeypatch.setenv("PUBLIC_1688_AUTH_BASE_URL", "https://auth.example.com/auth/1688")
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
+        engine, Session = await _make_db(tmp_path, monkeypatch, "broker_email_otp_connected.db")
+        async with Session() as db_session:
+            created = await create_user_1688_auth_session(42, session=db_session)
+            await db_session.commit()
+        consumed = await consume_user_1688_auth_session_token(created.raw_token)
+        assert consumed.session is not None
+
+        actions: list[str] = []
+        warm_state = {"status": "email_verification_required"}
+        release_poll = asyncio.Event()
+        email_seen = asyncio.Event()
+        page = FakeAuthPage(body_text=_EMAIL_CHALLENGE_BODY)
+
+        def complete_challenge() -> None:
+            warm_state["status"] = "connected"
+            page.body_text = "\u9000\u51fa\u767b\u5f55 \u4e70\u5bb6\u4e2d\u5fc3"
+            page.url = "https://work.1688.com/home"
+            page.selector_locators.clear()
+            release_poll.set()
+
+        otp_input = FakeActionLocator(actions, action="unused_input")
+        confirm = FakeActionLocator(
+            actions,
+            action="confirm_clicked",
+            text="\u786e\u5b9a",
+            on_click=complete_challenge,
+        )
+        page.selector_locators = {
+            broker_module._EMAIL_OTP_INPUT_SELECTOR: [otp_input],
+            broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [confirm],
+        }
+        cold_page = FakeAuthPage(body_text="\u9000\u51fa\u767b\u5f55 \u4e70\u5bb6\u4e2d\u5fc3")
+        contexts = iter((FakeAuthContext(page), FakeAuthContext(cold_page)))
+        opened_profiles: list[Path] = []
+        contexts_closed = 0
+
+        class FakeLease:
+            acquired = True
+            held = True
+
+            def release(self) -> None:
+                self.held = False
+
+        lease = FakeLease()
+
+        async def fake_acquire(**_kwargs):
+            return lease
+
+        @asynccontextmanager
+        async def fake_context(profile_dir: Path, *, strict_close_result=None):
+            nonlocal contexts_closed
+            opened_profiles.append(profile_dir)
+            try:
+                yield next(contexts)
+            finally:
+                contexts_closed += 1
+                _finish_strict_shutdown(strict_close_result)
+
+        async def fake_cleanup(_user_id: int):
+            return SimpleNamespace(final_busy=False)
+
+        async def fake_detect(candidate, **_kwargs):
+            if candidate is cold_page or warm_state["status"] == "connected":
+                return AuthPageDetection(
+                    status="connected",
+                    current_url="https://work.1688.com/home",
+                    qr_scanned=True,
+                    phone_confirmation_pending=False,
+                    reason="authenticated_navigation_found",
+                )
+            email_seen.set()
+            return AuthPageDetection(
+                status="email_verification_required",
+                current_url="https://passport.taobao.com/iv/identity_verify.htm",
+                qr_scanned=True,
+                phone_confirmation_pending=False,
+                reason="email_verification_required",
+                security_challenge_detected=True,
+                email_challenge_detected=True,
+                challenge_evidence=("text_email_verification",),
+                masked_email="b***r@example.com",
+            )
+
+        async def controlled_sleep(seconds: float) -> None:
+            if seconds < 1:
+                await release_poll.wait()
+
+        monkeypatch.setattr(broker_module, "open_persistent_1688_context_for_profile", fake_context)
+        monkeypatch.setattr(broker_module, "acquire_1688_browser_profile_lock", fake_acquire)
+        monkeypatch.setattr(broker_module, "_cleanup_profile", fake_cleanup)
+        monkeypatch.setattr(broker_module, "inspect_1688_auth_page", fake_detect)
+        broker = User1688AuthBrowserBroker(poll_interval_seconds=0.05, sleep=controlled_sleep)
+
+        try:
+            await broker.start(consumed.session)
+            await asyncio.wait_for(email_seen.wait(), timeout=1)
+            submitted = await broker.submit_email_verification_code_for_session(
+                consumed.session,
+                "739104",
+            )
+            assert submitted.status in {"waiting", "connected"}
+            await broker.wait_until_complete(consumed.session.id)
+            final_status = await broker.get_runtime_state(consumed.session)
+            expected_profile = (profile_root / "client_42").resolve(strict=False)
+            assert final_status.status == "connected"
+            assert opened_profiles == [expected_profile, expected_profile]
+            assert contexts_closed == 2
+            assert lease.held is False
+            assert actions == ["otp_filled", "confirm_clicked"]
+            assert "screenshot" not in page.actions
+            assert cold_page.actions == ["goto:https://work.1688.com/home", "screenshot"]
+            async with Session() as db_session:
+                auth_record = await db_session.get(User1688AuthSession, consumed.session.id)
+                user_session = await get_user_1688_session(42, session=db_session)
+            assert auth_record is not None
+            assert auth_record.status == User1688AuthSessionStatus.CONNECTED.value
+            assert user_session is not None
+            assert user_session.auth_status == User1688AuthStatus.CONNECTED.value
+        finally:
+            release_poll.set()
+            await broker.shutdown()
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_email_otp_submit_cancellation_clears_input_and_preserves_runtime(
+    monkeypatch,
+    tmp_path: Path,
+    caplog,
+) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        click_started = asyncio.Event()
+        release_click = asyncio.Event()
+
+        class BlockingConfirm(FakeActionLocator):
+            async def click(self, **_kwargs) -> None:
+                click_started.set()
+                await release_click.wait()
+
+        otp_input = FakeActionLocator(actions, action="unused_input")
+        confirm = BlockingConfirm(actions, action="must_not_complete", text="\u786e\u5b9a")
+        page = FakeAuthPage(
+            body_text=_EMAIL_CHALLENGE_BODY,
+            selector_locators={
+                broker_module._EMAIL_OTP_INPUT_SELECTOR: [otp_input],
+                broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [confirm],
+            },
+        )
+        broker, runtime, session, runtime_task = await _install_live_email_runtime(
+            monkeypatch, tmp_path, page
+        )
+        submit_task = asyncio.create_task(
+            broker.submit_email_verification_code_for_session(session, "739104")
+        )
+        try:
+            await asyncio.wait_for(click_started.wait(), timeout=1)
+            submit_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await submit_task
+            assert actions == ["otp_filled", "otp_cleared"]
+            assert otp_input.filled_lengths == [6, 0]
+            assert runtime.suppress_challenge_screenshots is False
+            assert runtime.task is runtime_task and not runtime_task.done()
+            assert "screenshot" not in page.actions
+            assert "739104" not in caplog.text
+        finally:
+            release_click.set()
+            await _stop_fake_runtime(runtime_task)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("invalid_code", ["", "12345", "1234567", "12a456", "\uff11\uff12\uff13\uff14\uff15\uff16"])
+def test_email_otp_route_rejects_non_six_ascii_digits(monkeypatch, invalid_code: str) -> None:
+    async def run() -> None:
+        calls: list[str] = []
+
+        async def require_session(_raw_token: str):
+            return SimpleNamespace(id=701)
+
+        class FakeBroker:
+            async def submit_email_verification_code_for_session(self, _session, _code):
+                calls.append("called")
+                raise AssertionError("broker must not receive an invalid OTP")
+
+        monkeypatch.setattr(auth_1688_route, "_require_accessible_auth_session", require_session)
+        monkeypatch.setattr(auth_1688_route, "user_1688_auth_browser_broker", FakeBroker())
+        with pytest.raises(Exception) as exc_info:
+            await auth_1688_route.submit_1688_email_verification_code(
+                "safe-token",
+                _email_otp_request(code=invalid_code, origin="https://auth.example.com"),
+            )
+        assert getattr(exc_info.value, "status_code", None) == 422
+        if invalid_code:
+            assert invalid_code not in str(getattr(exc_info.value, "detail", ""))
+        assert calls == []
+
+    asyncio.run(run())
+
+
+def test_email_otp_routes_require_csrf_and_never_echo_code(monkeypatch) -> None:
+    async def run() -> None:
+        session = SimpleNamespace(id=701)
+        received_lengths: list[int] = []
+
+        async def require_session(raw_token: str):
+            assert raw_token == "safe-token"
+            return session
+
+        class FakeBroker:
+            async def submit_email_verification_code_for_session(self, received_session, code):
+                assert received_session is session
+                received_lengths.append(len(code))
+                return AuthBrowserStatusView(701, "email_verification_required", False)
+
+        monkeypatch.setattr(auth_1688_route, "_require_accessible_auth_session", require_session)
+        monkeypatch.setattr(auth_1688_route, "user_1688_auth_browser_broker", FakeBroker())
+        with pytest.raises(Exception) as missing_csrf:
+            await auth_1688_route.submit_1688_email_verification_code(
+                "safe-token",
+                _email_otp_request(code="739104", csrf=False),
+            )
+        assert getattr(missing_csrf.value, "status_code", None) == 403
+
+        with pytest.raises(Exception) as cross_origin:
+            await auth_1688_route.submit_1688_email_verification_code(
+                "safe-token",
+                _email_otp_request(code="739104", origin="https://evil.example"),
+            )
+        assert getattr(cross_origin.value, "status_code", None) == 403
+
+        response = await auth_1688_route.submit_1688_email_verification_code(
+            "safe-token",
+            _email_otp_request(code="739104", origin="https://auth.example.com"),
+        )
+        assert response.status_code == 200
+        assert b"739104" not in response.body
+        assert received_lengths == [6]
+
+    asyncio.run(run())
+
+
+def test_email_otp_stale_session_guard_rejects_action_without_click(monkeypatch, tmp_path: Path) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        control = FakeActionLocator(
+            actions,
+            action="must_not_click",
+            text="\u70b9\u51fb\u514d\u8d39\u83b7\u53d6",
+        )
+        page = FakeAuthPage(
+            body_text=_EMAIL_CHALLENGE_BODY,
+            selector_locators={broker_module._EMAIL_CODE_REQUEST_SELECTOR: [control]},
+        )
+        broker, _runtime, session, task = await _install_live_email_runtime(
+            monkeypatch, tmp_path, page
+        )
+
+        async def stale(*_args, **_kwargs):
+            return None
+
+        monkeypatch.setattr(broker, "_guarded_transition", stale)
+        try:
+            with pytest.raises(AuthBrowserEmailOtpError) as blocked:
+                await broker.request_email_verification_code_for_session(session)
+            assert blocked.value.code == "auth_session_not_current"
+            assert actions == []
+        finally:
+            await _stop_fake_runtime(task)
 
     asyncio.run(run())
 
@@ -1691,9 +2333,13 @@ def test_status_and_check_login_reconcile_scan_success_to_connected(
             assert waiting_payload["status"] == "waiting_for_phone_confirm"
             assert waiting_payload["qr_scanned"] is True
             assert waiting_payload["phone_confirmation_pending"] is True
-            assert waiting_payload["login_detection_reason"] == "qr_scanned_waiting_phone_confirmation"
-            assert waiting_payload["pages_count"] == 2
-            assert "\u626b\u63cf\u6210\u529f" in waiting_payload["qr_state_text"]
+            assert "login_detection_reason" not in waiting_payload
+            assert "pages_count" not in waiting_payload
+            assert "qr_state_text" not in waiting_payload
+            internal_waiting = await broker.get_runtime_state(consumed.session)
+            assert internal_waiting.login_detection_reason == "qr_scanned_waiting_phone_confirmation"
+            assert internal_waiting.pages_count == 2
+            assert "\u626b\u63cf\u6210\u529f" in (internal_waiting.qr_state_text or "")
 
             async with Session() as db_session:
                 waiting_auth_record = await db_session.get(User1688AuthSession, consumed.session.id)
@@ -1714,11 +2360,13 @@ def test_status_and_check_login_reconcile_scan_success_to_connected(
             challenge_response = await auth_1688_route.check_1688_login("safe-token")
             challenge_payload = json.loads(challenge_response.body)
             assert challenge_payload["status"] == "email_verification_required"
-            assert challenge_payload["security_challenge_detected"] is True
-            assert challenge_payload["email_challenge_detected"] is True
             assert challenge_payload["phone_confirmation_pending"] is False
+            assert "security_challenge_detected" not in challenge_payload
+            assert "email_challenge_detected" not in challenge_payload
             assert broker._runtimes[consumed.session.id].page is login_page
             assert broker._runtimes[consumed.session.id].cold_verification_requested is False
+            assert broker._runtimes[consumed.session.id].security_challenge_detected is True
+            assert broker._runtimes[consumed.session.id].email_challenge_detected is True
             async with Session() as db_session:
                 challenged_record = await db_session.get(User1688AuthSession, consumed.session.id)
             assert challenged_record is not None
@@ -1733,8 +2381,9 @@ def test_status_and_check_login_reconcile_scan_success_to_connected(
             connected_payload = json.loads(connected_response.body)
 
             assert connected_payload["status"] == "waiting"
-            assert connected_payload["last_error"] is None
-            assert connected_payload["login_detection_reason"] == "cold_verification_pending"
+            assert "last_error" not in connected_payload
+            assert "login_detection_reason" not in connected_payload
+            assert broker._runtimes[consumed.session.id].login_detection_reason == "cold_verification_pending"
             async with Session() as db_session:
                 candidate_record = await db_session.get(User1688AuthSession, consumed.session.id)
                 candidate_user = await get_user_1688_session(42, session=db_session)
@@ -1908,34 +2557,22 @@ def test_auth_status_and_refresh_routes_expose_qr_state_and_call_broker(monkeypa
             "status": "waiting_for_scan",
             "screenshot_available": True,
             "qr_expired": True,
-            "runtime_active": True,
-            "browser_process_ids": [],
-            "last_error": None,
-            "current_url": None,
             "qr_scanned": False,
             "phone_confirmation_pending": False,
-            "login_detection_reason": None,
-            "pages_count": 0,
-            "qr_state_text": None,
-            "security_challenge_detected": False,
-            "email_challenge_detected": False,
+            "masked_email": None,
+            "email_code_request_cooldown_seconds": 0,
+            "message": None,
         }
         assert json.loads(refresh_response.body) == {
             "ok": True,
             "status": "waiting_for_scan",
             "screenshot_available": True,
             "qr_expired": False,
-            "runtime_active": True,
-            "browser_process_ids": [],
-            "last_error": None,
-            "current_url": None,
             "qr_scanned": False,
             "phone_confirmation_pending": False,
-            "login_detection_reason": None,
-            "pages_count": 0,
-            "qr_state_text": None,
-            "security_challenge_detected": False,
-            "email_challenge_detected": False,
+            "masked_email": None,
+            "email_code_request_cooldown_seconds": 0,
+            "message": None,
         }
         assert broker.refresh_calls == [session]
 
@@ -1963,7 +2600,6 @@ def test_refresh_qr_route_returns_clear_error_when_runtime_is_inactive(monkeypat
             "ok": False,
             "error": "auth_browser_runtime_not_active",
             "status": None,
-            "last_error": None,
             "recoverable": False,
             "message": "The auth browser request could not be completed.",
         }
@@ -1989,15 +2625,37 @@ def test_auth_browser_html_has_separate_qr_refresh_and_full_screenshot_link() ->
     assert "/auth/1688/safe-token/check-login" in html
     assert "I confirmed on phone / Check login now" in html
     assert "Restart auth browser" in html
-    assert "runtime_active" in html
-    assert "last_error" in html
+    assert "Request verification code" in html
+    assert "Enter 6-digit code" in html
+    assert "Confirm code" in html
+    assert "/auth/1688/safe-token/email-verification/request-code" in html
+    assert "/auth/1688/safe-token/email-verification/submit-code" in html
+    assert "X-1688-Auth-Action" in html
     assert "method:'POST'" in html
-    assert (
-        "Taobao requires additional security verification. Open the live VPS browser "
-        "through noVNC and complete the email verification manually."
-    ) in html
-    assert "security_challenge_detected" in html
-    assert "email_challenge_detected" in html
+    assert "Taobao requires an email verification code." in html
+    assert "Browser process IDs" not in html
+    assert "runtime_active" not in html
+    assert "current_url" not in html
+    assert "login_detection_reason" not in html
+    assert "last_error" not in html
+
+    email_html = auth_1688_route._auth_browser_page(
+        raw_token="safe-token",
+        masked_profile="client_****0017",
+        initial_status="email_verification_required",
+        screenshot_available=True,
+        masked_email="b***r@example.com",
+    )
+    assert "b***r@example.com" in email_html
+    assert 'id="email-verification" style=""' in email_html
+    assert 'id="auth-shot"' in email_html and 'style="display:none"' in email_html
+    assert "buyer@example.com" not in auth_1688_route._auth_browser_page(
+        raw_token="safe-token",
+        masked_profile="client_****0017",
+        initial_status="email_verification_required",
+        screenshot_available=False,
+        masked_email="buyer@example.com",
+    )
 
 
 def test_status_with_missing_runtime_starts_browser_again(monkeypatch) -> None:
@@ -2027,13 +2685,13 @@ def test_status_with_missing_runtime_starts_browser_again(monkeypatch) -> None:
 
         assert response.status_code == 200
         assert json.loads(response.body)["status"] == "browser_starting"
-        assert json.loads(response.body)["runtime_active"] is True
+        assert "runtime_active" not in json.loads(response.body)
         assert broker.start_calls == [session]
 
     asyncio.run(run())
 
 
-def test_failed_session_exposes_last_error_in_status_html_and_screenshot(monkeypatch) -> None:
+def test_failed_session_hides_internal_error_in_status_html_and_screenshot(monkeypatch) -> None:
     async def run() -> None:
         session = SimpleNamespace(id=31, status="failed", is_expired=False)
         failed = AuthBrowserStatusView(
@@ -2066,31 +2724,24 @@ def test_failed_session_exposes_last_error_in_status_html_and_screenshot(monkeyp
             initial_status=failed.status,
             screenshot_available=False,
             runtime_active=False,
-            last_error=failed.last_error,
         )
 
-        assert json.loads(status_response.body)["last_error"] == failed.last_error
+        assert "last_error" not in json.loads(status_response.body)
+        assert failed.last_error not in status_response.body.decode("utf-8")
         assert screenshot_response.status_code == 409
         assert json.loads(screenshot_response.body) == {
             "ok": False,
             "status": "failed",
             "screenshot_available": False,
             "qr_expired": False,
-            "runtime_active": False,
-            "browser_process_ids": [],
-            "last_error": failed.last_error,
-            "current_url": None,
             "qr_scanned": False,
             "phone_confirmation_pending": False,
-            "login_detection_reason": None,
-            "pages_count": 0,
-            "qr_state_text": None,
-            "security_challenge_detected": False,
-            "email_challenge_detected": False,
+            "masked_email": None,
+            "email_code_request_cooldown_seconds": 0,
             "error": "auth_browser_failed",
-            "message": failed.last_error,
+            "message": "The auth browser failed. Restart it or create a new login link.",
         }
-        assert failed.last_error in html
+        assert failed.last_error not in html
         assert "Restart auth browser" in html
 
     asyncio.run(run())
@@ -2214,7 +2865,7 @@ def test_restart_endpoint_calls_broker_restart_method(monkeypatch) -> None:
 
         assert response.status_code == 200
         assert json.loads(response.body)["restarted"] is True
-        assert json.loads(response.body)["runtime_active"] is True
+        assert "runtime_active" not in json.loads(response.body)
         assert broker.calls == [session]
 
     asyncio.run(run())
