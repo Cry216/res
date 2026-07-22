@@ -75,6 +75,15 @@ class FakeActionLocator:
         aria_label: str | None = None,
         bounding_box_exists: bool = True,
         on_click=None,
+        on_fill=None,
+        maxlength: str | None = None,
+        inputmode: str | None = None,
+        autocomplete: str | None = None,
+        placeholder: str | None = None,
+        name: str | None = None,
+        element_id: str | None = None,
+        fill_error: bool = False,
+        click_error: bool = False,
     ) -> None:
         self.actions = actions
         self.action = action
@@ -88,6 +97,15 @@ class FakeActionLocator:
         self.aria_label = aria_label
         self.bounding_box_exists = bounding_box_exists
         self.on_click = on_click
+        self.on_fill = on_fill
+        self.maxlength = maxlength
+        self.inputmode = inputmode
+        self.autocomplete = autocomplete
+        self.placeholder = placeholder
+        self.name = name
+        self.element_id = element_id
+        self.fill_error = fill_error
+        self.click_error = click_error
         self.fill_count = 0
         self.filled_lengths: list[int] = []
 
@@ -112,6 +130,18 @@ class FakeActionLocator:
             return self.role
         if name == "aria-label":
             return self.aria_label
+        if name == "maxlength":
+            return self.maxlength
+        if name == "inputmode":
+            return self.inputmode
+        if name == "autocomplete":
+            return self.autocomplete
+        if name == "placeholder":
+            return self.placeholder
+        if name == "name":
+            return self.name
+        if name == "id":
+            return self.element_id
         return None
 
     async def evaluate(self, _expression: str):
@@ -123,14 +153,20 @@ class FakeActionLocator:
         return {"x": 1, "y": 1, "width": 10, "height": 10}
 
     async def click(self, **_kwargs) -> None:
+        if self.click_error:
+            raise RuntimeError("safe fake click failure")
         self.actions.append(self.action)
         if self.on_click is not None:
             self.on_click()
 
     async def fill(self, value: str, **_kwargs) -> None:
+        if self.fill_error:
+            raise RuntimeError("safe fake fill failure")
         self.fill_count += 1
         self.filled_lengths.append(len(value))
         self.actions.append("otp_cleared" if not value else "otp_filled")
+        if self.on_fill is not None:
+            self.on_fill(value)
 
 
 class FakeLocatorCollection:
@@ -302,6 +338,19 @@ def _email_request_locators(*controls: FakeActionLocator) -> dict[str, list[Fake
             FakeActionLocator([], action="unused_otp", tag="input", input_type="text")
         ],
     }
+
+
+def _otp_input(actions: list[str], **kwargs) -> FakeActionLocator:
+    return FakeActionLocator(
+        actions,
+        action="unused_input",
+        tag="input",
+        input_type="text",
+        maxlength="6",
+        inputmode="numeric",
+        autocomplete="one-time-code",
+        **kwargs,
+    )
 
 
 async def _install_live_email_runtime(
@@ -972,6 +1021,7 @@ def test_email_otp_submit_fills_iframe_confirms_and_enters_existing_reconciliati
     caplog,
 ) -> None:
     async def run() -> None:
+        caplog.set_level("INFO", logger=broker_module.__name__)
         actions: list[str] = []
         page = FakeAuthPage(body_text="public shell")
 
@@ -980,7 +1030,7 @@ def test_email_otp_submit_fills_iframe_confirms_and_enters_existing_reconciliati
             page.url = "https://work.1688.com/home"
             frame.detached = True
 
-        otp_input = FakeActionLocator(actions, action="unused_input")
+        otp_input = _otp_input(actions)
         confirm = FakeActionLocator(
             actions,
             action="confirm_clicked",
@@ -1008,6 +1058,7 @@ def test_email_otp_submit_fills_iframe_confirms_and_enters_existing_reconciliati
             assert runtime.cold_verification_requested is True
             assert runtime.suppress_challenge_screenshots is False
             assert "screenshot" not in page.actions
+            assert '"final_reason_code":"email_otp_submitted_confirmed"' in caplog.text
             assert "739104" not in caplog.text
         finally:
             await _stop_fake_runtime(task)
@@ -1043,7 +1094,7 @@ def test_email_otp_submit_completes_existing_warm_shutdown_cold_verification_flo
             page.selector_locators.clear()
             release_poll.set()
 
-        otp_input = FakeActionLocator(actions, action="unused_input")
+        otp_input = _otp_input(actions)
         confirm = FakeActionLocator(
             actions,
             action="confirm_clicked",
@@ -1132,7 +1183,7 @@ def test_email_otp_submit_completes_existing_warm_shutdown_cold_verification_flo
             assert contexts_closed == 2
             assert lease.held is False
             assert actions == ["otp_filled", "confirm_clicked"]
-            assert "screenshot" not in page.actions
+            assert page.body_text == "\u9000\u51fa\u767b\u5f55 \u4e70\u5bb6\u4e2d\u5fc3"
             assert cold_page.actions == ["goto:https://work.1688.com/home", "screenshot"]
             async with Session() as db_session:
                 auth_record = await db_session.get(User1688AuthSession, consumed.session.id)
@@ -1164,7 +1215,7 @@ def test_email_otp_submit_cancellation_clears_input_and_preserves_runtime(
                 click_started.set()
                 await release_click.wait()
 
-        otp_input = FakeActionLocator(actions, action="unused_input")
+        otp_input = _otp_input(actions)
         confirm = BlockingConfirm(actions, action="must_not_complete", text="\u786e\u5b9a")
         page = FakeAuthPage(
             body_text=_EMAIL_CHALLENGE_BODY,
@@ -1193,6 +1244,552 @@ def test_email_otp_submit_cancellation_clears_input_and_preserves_runtime(
         finally:
             release_click.set()
             await _stop_fake_runtime(runtime_task)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("tag", "input_type", "role", "label"),
+    [
+        ("input", "submit", None, "\u786e\u5b9a"),
+        ("a", None, None, "\u786e\u8ba4"),
+        ("div", None, "button", "\u63d0\u4ea4"),
+        ("button", None, None, "\u9a8c\u8bc1"),
+        ("button", None, None, "\u4e0b\u4e00\u6b65"),
+    ],
+)
+def test_email_otp_submit_supports_strong_confirmation_control_types(
+    monkeypatch,
+    tmp_path: Path,
+    tag: str,
+    input_type: str | None,
+    role: str | None,
+    label: str,
+) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        page = FakeAuthPage(body_text=_EMAIL_CHALLENGE_BODY)
+
+        def complete_challenge() -> None:
+            page.body_text = "\u9000\u51fa\u767b\u5f55 \u4e70\u5bb6\u4e2d\u5fc3"
+            page.url = "https://work.1688.com/home"
+            page.selector_locators.clear()
+
+        otp_input = _otp_input(actions)
+        confirm = FakeActionLocator(
+            actions,
+            action="confirm_clicked",
+            text=label,
+            tag=tag,
+            input_type=input_type,
+            role=role,
+            on_click=complete_challenge,
+        )
+        page.selector_locators = {
+            broker_module._EMAIL_OTP_INPUT_SELECTOR: [otp_input],
+            broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [confirm],
+        }
+        broker, _runtime, session, task = await _install_live_email_runtime(
+            monkeypatch, tmp_path, page
+        )
+        try:
+            await broker.submit_email_verification_code_for_session(session, "739104")
+            assert actions == ["otp_filled", "confirm_clicked"]
+        finally:
+            await _stop_fake_runtime(task)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "input_kwargs",
+    [
+        {"input_type": "text", "maxlength": "6"},
+        {"input_type": "tel", "inputmode": "numeric"},
+        {"input_type": "number", "placeholder": "\u8bf7\u8f93\u51656\u4f4d\u9a8c\u8bc1\u7801"},
+    ],
+)
+def test_email_otp_submit_supports_safe_six_digit_input_forms(
+    monkeypatch,
+    tmp_path: Path,
+    input_kwargs: dict[str, str],
+) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        page = FakeAuthPage(body_text=_EMAIL_CHALLENGE_BODY)
+
+        def complete_challenge() -> None:
+            page.body_text = "\u9000\u51fa\u767b\u5f55 \u4e70\u5bb6\u4e2d\u5fc3"
+            page.url = "https://work.1688.com/home"
+            page.selector_locators.clear()
+
+        otp_input = FakeActionLocator(
+            actions,
+            action="unused_input",
+            tag="input",
+            **input_kwargs,
+        )
+        page.selector_locators = {
+            broker_module._EMAIL_OTP_INPUT_SELECTOR: [otp_input],
+            broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [
+                FakeActionLocator(
+                    actions,
+                    action="confirm_clicked",
+                    text="\u786e\u5b9a",
+                    on_click=complete_challenge,
+                )
+            ],
+        }
+        broker, _runtime, session, task = await _install_live_email_runtime(
+            monkeypatch, tmp_path, page
+        )
+        try:
+            await broker.submit_email_verification_code_for_session(session, "739104")
+            assert actions == ["otp_filled", "confirm_clicked"]
+        finally:
+            await _stop_fake_runtime(task)
+
+    asyncio.run(run())
+
+
+def test_email_otp_submit_rejects_input_and_confirm_on_different_surfaces(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        confirm = FakeActionLocator(actions, action="must_not_click", text="\u786e\u8ba4")
+        page = FakeAuthPage(
+            body_text=_EMAIL_CHALLENGE_BODY,
+            selector_locators={broker_module._EMAIL_OTP_INPUT_SELECTOR: [_otp_input(actions)]},
+            frames=[
+                FakeAuthFrame(
+                    body_text="\u786e\u8ba4",
+                    selector_locators={broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [confirm]},
+                )
+            ],
+        )
+        broker, _runtime, session, task = await _install_live_email_runtime(
+            monkeypatch, tmp_path, page
+        )
+        try:
+            with pytest.raises(AuthBrowserEmailOtpError) as blocked:
+                await broker.submit_email_verification_code_for_session(session, "739104")
+            assert blocked.value.code == "email_otp_confirm_not_found"
+            assert actions == []
+        finally:
+            await _stop_fake_runtime(task)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("surface_case", "expected"),
+    [
+        ("challenge_not_current", "email_otp_challenge_not_current"),
+        ("surface_not_found", "email_otp_surface_not_found"),
+        ("surface_ambiguous", "email_otp_surface_ambiguous"),
+        ("input_not_found", "email_otp_input_not_found"),
+    ],
+)
+def test_email_otp_submit_surface_resolution_uses_exact_reason_codes(
+    surface_case: str,
+    expected: str,
+) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        body_text = (
+            "\u9000\u51fa\u767b\u5f55 \u4e70\u5bb6\u4e2d\u5fc3"
+            if surface_case == "challenge_not_current"
+            else "\u90ae\u7bb1\u9a8c\u8bc1\u7801\u9a8c\u8bc1 \u70b9\u51fb\u514d\u8d39\u83b7\u53d6 6\u4f4d\u6570\u5b57 \u786e\u5b9a"
+            if surface_case == "surface_not_found"
+            else _EMAIL_CHALLENGE_BODY
+        )
+        locators = {
+            broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [
+                FakeActionLocator(actions, action="must_not_click", text="\u786e\u5b9a")
+            ]
+        }
+        if surface_case != "input_not_found":
+            locators[broker_module._EMAIL_OTP_INPUT_SELECTOR] = [_otp_input(actions)]
+        frames = []
+        if surface_case == "surface_ambiguous":
+            frames.append(
+                FakeAuthFrame(
+                    body_text=_EMAIL_CHALLENGE_BODY,
+                    selector_locators={
+                        broker_module._EMAIL_OTP_INPUT_SELECTOR: [_otp_input(actions)],
+                        broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [
+                            FakeActionLocator(
+                                actions,
+                                action="must_not_click",
+                                text="\u786e\u8ba4",
+                            )
+                        ],
+                    },
+                )
+            )
+        page = FakeAuthPage(
+            body_text=body_text,
+            selector_locators=locators,
+            frames=frames,
+        )
+        with pytest.raises(AuthBrowserEmailOtpError) as blocked:
+            await broker_module._resolve_email_otp_surface_target(page, action="submit_code")
+        assert blocked.value.code == expected
+        assert actions == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("candidate_kind", "expected"),
+    [
+        ("input", "email_otp_input_ambiguous"),
+        ("confirm", "email_otp_confirm_ambiguous"),
+    ],
+)
+def test_email_otp_submit_rejects_ambiguous_candidates(
+    monkeypatch,
+    tmp_path: Path,
+    candidate_kind: str,
+    expected: str,
+) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        inputs = [_otp_input(actions), _otp_input(actions)] if candidate_kind == "input" else [_otp_input(actions)]
+        confirms = (
+            [FakeActionLocator(actions, action="must_not_click", text="\u786e\u5b9a")]
+            if candidate_kind == "input"
+            else [
+                FakeActionLocator(actions, action="must_not_click", text="\u786e\u5b9a"),
+                FakeActionLocator(actions, action="must_not_click", text="\u786e\u8ba4"),
+            ]
+        )
+        page = FakeAuthPage(
+            body_text=_EMAIL_CHALLENGE_BODY,
+            selector_locators={
+                broker_module._EMAIL_OTP_INPUT_SELECTOR: inputs,
+                broker_module._EMAIL_CODE_CONFIRM_SELECTOR: confirms,
+            },
+        )
+        broker, _runtime, session, task = await _install_live_email_runtime(
+            monkeypatch, tmp_path, page
+        )
+        try:
+            with pytest.raises(AuthBrowserEmailOtpError) as blocked:
+                await broker.submit_email_verification_code_for_session(session, "739104")
+            assert blocked.value.code == expected
+            assert actions == []
+        finally:
+            await _stop_fake_runtime(task)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("visible", "enabled", "expected"),
+    [
+        (False, True, "email_otp_input_not_visible"),
+        (True, False, "email_otp_input_disabled"),
+    ],
+)
+def test_email_otp_submit_rejects_unavailable_input_with_exact_reason(
+    monkeypatch,
+    tmp_path: Path,
+    visible: bool,
+    enabled: bool,
+    expected: str,
+) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        page = FakeAuthPage(
+            body_text=_EMAIL_CHALLENGE_BODY,
+            selector_locators={
+                broker_module._EMAIL_OTP_INPUT_SELECTOR: [
+                    _otp_input(actions, visible=visible, enabled=enabled)
+                ],
+                broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [
+                    FakeActionLocator(actions, action="must_not_click", text="\u786e\u5b9a")
+                ],
+            },
+        )
+        broker, _runtime, session, task = await _install_live_email_runtime(
+            monkeypatch, tmp_path, page
+        )
+        try:
+            with pytest.raises(AuthBrowserEmailOtpError) as blocked:
+                await broker.submit_email_verification_code_for_session(session, "739104")
+            assert blocked.value.code == expected
+            assert actions == []
+        finally:
+            await _stop_fake_runtime(task)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("visible", "enabled", "expected"),
+    [
+        (False, True, "email_otp_confirm_not_visible"),
+        (True, False, "email_otp_confirm_disabled"),
+    ],
+)
+def test_email_otp_submit_rejects_unavailable_confirm_with_exact_reason(
+    monkeypatch,
+    tmp_path: Path,
+    visible: bool,
+    enabled: bool,
+    expected: str,
+) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        page = FakeAuthPage(
+            body_text=_EMAIL_CHALLENGE_BODY,
+            selector_locators={
+                broker_module._EMAIL_OTP_INPUT_SELECTOR: [_otp_input(actions)],
+                broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [
+                    FakeActionLocator(
+                        actions,
+                        action="must_not_click",
+                        text="\u786e\u5b9a",
+                        visible=visible,
+                        enabled=enabled,
+                    )
+                ],
+            },
+        )
+        broker, _runtime, session, task = await _install_live_email_runtime(
+            monkeypatch, tmp_path, page
+        )
+        try:
+            with pytest.raises(AuthBrowserEmailOtpError) as blocked:
+                await broker.submit_email_verification_code_for_session(session, "739104")
+            assert blocked.value.code == expected
+            assert actions == []
+        finally:
+            await _stop_fake_runtime(task)
+
+    asyncio.run(run())
+
+
+def test_email_otp_submit_rejects_frame_detach_before_fill(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        frame = FakeAuthFrame(
+            body_text=_EMAIL_CHALLENGE_BODY,
+            selector_locators={
+                broker_module._EMAIL_OTP_INPUT_SELECTOR: [_otp_input(actions)],
+                broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [
+                    FakeActionLocator(actions, action="must_not_click", text="\u786e\u5b9a")
+                ],
+            },
+        )
+        page = FakeAuthPage(body_text="public shell", frames=[frame])
+        real_resolve = broker_module._resolve_email_otp_surface_target
+
+        async def detach_after_first_resolve(*args, **kwargs):
+            target = await real_resolve(*args, **kwargs)
+            if kwargs.get("action") == "submit_code":
+                frame.detached = True
+            return target
+
+        monkeypatch.setattr(
+            broker_module,
+            "_resolve_email_otp_surface_target",
+            detach_after_first_resolve,
+        )
+        broker, _runtime, session, task = await _install_live_email_runtime(
+            monkeypatch, tmp_path, page
+        )
+        try:
+            with pytest.raises(AuthBrowserEmailOtpError) as blocked:
+                await broker.submit_email_verification_code_for_session(session, "739104")
+            assert blocked.value.code == "email_otp_frame_detached"
+            assert actions == []
+        finally:
+            await _stop_fake_runtime(task)
+
+    asyncio.run(run())
+
+
+def test_email_otp_submit_rejects_frame_detach_before_click(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        frame = FakeAuthFrame(body_text=_EMAIL_CHALLENGE_BODY)
+        frame.selector_locators = {
+            broker_module._EMAIL_OTP_INPUT_SELECTOR: [
+                _otp_input(actions, on_fill=lambda _value: setattr(frame, "detached", True))
+            ],
+            broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [
+                FakeActionLocator(actions, action="must_not_click", text="\u786e\u5b9a")
+            ],
+        }
+        page = FakeAuthPage(body_text="public shell", frames=[frame])
+        broker, _runtime, session, task = await _install_live_email_runtime(
+            monkeypatch, tmp_path, page
+        )
+        try:
+            with pytest.raises(AuthBrowserEmailOtpError) as blocked:
+                await broker.submit_email_verification_code_for_session(session, "739104")
+            assert blocked.value.code == "email_otp_frame_detached"
+            assert actions == ["otp_filled", "otp_cleared"]
+        finally:
+            await _stop_fake_runtime(task)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("failure_stage", "expected"),
+    [
+        ("fill", "email_otp_fill_failed"),
+        ("click", "email_otp_confirm_click_failed"),
+    ],
+)
+def test_email_otp_submit_reports_fill_and_click_exceptions(
+    monkeypatch,
+    tmp_path: Path,
+    failure_stage: str,
+    expected: str,
+) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        page = FakeAuthPage(
+            body_text=_EMAIL_CHALLENGE_BODY,
+            selector_locators={
+                broker_module._EMAIL_OTP_INPUT_SELECTOR: [
+                    _otp_input(actions, fill_error=failure_stage == "fill")
+                ],
+                broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [
+                    FakeActionLocator(
+                        actions,
+                        action="must_not_click",
+                        text="\u786e\u5b9a",
+                        click_error=failure_stage == "click",
+                    )
+                ],
+            },
+        )
+        broker, runtime, session, task = await _install_live_email_runtime(
+            monkeypatch, tmp_path, page
+        )
+        try:
+            with pytest.raises(AuthBrowserEmailOtpError) as blocked:
+                await broker.submit_email_verification_code_for_session(session, "739104")
+            assert blocked.value.code == expected
+            assert runtime.task is task and not task.done()
+            assert runtime.suppress_challenge_screenshots is False
+        finally:
+            await _stop_fake_runtime(task)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("post_click_text", "expected", "evidence_category"),
+    [
+        (None, "email_otp_submit_not_confirmed", "email_challenge_unchanged"),
+        ("\u9a8c\u8bc1\u7801\u9519\u8bef", "email_otp_rejected", "incorrect_code_message"),
+        ("\u9a8c\u8bc1\u7801\u5df2\u8fc7\u671f", "email_otp_expired", "expired_code_message"),
+        (
+            "\u8bf7\u91cd\u65b0\u83b7\u53d6\u9a8c\u8bc1\u7801",
+            "email_otp_requested_again_required",
+            "request_new_code_message",
+        ),
+    ],
+)
+def test_email_otp_submit_classifies_unchanged_and_rejected_results(
+    monkeypatch,
+    tmp_path: Path,
+    caplog,
+    post_click_text: str | None,
+    expected: str,
+    evidence_category: str,
+) -> None:
+    async def run() -> None:
+        caplog.set_level("WARNING", logger=broker_module.__name__)
+        actions: list[str] = []
+        page = FakeAuthPage(body_text=_EMAIL_CHALLENGE_BODY)
+
+        def show_result() -> None:
+            if post_click_text:
+                page.body_text = f"{_EMAIL_CHALLENGE_BODY} {post_click_text}"
+
+        page.selector_locators = {
+            broker_module._EMAIL_OTP_INPUT_SELECTOR: [_otp_input(actions)],
+            broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [
+                FakeActionLocator(
+                    actions,
+                    action="confirm_clicked",
+                    text="\u786e\u5b9a",
+                    on_click=show_result,
+                )
+            ],
+        }
+        broker, runtime, session, task = await _install_live_email_runtime(
+            monkeypatch, tmp_path, page
+        )
+        try:
+            with pytest.raises(AuthBrowserEmailOtpError) as blocked:
+                await broker.submit_email_verification_code_for_session(session, "739104")
+            assert blocked.value.code == expected
+            assert actions == ["otp_filled", "confirm_clicked", "otp_cleared"]
+            assert runtime.status == "email_verification_required"
+            assert runtime.task is task and not task.done()
+            assert runtime.suppress_challenge_screenshots is False
+            assert f'"final_reason_code":"{expected}"' in caplog.text
+            assert f'"post_click_evidence_category":"{evidence_category}"' in caplog.text
+            assert '"selected_surface":true' in caplog.text
+            assert '"candidate_kind":"otp_input"' in caplog.text
+            assert '"maxlength":"6"' in caplog.text
+            assert '"same_challenge_surface":true' in caplog.text
+            assert "739104" not in caplog.text
+        finally:
+            await _stop_fake_runtime(task)
+
+    asyncio.run(run())
+
+
+def test_email_otp_submit_fails_closed_when_captcha_appears_after_click(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        page = FakeAuthPage(body_text=_EMAIL_CHALLENGE_BODY)
+
+        def show_captcha() -> None:
+            page.body_text = f"{_EMAIL_CHALLENGE_BODY} \u8bf7\u62d6\u52a8\u6ed1\u5757"
+
+        page.selector_locators = {
+            broker_module._EMAIL_OTP_INPUT_SELECTOR: [_otp_input(actions)],
+            broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [
+                FakeActionLocator(
+                    actions,
+                    action="confirm_clicked",
+                    text="\u786e\u5b9a",
+                    on_click=show_captcha,
+                )
+            ],
+        }
+        broker, runtime, session, task = await _install_live_email_runtime(
+            monkeypatch, tmp_path, page
+        )
+        try:
+            with pytest.raises(AuthBrowserEmailOtpError) as blocked:
+                await broker.submit_email_verification_code_for_session(session, "739104")
+            assert blocked.value.code == "email_otp_captcha_detected"
+            assert runtime.task is task and not task.done()
+            assert runtime.suppress_challenge_screenshots is False
+        finally:
+            await _stop_fake_runtime(task)
 
     asyncio.run(run())
 
@@ -1262,7 +1859,48 @@ def test_email_otp_routes_require_csrf_and_never_echo_code(monkeypatch) -> None:
         )
         assert response.status_code == 200
         assert b"739104" not in response.body
+        assert json.loads(response.body)["result"] == "email_otp_submitted_confirmed"
         assert received_lengths == [6]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("http_status", "reason_code"),
+    [
+        (404, "auth_token_invalid"),
+        (403, "auth_token_revoked"),
+        (410, "auth_token_expired"),
+    ],
+)
+def test_email_otp_submit_rejects_inaccessible_tokens_before_broker_action(
+    monkeypatch,
+    http_status: int,
+    reason_code: str,
+) -> None:
+    async def run() -> None:
+        broker_calls: list[str] = []
+
+        async def reject_session(_raw_token: str):
+            raise auth_1688_route.HTTPException(
+                status_code=http_status,
+                detail={"code": reason_code, "message": "Login link unavailable."},
+            )
+
+        class FakeBroker:
+            async def submit_email_verification_code_for_session(self, _session, _code):
+                broker_calls.append("called")
+
+        monkeypatch.setattr(auth_1688_route, "_require_accessible_auth_session", reject_session)
+        monkeypatch.setattr(auth_1688_route, "user_1688_auth_browser_broker", FakeBroker())
+        with pytest.raises(auth_1688_route.HTTPException) as blocked:
+            await auth_1688_route.submit_1688_email_verification_code(
+                "wrong-or-stale-token",
+                _email_otp_request(code="739104", origin="https://auth.example.com"),
+            )
+        assert blocked.value.status_code == http_status
+        assert blocked.value.detail["code"] == reason_code
+        assert broker_calls == []
 
     asyncio.run(run())
 
@@ -1283,6 +1921,28 @@ def test_email_otp_routes_require_csrf_and_never_echo_code(monkeypatch) -> None:
         "email_code_click_failed",
         "email_code_click_not_confirmed",
         "email_code_captcha_detected",
+        "email_otp_challenge_not_current",
+        "email_otp_runtime_mismatch",
+        "email_otp_session_not_current",
+        "email_otp_profile_mismatch",
+        "email_otp_captcha_detected",
+        "email_otp_surface_not_found",
+        "email_otp_surface_ambiguous",
+        "email_otp_input_not_found",
+        "email_otp_input_ambiguous",
+        "email_otp_input_not_visible",
+        "email_otp_input_disabled",
+        "email_otp_confirm_not_found",
+        "email_otp_confirm_ambiguous",
+        "email_otp_confirm_not_visible",
+        "email_otp_confirm_disabled",
+        "email_otp_frame_detached",
+        "email_otp_fill_failed",
+        "email_otp_confirm_click_failed",
+        "email_otp_submit_not_confirmed",
+        "email_otp_rejected",
+        "email_otp_expired",
+        "email_otp_requested_again_required",
     ],
 )
 def test_email_code_public_reason_is_safe_and_diagnostics_are_not_exposed(reason_code: str) -> None:
@@ -1345,6 +2005,55 @@ def test_email_otp_stale_session_guard_rejects_action_without_click(monkeypatch,
                 await broker.request_email_verification_code_for_session(session)
             assert blocked.value.code == "email_code_session_not_current"
             assert actions == []
+        finally:
+            await _stop_fake_runtime(task)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("guard_case", "expected"),
+    [
+        ("runtime", "email_otp_runtime_mismatch"),
+        ("profile", "email_otp_profile_mismatch"),
+        ("session", "email_otp_session_not_current"),
+    ],
+)
+def test_email_otp_submit_runtime_guards_use_exact_submit_reason_codes(
+    monkeypatch,
+    tmp_path: Path,
+    guard_case: str,
+    expected: str,
+) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        page = FakeAuthPage(
+            body_text=_EMAIL_CHALLENGE_BODY,
+            selector_locators={
+                broker_module._EMAIL_OTP_INPUT_SELECTOR: [_otp_input(actions)],
+                broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [
+                    FakeActionLocator(actions, action="must_not_click", text="\u786e\u5b9a")
+                ],
+            },
+        )
+        broker, runtime, session, task = await _install_live_email_runtime(
+            monkeypatch, tmp_path, page
+        )
+        if guard_case == "runtime":
+            broker._runtimes.clear()
+        elif guard_case == "profile":
+            session.profile_dir = str((tmp_path / "wrong-profile").resolve(strict=False))
+        else:
+            async def stale(*_args, **_kwargs):
+                return None
+
+            monkeypatch.setattr(broker, "_guarded_transition", stale)
+        try:
+            with pytest.raises(AuthBrowserEmailOtpError) as blocked:
+                await broker.submit_email_verification_code_for_session(session, "739104")
+            assert blocked.value.code == expected
+            assert actions == []
+            assert runtime.task is task and not task.done()
         finally:
             await _stop_fake_runtime(task)
 
@@ -3027,6 +3736,8 @@ def test_auth_browser_html_has_separate_qr_refresh_and_full_screenshot_link() ->
         "messageNode.className='warning';return;}"
     ) in html
     assert "messageNode.textContent=otpActionError||emailVerificationMessage" in html
+    assert "messageNode.textContent=otpActionError||securityVerificationMessage" in html
+    assert "messageNode.textContent=otpActionError||'QR scanned. Confirm login on your phone.'" in html
     assert "Taobao requires an email verification code." in html
     assert "Browser process IDs" not in html
     assert "runtime_active" not in html

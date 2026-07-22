@@ -146,7 +146,8 @@ async def submit_1688_email_verification_code(
         {
             "ok": True,
             **_status_payload(status),
-            "message": "Verification submitted. Checking login status.",
+            "result": "email_otp_submitted_confirmed",
+            "message": "Verification accepted. Checking login status.",
         },
         headers={"Cache-Control": "no-store"},
     )
@@ -472,6 +473,61 @@ def _email_otp_error_message(code: str) -> str:
             "Taobao requires a CAPTCHA. Complete it manually in the secure browser."
         ),
         "email_code_request_failed": "The verification code could not be requested. Retry once.",
+        "email_otp_challenge_not_current": (
+            "The email challenge is no longer current. Refresh login status before retrying."
+        ),
+        "email_otp_runtime_mismatch": (
+            "The login browser changed or stopped. Create a new login link and retry."
+        ),
+        "email_otp_session_not_current": _EXPIRED_LINK_MESSAGE,
+        "email_otp_profile_mismatch": "The personal login profile could not be verified.",
+        "email_otp_captcha_detected": (
+            "Taobao requires a CAPTCHA. Complete it manually in the secure browser."
+        ),
+        "email_otp_surface_not_found": (
+            "Taobao changed the email verification page. Manual verification is required."
+        ),
+        "email_otp_surface_ambiguous": (
+            "Taobao showed more than one email verification form, so nothing was submitted."
+        ),
+        "email_otp_input_not_found": (
+            "Taobao's verification-code field was not found. Manual verification is required."
+        ),
+        "email_otp_input_ambiguous": (
+            "Taobao showed more than one verification-code field, so nothing was submitted."
+        ),
+        "email_otp_input_not_visible": (
+            "Taobao's verification-code field is not visible. Refresh login status and retry."
+        ),
+        "email_otp_input_disabled": (
+            "Taobao's verification-code field is unavailable. Refresh login status and retry."
+        ),
+        "email_otp_confirm_not_found": (
+            "Taobao's confirmation control was not found. Manual verification is required."
+        ),
+        "email_otp_confirm_ambiguous": (
+            "Taobao showed more than one confirmation control, so nothing was clicked."
+        ),
+        "email_otp_confirm_not_visible": (
+            "Taobao's confirmation control is not visible. Refresh login status and retry."
+        ),
+        "email_otp_confirm_disabled": (
+            "Taobao's confirmation control is disabled. Refresh login status and retry."
+        ),
+        "email_otp_frame_detached": (
+            "Taobao refreshed the verification frame. Refresh login status and retry."
+        ),
+        "email_otp_fill_failed": "The verification code could not be entered safely. Retry once.",
+        "email_otp_confirm_click_failed": (
+            "Taobao's confirmation control could not be clicked safely. Retry once."
+        ),
+        "email_otp_submit_not_confirmed": (
+            "Taobao did not confirm the verification code. Check the page and retry once."
+        ),
+        "email_otp_rejected": "The verification code was rejected. Check the code and try again.",
+        "email_otp_expired": "The verification code expired. Request a new code.",
+        "email_otp_requested_again_required": "Taobao requires a new verification code. Request one.",
+        "email_otp_submitted_confirmed": "Verification accepted. Checking login status.",
         "email_otp_submit_failed": "The verification code could not be submitted. Retry once.",
         "auth_browser_runtime_not_active": "The login browser is no longer active. Create a new login link.",
         "auth_session_not_current": _EXPIRED_LINK_MESSAGE,
@@ -605,7 +661,7 @@ def _auth_browser_page(
         "      function updateCooldown(){const remaining=Math.max(0,Math.ceil((cooldownUntil-Date.now())/1000));cooldownNode.textContent=remaining>0?'Request another code in '+remaining+'s':'';requestEmailButton.disabled=otpBusy||remaining>0;if(remaining<=0&&cooldownTimer!==null){clearInterval(cooldownTimer);cooldownTimer=null;}}\n"
         "      function startCooldown(seconds){const value=Math.max(0,Number(seconds)||0);if(value<=0){updateCooldown();return;}cooldownUntil=Math.max(cooldownUntil,Date.now()+value*1000);if(cooldownTimer===null){cooldownTimer=setInterval(updateCooldown,250);}updateCooldown();}\n"
         "      function setOtpBusy(value){otpBusy=Boolean(value);submitEmailButton.disabled=otpBusy;otpInput.disabled=otpBusy;updateCooldown();}\n"
-        "      function render(data){currentState={...currentState,...data};const email=currentState.status==='email_verification_required';const challenge=email||currentState.status==='security_verification_required';statusNode.textContent=currentState.status||initialStatus;emailPanel.style.display=email?'block':'none';maskedEmailNode.textContent=currentState.masked_email?'Email: '+currentState.masked_email:'';restartButton.style.display=(currentState.status==='failed'||currentState.status==='stale_runtime')?'inline-block':'none';refreshQrButton.style.display=challenge?'none':'inline-block';fullScreenshotLink.style.display=challenge?'none':'inline';if(currentState.email_code_request_cooldown_seconds){startCooldown(currentState.email_code_request_cooldown_seconds);}if(currentState.screenshot_available&&!challenge){shot.style.display='block';shot.src=screenshotUrl+'?v='+Date.now();}else{shot.style.display='none';shot.removeAttribute('src');}if(currentState.status==='connected'){otpActionError='';emailPanel.style.display='none';messageNode.textContent='Connected. Return to Telegram and run /browser_status_1688.';messageNode.className='success';stopPolling();}else if(email){messageNode.textContent=otpActionError||emailVerificationMessage;messageNode.className='warning';}else if(currentState.status==='security_verification_required'){messageNode.textContent=securityVerificationMessage;messageNode.className='warning';}else if(currentState.status==='waiting_for_phone_confirm'){messageNode.textContent='QR scanned. Confirm login on your phone.';messageNode.className='warning';}else if(currentState.status==='stale_runtime'){stopPolling('The login browser is unavailable. Use Restart auth browser.');}else if(currentState.status==='failed'){stopPolling(currentState.message||'The auth browser failed. Use Restart auth browser.');}}\n"
+        "      function render(data){currentState={...currentState,...data};const email=currentState.status==='email_verification_required';const challenge=email||currentState.status==='security_verification_required';statusNode.textContent=currentState.status||initialStatus;emailPanel.style.display=email?'block':'none';maskedEmailNode.textContent=currentState.masked_email?'Email: '+currentState.masked_email:'';restartButton.style.display=(currentState.status==='failed'||currentState.status==='stale_runtime')?'inline-block':'none';refreshQrButton.style.display=challenge?'none':'inline-block';fullScreenshotLink.style.display=challenge?'none':'inline';if(currentState.email_code_request_cooldown_seconds){startCooldown(currentState.email_code_request_cooldown_seconds);}if(currentState.screenshot_available&&!challenge){shot.style.display='block';shot.src=screenshotUrl+'?v='+Date.now();}else{shot.style.display='none';shot.removeAttribute('src');}if(currentState.status==='connected'){otpActionError='';emailPanel.style.display='none';messageNode.textContent='Connected. Return to Telegram and run /browser_status_1688.';messageNode.className='success';stopPolling();}else if(email){messageNode.textContent=otpActionError||emailVerificationMessage;messageNode.className='warning';}else if(currentState.status==='security_verification_required'){messageNode.textContent=otpActionError||securityVerificationMessage;messageNode.className='warning';}else if(currentState.status==='waiting_for_phone_confirm'){messageNode.textContent=otpActionError||'QR scanned. Confirm login on your phone.';messageNode.className='warning';}else if(currentState.status==='stale_runtime'){stopPolling(otpActionError||'The login browser is unavailable. Use Restart auth browser.');}else if(currentState.status==='failed'){stopPolling(otpActionError||currentState.message||'The auth browser failed. Use Restart auth browser.');}}\n"
         "      function errorDetail(data){const detail=data&&data.detail;if(detail&&typeof detail==='object'){return detail.message||detail.code;}return detail||data.message||data.error||'Request failed';}\n"
         "      async function refreshAuth(){\n"
         "        try {\n"
