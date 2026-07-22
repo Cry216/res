@@ -416,7 +416,7 @@ async def _read_email_otp_code(request: Request) -> str:
 
 def _email_otp_error_response(exc: AuthBrowserEmailOtpError) -> JSONResponse:
     status_code = 409
-    if exc.code == "email_code_request_cooldown":
+    if exc.code in {"email_code_request_cooldown", "email_code_cooldown_active"}:
         status_code = 429
     elif exc.code == "email_otp_invalid":
         status_code = 422
@@ -440,6 +440,37 @@ def _email_otp_error_message(code: str) -> str:
     messages = {
         "email_otp_invalid": "Enter exactly six digits.",
         "email_code_request_cooldown": "Please wait before requesting another code.",
+        "email_code_cooldown_active": "Please wait before requesting another code.",
+        "email_code_challenge_not_current": (
+            "The email challenge is no longer current. Refresh login status and retry only if it is shown again."
+        ),
+        "email_code_runtime_mismatch": (
+            "The login browser changed or stopped. Create a new login link and retry."
+        ),
+        "email_code_session_not_current": _EXPIRED_LINK_MESSAGE,
+        "email_code_profile_mismatch": "The personal login profile could not be verified.",
+        "email_code_control_not_found": (
+            "Taobao's request-code control was not found on the active email challenge."
+        ),
+        "email_code_control_ambiguous": (
+            "Taobao showed more than one request-code control, so nothing was clicked."
+        ),
+        "email_code_control_not_visible": (
+            "Taobao's request-code control is not visible, so nothing was clicked."
+        ),
+        "email_code_control_disabled": (
+            "Taobao's request-code control is disabled. Wait for the page to allow another request."
+        ),
+        "email_code_frame_detached": (
+            "Taobao refreshed the verification frame before the request could finish. Refresh status and retry."
+        ),
+        "email_code_click_failed": "Taobao's request-code control could not be clicked safely.",
+        "email_code_click_not_confirmed": (
+            "Taobao did not confirm that a verification code was requested. No success was assumed."
+        ),
+        "email_code_captcha_detected": (
+            "Taobao requires a CAPTCHA. Complete it manually in the secure browser."
+        ),
         "email_code_request_failed": "The verification code could not be requested. Retry once.",
         "email_otp_submit_failed": "The verification code could not be submitted. Retry once.",
         "auth_browser_runtime_not_active": "The login browser is no longer active. Create a new login link.",
@@ -567,14 +598,14 @@ def _auth_browser_page(
         "      const otpInput = document.getElementById('email-code');\n"
         "      const cooldownNode = document.getElementById('request-cooldown');\n"
         "      let timer=null;\n"
-        "      let cooldownTimer=null;let cooldownUntil=0;let otpBusy=false;\n"
+        "      let cooldownTimer=null;let cooldownUntil=0;let otpBusy=false;let otpActionError='';\n"
         "      function stopPolling(message){if(timer!==null){clearInterval(timer);timer=null;}if(message){messageNode.textContent=message;messageNode.className='warning';}}\n"
         f"      const securityVerificationMessage = {json.dumps(_SECURITY_VERIFICATION_MESSAGE)};\n"
         f"      const emailVerificationMessage = {json.dumps(_EMAIL_VERIFICATION_MESSAGE)};\n"
         "      function updateCooldown(){const remaining=Math.max(0,Math.ceil((cooldownUntil-Date.now())/1000));cooldownNode.textContent=remaining>0?'Request another code in '+remaining+'s':'';requestEmailButton.disabled=otpBusy||remaining>0;if(remaining<=0&&cooldownTimer!==null){clearInterval(cooldownTimer);cooldownTimer=null;}}\n"
         "      function startCooldown(seconds){const value=Math.max(0,Number(seconds)||0);if(value<=0){updateCooldown();return;}cooldownUntil=Math.max(cooldownUntil,Date.now()+value*1000);if(cooldownTimer===null){cooldownTimer=setInterval(updateCooldown,250);}updateCooldown();}\n"
         "      function setOtpBusy(value){otpBusy=Boolean(value);submitEmailButton.disabled=otpBusy;otpInput.disabled=otpBusy;updateCooldown();}\n"
-        "      function render(data){currentState={...currentState,...data};const email=currentState.status==='email_verification_required';const challenge=email||currentState.status==='security_verification_required';statusNode.textContent=currentState.status||initialStatus;emailPanel.style.display=email?'block':'none';maskedEmailNode.textContent=currentState.masked_email?'Email: '+currentState.masked_email:'';restartButton.style.display=(currentState.status==='failed'||currentState.status==='stale_runtime')?'inline-block':'none';refreshQrButton.style.display=challenge?'none':'inline-block';fullScreenshotLink.style.display=challenge?'none':'inline';if(currentState.email_code_request_cooldown_seconds){startCooldown(currentState.email_code_request_cooldown_seconds);}if(currentState.screenshot_available&&!challenge){shot.style.display='block';shot.src=screenshotUrl+'?v='+Date.now();}else{shot.style.display='none';shot.removeAttribute('src');}if(currentState.status==='connected'){emailPanel.style.display='none';messageNode.textContent='Connected. Return to Telegram and run /browser_status_1688.';messageNode.className='success';stopPolling();}else if(email){messageNode.textContent=emailVerificationMessage;messageNode.className='warning';}else if(currentState.status==='security_verification_required'){messageNode.textContent=securityVerificationMessage;messageNode.className='warning';}else if(currentState.status==='waiting_for_phone_confirm'){messageNode.textContent='QR scanned. Confirm login on your phone.';messageNode.className='warning';}else if(currentState.status==='stale_runtime'){stopPolling('The login browser is unavailable. Use Restart auth browser.');}else if(currentState.status==='failed'){stopPolling(currentState.message||'The auth browser failed. Use Restart auth browser.');}}\n"
+        "      function render(data){currentState={...currentState,...data};const email=currentState.status==='email_verification_required';const challenge=email||currentState.status==='security_verification_required';statusNode.textContent=currentState.status||initialStatus;emailPanel.style.display=email?'block':'none';maskedEmailNode.textContent=currentState.masked_email?'Email: '+currentState.masked_email:'';restartButton.style.display=(currentState.status==='failed'||currentState.status==='stale_runtime')?'inline-block':'none';refreshQrButton.style.display=challenge?'none':'inline-block';fullScreenshotLink.style.display=challenge?'none':'inline';if(currentState.email_code_request_cooldown_seconds){startCooldown(currentState.email_code_request_cooldown_seconds);}if(currentState.screenshot_available&&!challenge){shot.style.display='block';shot.src=screenshotUrl+'?v='+Date.now();}else{shot.style.display='none';shot.removeAttribute('src');}if(currentState.status==='connected'){otpActionError='';emailPanel.style.display='none';messageNode.textContent='Connected. Return to Telegram and run /browser_status_1688.';messageNode.className='success';stopPolling();}else if(email){messageNode.textContent=otpActionError||emailVerificationMessage;messageNode.className='warning';}else if(currentState.status==='security_verification_required'){messageNode.textContent=securityVerificationMessage;messageNode.className='warning';}else if(currentState.status==='waiting_for_phone_confirm'){messageNode.textContent='QR scanned. Confirm login on your phone.';messageNode.className='warning';}else if(currentState.status==='stale_runtime'){stopPolling('The login browser is unavailable. Use Restart auth browser.');}else if(currentState.status==='failed'){stopPolling(currentState.message||'The auth browser failed. Use Restart auth browser.');}}\n"
         "      function errorDetail(data){const detail=data&&data.detail;if(detail&&typeof detail==='object'){return detail.message||detail.code;}return detail||data.message||data.error||'Request failed';}\n"
         "      async function refreshAuth(){\n"
         "        try {\n"
@@ -594,8 +625,8 @@ def _auth_browser_page(
         "        } catch (error) { messageNode.textContent='Request failed: '+error;messageNode.className='warning'; }\n"
         "        finally { button.disabled=false; }\n"
         "      }\n"
-        "      async function requestEmailCode(){setOtpBusy(true);try{const response=await fetch(requestEmailCodeUrl,{method:'POST',cache:'no-store',credentials:'same-origin',headers:{'X-1688-Auth-Action':'email-otp'}});const data=await response.json();if(data.retry_after_seconds){startCooldown(data.retry_after_seconds);}if(!response.ok){messageNode.textContent=errorDetail(data);messageNode.className='warning';if(data.status){render(data);}return;}render(data);messageNode.textContent=data.message||'Verification code requested. Check your email.';messageNode.className='success';}catch(_error){messageNode.textContent='Request failed. Retry once.';messageNode.className='warning';}finally{setOtpBusy(false);}}\n"
-        "      async function submitEmailCode(){let code=otpInput.value;if(!/^[0-9]{6}$/.test(code)){messageNode.textContent='Enter exactly six digits.';messageNode.className='warning';return;}setOtpBusy(true);try{const response=await fetch(submitEmailCodeUrl,{method:'POST',cache:'no-store',credentials:'same-origin',headers:{'Content-Type':'application/json','X-1688-Auth-Action':'email-otp'},body:JSON.stringify({code})});const data=await response.json();if(!response.ok){messageNode.textContent=errorDetail(data);messageNode.className='warning';if(data.status){render(data);}return;}render(data);messageNode.textContent=data.message||'Verification submitted. Checking login status.';messageNode.className='success';if(timer===null&&data.status!=='connected'&&data.status!=='failed'){timer=setInterval(refreshAuth,4000);}await refreshAuth();}catch(_error){messageNode.textContent='Submission failed. Retry once.';messageNode.className='warning';}finally{code='';otpInput.value='';setOtpBusy(false);}}\n"
+        "      async function requestEmailCode(){otpActionError='';setOtpBusy(true);try{const response=await fetch(requestEmailCodeUrl,{method:'POST',cache:'no-store',credentials:'same-origin',headers:{'X-1688-Auth-Action':'email-otp'}});const data=await response.json();if(data.retry_after_seconds){startCooldown(data.retry_after_seconds);}if(!response.ok){if(data.status){render(data);}otpActionError=errorDetail(data);messageNode.textContent=otpActionError;messageNode.className='warning';return;}render(data);messageNode.textContent=data.message||'Verification code requested. Check your email.';messageNode.className='success';}catch(_error){otpActionError='Request failed. Retry once.';messageNode.textContent=otpActionError;messageNode.className='warning';}finally{setOtpBusy(false);}}\n"
+        "      async function submitEmailCode(){let code=otpInput.value;if(!/^[0-9]{6}$/.test(code)){messageNode.textContent='Enter exactly six digits.';messageNode.className='warning';return;}otpActionError='';setOtpBusy(true);try{const response=await fetch(submitEmailCodeUrl,{method:'POST',cache:'no-store',credentials:'same-origin',headers:{'Content-Type':'application/json','X-1688-Auth-Action':'email-otp'},body:JSON.stringify({code})});const data=await response.json();if(!response.ok){if(data.status){render(data);}otpActionError=errorDetail(data);messageNode.textContent=otpActionError;messageNode.className='warning';return;}render(data);messageNode.textContent=data.message||'Verification submitted. Checking login status.';messageNode.className='success';if(timer===null&&data.status!=='connected'&&data.status!=='failed'){timer=setInterval(refreshAuth,4000);}await refreshAuth();}catch(_error){otpActionError='Submission failed. Retry once.';messageNode.textContent=otpActionError;messageNode.className='warning';}finally{code='';otpInput.value='';setOtpBusy(false);}}\n"
         "      document.getElementById('refresh-status').addEventListener('click', refreshAuth);\n"
         "      refreshQrButton.addEventListener('click',()=>postAction(refreshQrUrl,refreshQrButton));\n"
         "      checkLoginButton.addEventListener('click',()=>postAction(checkLoginUrl,checkLoginButton));\n"

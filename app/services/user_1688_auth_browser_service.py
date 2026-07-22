@@ -46,6 +46,7 @@ _POST_CONFIRM_CHECK_ATTEMPTS = 3
 _POST_CONFIRM_CHECK_DELAY_SECONDS = 1.0
 _CHALLENGE_REINSPECTION_DELAYS_SECONDS = (0.25, 0.75)
 _EMAIL_CODE_REQUEST_COOLDOWN_SECONDS = 60
+_EMAIL_CODE_REQUEST_CONFIRM_DELAYS_SECONDS = (0.0, 0.25, 0.75)
 _EMAIL_OTP_SUBMIT_SETTLE_SECONDS = 1.0
 
 _LOGIN_UI_MARKERS = (
@@ -136,9 +137,26 @@ _EMAIL_CHALLENGE_DOM_SELECTORS = (
     ("otp_field", 'input[autocomplete="one-time-code"], input[maxlength="6"], input[name*="code" i], input[id*="code" i]'),
     ("request_code_control", 'button:has-text("\u70b9\u51fb\u514d\u8d39\u83b7\u53d6"), [role="button"]:has-text("\u70b9\u51fb\u514d\u8d39\u83b7\u53d6")'),
 )
-_EMAIL_CODE_REQUEST_SELECTOR = (
-    'button:has-text("\u70b9\u51fb\u514d\u8d39\u83b7\u53d6"), '
-    '[role="button"]:has-text("\u70b9\u51fb\u514d\u8d39\u83b7\u53d6")'
+_EMAIL_CODE_REQUEST_TEXT_MARKERS = (
+    ("request_code_click_free", "\u70b9\u51fb\u514d\u8d39\u83b7\u53d6"),
+    ("request_code_get", "\u83b7\u53d6\u9a8c\u8bc1\u7801"),
+    ("request_code_free", "\u514d\u8d39\u83b7\u53d6"),
+)
+_EMAIL_CODE_REQUEST_SELECTOR = ", ".join(
+    selector.format(marker=marker)
+    for _, marker in _EMAIL_CODE_REQUEST_TEXT_MARKERS
+    for selector in (
+        'button:has-text("{marker}")',
+        '[role="button"]:has-text("{marker}")',
+        'a:has-text("{marker}")',
+        'input[type="button"][value*="{marker}"]',
+        'input[type="submit"][value*="{marker}"]',
+        'button[aria-label*="{marker}"]',
+        'a[aria-label*="{marker}"]',
+        'input[type="button"][aria-label*="{marker}"]',
+        'input[type="submit"][aria-label*="{marker}"]',
+        '[role="button"][aria-label*="{marker}"]',
+    )
 )
 _EMAIL_OTP_INPUT_SELECTOR = (
     'input[autocomplete="one-time-code"], input[maxlength="6"], '
@@ -156,6 +174,16 @@ _CAPTCHA_TEXT_MARKERS = (
 _CAPTCHA_DOM_SELECTORS = (
     ("captcha_frame", 'iframe[src*="captcha" i], iframe[src*="nocaptcha" i]'),
     ("captcha_control", '#nocaptcha, [class*="captcha" i], [id*="captcha" i]'),
+)
+_EMAIL_CODE_REQUEST_SUCCESS_MARKERS = (
+    ("code_sent", "\u9a8c\u8bc1\u7801\u5df2\u53d1\u9001"),
+    ("send_succeeded", "\u53d1\u9001\u6210\u529f"),
+    ("check_email", "\u8bf7\u67e5\u6536"),
+)
+_EMAIL_CODE_REQUEST_COUNTDOWN_PATTERN = re.compile(
+    r"(?:\u91cd\u65b0\u83b7\u53d6|\u518d\u6b21\u83b7\u53d6|request\s+another).{0,20}\d{1,3}\s*(?:\u79d2|s\b)"
+    r"|\d{1,3}\s*(?:\u79d2|s\b).{0,20}(?:\u91cd\u65b0\u83b7\u53d6|\u518d\u6b21\u83b7\u53d6|request\s+another)",
+    re.IGNORECASE,
 )
 _SECURITY_CHALLENGE_STATUSES = {
     "security_verification_required",
@@ -236,10 +264,12 @@ class AuthBrowserEmailOtpError(RuntimeError):
         *,
         status: AuthBrowserPublicStatus | None = None,
         retry_after_seconds: int = 0,
+        diagnostics: dict[str, Any] | None = None,
     ) -> None:
         self.code = str(code)
         self.status = status
         self.retry_after_seconds = max(0, int(retry_after_seconds))
+        self.diagnostics = dict(diagnostics or {})
         super().__init__(self.code)
 
 
@@ -303,6 +333,21 @@ class _EmailOtpSurfaceTarget:
     otp_input: Any | None = None
     confirm_control: Any | None = None
     matched_markers: tuple[str, ...] = ()
+    surface_identity: str = "unknown"
+    surface_url: str = ""
+    candidate_count: int = 0
+    candidate_details: tuple[dict[str, Any], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _EmailCodeRequestState:
+    control_values: tuple[str, ...]
+    visible: bool
+    enabled: bool
+    bounding_box_exists: bool
+    countdown_visible: bool
+    success_markers: tuple[str, ...]
+    captcha_markers: tuple[str, ...]
 
 
 class User1688AuthBrowserBroker:
@@ -451,81 +496,143 @@ class User1688AuthBrowserBroker:
         self,
         session: User1688AuthSessionView,
     ) -> AuthBrowserStatusView:
-        runtime, page = await self._require_live_email_otp_runtime(session)
-        async with runtime.page_lock:
-            await self._revalidate_email_otp_runtime(runtime, page)
-            inspection = await _inspect_auth_context_pages(
-                page,
-                auth_flow_started=True,
-                qr_scanned_seen=runtime.qr_scanned_seen,
-                sleep=self._sleep,
-                capture_screenshot=not runtime.suppress_challenge_screenshots,
-            )
-            await _log_auth_inspection(
-                runtime,
-                "email_code_request_inspection",
-                inspection,
-            )
-            await self._apply_page_detection(
-                runtime,
-                detection=inspection.detection,
-                screenshot_png=inspection.screenshot_png,
-                qr_expired=inspection.qr_expired,
-                pages_count=inspection.pages_count,
-            )
-            if inspection.detection.status != "email_verification_required":
-                raise AuthBrowserEmailOtpError(
-                    "manual_verification_required",
-                    status=runtime.status,
+        runtime: _AuthBrowserRuntime | None = None
+        diagnostics: dict[str, Any] = {
+            "selected_frame_identity": "not_selected",
+            "selected_surface_url": "",
+            "matched_marker_names": (),
+            "candidate_count": 0,
+            "candidate_details": (),
+            "click_attempted": False,
+            "post_click_state": "not_started",
+        }
+        try:
+            runtime, page = await self._require_live_email_otp_runtime(session)
+            async with runtime.page_lock:
+                await self._revalidate_email_otp_runtime(runtime, page)
+                inspection = await _inspect_auth_context_pages(
+                    page,
+                    auth_flow_started=True,
+                    qr_scanned_seen=runtime.qr_scanned_seen,
+                    sleep=self._sleep,
+                    capture_screenshot=not runtime.suppress_challenge_screenshots,
                 )
+                diagnostics.update(
+                    page_url=inspection.detection.current_url,
+                    matched_marker_names=inspection.detection.challenge_evidence,
+                )
+                await _log_auth_inspection(
+                    runtime,
+                    "email_code_request_inspection",
+                    inspection,
+                )
+                await self._apply_page_detection(
+                    runtime,
+                    detection=inspection.detection,
+                    screenshot_png=inspection.screenshot_png,
+                    qr_expired=inspection.qr_expired,
+                    pages_count=inspection.pages_count,
+                )
+                if inspection.detection.status != "email_verification_required":
+                    raise AuthBrowserEmailOtpError(
+                        "email_code_challenge_not_current",
+                        status=runtime.status,
+                    )
 
-            now = _as_utc(self._clock()) or _utc_now()
-            retry_after = _email_code_cooldown_remaining(runtime, now=now)
-            if retry_after > 0:
-                raise AuthBrowserEmailOtpError(
-                    "email_code_request_cooldown",
-                    status=runtime.status,
-                    retry_after_seconds=retry_after,
-                )
+                now = _as_utc(self._clock()) or _utc_now()
+                retry_after = _email_code_cooldown_remaining(runtime, now=now)
+                if retry_after > 0:
+                    raise AuthBrowserEmailOtpError(
+                        "email_code_cooldown_active",
+                        status=runtime.status,
+                        retry_after_seconds=retry_after,
+                    )
 
-            target = await _resolve_email_otp_surface_target(page, action="request_code")
-            if target.request_control is None:
-                raise AuthBrowserEmailOtpError(
-                    "manual_verification_required",
-                    status=runtime.status,
+                target = await _resolve_email_otp_surface_target(page, action="request_code")
+                diagnostics.update(
+                    selected_frame_identity=target.surface_identity,
+                    selected_surface_url=target.surface_url,
+                    matched_marker_names=target.matched_markers,
+                    candidate_count=target.candidate_count,
+                    candidate_details=target.candidate_details,
                 )
-            if not await _locator_is_enabled(target.request_control):
-                raise AuthBrowserEmailOtpError(
-                    "email_code_request_cooldown",
-                    status=runtime.status,
-                    retry_after_seconds=_EMAIL_CODE_REQUEST_COOLDOWN_SECONDS,
+                if target.request_control is None:
+                    raise AuthBrowserEmailOtpError(
+                        "email_code_control_not_found",
+                        status=runtime.status,
+                    )
+                if target.surface_type == "frame" and not _auth_frame_is_live(target.surface):
+                    raise AuthBrowserEmailOtpError(
+                        "email_code_frame_detached",
+                        status=runtime.status,
+                    )
+                before = await _email_code_request_state(target)
+                if not before.visible or not before.bounding_box_exists:
+                    raise AuthBrowserEmailOtpError(
+                        "email_code_control_not_visible",
+                        status=runtime.status,
+                    )
+                if not before.enabled:
+                    raise AuthBrowserEmailOtpError(
+                        "email_code_control_disabled",
+                        status=runtime.status,
+                    )
+                await self._revalidate_email_otp_runtime(runtime, page)
+                diagnostics["click_attempted"] = True
+                try:
+                    await target.request_control.click(timeout=3_000)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    reason = (
+                        "email_code_frame_detached"
+                        if target.surface_type == "frame" and not _auth_frame_is_live(target.surface)
+                        else "email_code_click_failed"
+                    )
+                    raise AuthBrowserEmailOtpError(reason, status=runtime.status) from None
+
+                post_click_state = await _confirm_email_code_request(
+                    target,
+                    before=before,
+                    sleep=self._sleep,
                 )
-            await self._revalidate_email_otp_runtime(runtime, page)
-            try:
-                await target.request_control.click(timeout=3_000)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
+                diagnostics["post_click_state"] = post_click_state
+                if post_click_state == "frame_detached":
+                    raise AuthBrowserEmailOtpError(
+                        "email_code_frame_detached",
+                        status=runtime.status,
+                    )
+                if post_click_state == "captcha_detected":
+                    raise AuthBrowserEmailOtpError(
+                        "email_code_captcha_detected",
+                        status=runtime.status,
+                    )
+                if post_click_state == "not_confirmed":
+                    raise AuthBrowserEmailOtpError(
+                        "email_code_click_not_confirmed",
+                        status=runtime.status,
+                    )
+
+                await self._revalidate_email_otp_runtime(runtime, page)
+                confirmed_at = _as_utc(self._clock()) or _utc_now()
+                await self._set_runtime(runtime, email_code_requested_at=confirmed_at)
                 _log_auth_event(
-                    "email_code_request_result",
+                    "email_code_request_diagnostic",
                     runtime=runtime,
-                    outcome="control_failed",
-                    surface_type=target.surface_type,
-                    matched_markers=target.matched_markers,
+                    **diagnostics,
+                    final_reason_code="email_code_requested_confirmed",
                 )
-                raise AuthBrowserEmailOtpError(
-                    "email_code_request_failed",
-                    status=runtime.status,
-                ) from None
-
-            await self._set_runtime(runtime, email_code_requested_at=now)
+        except AuthBrowserEmailOtpError as exc:
+            diagnostics.update(exc.diagnostics)
             _log_auth_event(
-                "email_code_request_result",
+                "email_code_request_diagnostic",
                 runtime=runtime,
-                outcome="requested",
-                surface_type=target.surface_type,
-                matched_markers=target.matched_markers,
+                session=session,
+                log_level=logging.WARNING,
+                **diagnostics,
+                final_reason_code=exc.code,
             )
+            raise
         return await self.get_runtime_state(session)
 
     async def submit_email_verification_code_for_session(
@@ -633,26 +740,34 @@ class User1688AuthBrowserBroker:
         try:
             profile_dir = _validated_profile_dir(session)
         except ValueError:
-            raise AuthBrowserEmailOtpError("auth_session_profile_mismatch") from None
+            raise AuthBrowserEmailOtpError("email_code_profile_mismatch") from None
 
         async with self._lock:
             self._prune_finished_locked()
             runtime = self._runtimes.get(session.id)
             if runtime is None:
-                raise AuthBrowserEmailOtpError("auth_browser_runtime_not_active")
+                raise AuthBrowserEmailOtpError("email_code_runtime_mismatch")
             page = runtime.page
-            runtime_valid = (
+            profile_matches = (
                 runtime.telegram_user_id == session.telegram_user_id
                 and runtime.profile_dir == profile_dir
+            )
+            runtime_valid = (
+                profile_matches
                 and _runtime_is_active(runtime)
                 and page is not None
                 and not runtime.stopping
                 and not runtime.cold_verification_requested
                 and runtime.status not in {"connected", "failed"}
             )
+        if not profile_matches:
+            raise AuthBrowserEmailOtpError(
+                "email_code_profile_mismatch",
+                status=runtime.status,
+            )
         if not runtime_valid:
             raise AuthBrowserEmailOtpError(
-                "auth_browser_runtime_not_active",
+                "email_code_runtime_mismatch",
                 status=runtime.status,
             )
         if await self._guarded_transition(
@@ -661,7 +776,7 @@ class User1688AuthBrowserBroker:
             _as_utc(self._clock()) or _utc_now(),
             runtime_owned=True,
         ) is None:
-            raise AuthBrowserEmailOtpError("auth_session_not_current")
+            raise AuthBrowserEmailOtpError("email_code_session_not_current")
         return runtime, page
 
     async def _revalidate_email_otp_runtime(
@@ -676,13 +791,15 @@ class User1688AuthBrowserBroker:
                 and not runtime.stopping
                 and not runtime.cold_verification_requested
             )
-        if not runtime_matches or await self._guarded_transition(
+        if not runtime_matches:
+            raise AuthBrowserEmailOtpError("email_code_runtime_mismatch")
+        if await self._guarded_transition(
             runtime,
             None,
             _as_utc(self._clock()) or _utc_now(),
             runtime_owned=True,
         ) is None:
-            raise AuthBrowserEmailOtpError("auth_session_not_current")
+            raise AuthBrowserEmailOtpError("email_code_session_not_current")
 
     async def _verify_post_confirm_login(
         self,
@@ -1903,6 +2020,9 @@ async def _resolve_email_otp_surface_target(
     *,
     action: Literal["request_code", "submit_code"],
 ) -> _EmailOtpSurfaceTarget:
+    if action == "request_code":
+        return await _resolve_email_code_request_target(primary_page)
+
     targets: list[_EmailOtpSurfaceTarget] = []
     partial_or_ambiguous = False
     email_surface_seen = False
@@ -1922,31 +2042,6 @@ async def _resolve_email_otp_surface_target(
             if detection.status != "email_verification_required":
                 continue
             email_surface_seen = True
-            if action == "request_code":
-                controls = [
-                    locator
-                    for locator in await _visible_locator_candidates(
-                        surface,
-                        _EMAIL_CODE_REQUEST_SELECTOR,
-                    )
-                    if await _locator_has_exact_control_text(
-                        locator,
-                        "\u70b9\u51fb\u514d\u8d39\u83b7\u53d6",
-                    )
-                ]
-                if len(controls) == 1:
-                    targets.append(
-                        _EmailOtpSurfaceTarget(
-                            surface_type=surface_type,
-                            surface=surface,
-                            request_control=controls[0],
-                            matched_markers=("request_code_control",),
-                        )
-                    )
-                elif controls:
-                    partial_or_ambiguous = True
-                continue
-
             inputs = await _visible_locator_candidates(surface, _EMAIL_OTP_INPUT_SELECTOR)
             confirmations = [
                 locator
@@ -1975,6 +2070,296 @@ async def _resolve_email_otp_surface_target(
             status="email_verification_required" if email_surface_seen else None,
         )
     return targets[0]
+
+
+async def _resolve_email_code_request_target(primary_page: Any) -> _EmailOtpSurfaceTarget:
+    targets: list[_EmailOtpSurfaceTarget] = []
+    candidate_details: list[dict[str, Any]] = []
+    inspected_surface_urls: list[str] = []
+    email_surface_seen = False
+    candidate_count = 0
+
+    for page_index, page in enumerate(_live_auth_context_pages(primary_page)):
+        for surface_index, (surface_type, surface) in enumerate(_live_auth_page_surfaces(page)):
+            surface_identity = f"page_{page_index}/{surface_type}_{surface_index}"
+            surface_url = _sanitize_auth_url(getattr(surface, "url", ""))
+            inspected_surface_urls.append(surface_url)
+            captcha_evidence = await _captcha_evidence(surface)
+            if captcha_evidence:
+                raise AuthBrowserEmailOtpError(
+                    "email_code_captcha_detected",
+                    status="email_verification_required",
+                    diagnostics={
+                        "selected_frame_identity": surface_identity,
+                        "selected_surface_url": surface_url,
+                        "inspected_surface_urls": tuple(inspected_surface_urls),
+                        "matched_marker_names": captcha_evidence,
+                        "candidate_count": candidate_count,
+                        "candidate_details": tuple(candidate_details),
+                    },
+                )
+            detection = await inspect_1688_auth_page(
+                surface,
+                auth_flow_started=True,
+                qr_scanned_seen=True,
+            )
+            if detection.status != "email_verification_required":
+                continue
+            email_surface_seen = True
+            otp_inputs = await _visible_locator_candidates(surface, _EMAIL_OTP_INPUT_SELECTOR)
+            same_challenge_surface = bool(detection.masked_email) and len(otp_inputs) == 1
+            controls, raw_count, lookup_failed = await _locator_candidates_including_hidden(
+                surface,
+                _EMAIL_CODE_REQUEST_SELECTOR,
+            )
+            if lookup_failed and surface_type == "frame" and not _auth_frame_is_live(surface):
+                raise AuthBrowserEmailOtpError(
+                    "email_code_frame_detached",
+                    status="email_verification_required",
+                    diagnostics={
+                        "selected_frame_identity": surface_identity,
+                        "selected_surface_url": surface_url,
+                        "inspected_surface_urls": tuple(inspected_surface_urls),
+                        "candidate_count": candidate_count,
+                        "candidate_details": tuple(candidate_details),
+                    },
+                )
+            if raw_count > 20:
+                raise AuthBrowserEmailOtpError(
+                    "email_code_control_ambiguous",
+                    status="email_verification_required",
+                    diagnostics={
+                        "selected_frame_identity": surface_identity,
+                        "selected_surface_url": surface_url,
+                        "inspected_surface_urls": tuple(inspected_surface_urls),
+                        "candidate_count": raw_count,
+                        "candidate_details": tuple(candidate_details),
+                    },
+                )
+            for control in controls:
+                matched_markers = await _email_code_request_marker_names(control)
+                if not matched_markers:
+                    continue
+                details = await _email_code_control_details(
+                    control,
+                    surface_identity=surface_identity,
+                    same_challenge_surface=same_challenge_surface,
+                    matched_markers=matched_markers,
+                )
+                candidate_count += 1
+                candidate_details.append(details)
+                if same_challenge_surface:
+                    targets.append(
+                        _EmailOtpSurfaceTarget(
+                            surface_type=surface_type,
+                            surface=surface,
+                            request_control=control,
+                            matched_markers=matched_markers,
+                            surface_identity=surface_identity,
+                            surface_url=surface_url,
+                        )
+                    )
+
+    diagnostics = {
+        "inspected_surface_urls": tuple(inspected_surface_urls),
+        "candidate_count": candidate_count,
+        "candidate_details": tuple(candidate_details),
+    }
+    if not email_surface_seen:
+        raise AuthBrowserEmailOtpError(
+            "email_code_challenge_not_current",
+            diagnostics=diagnostics,
+        )
+    if candidate_count > 1 or len(targets) > 1:
+        raise AuthBrowserEmailOtpError(
+            "email_code_control_ambiguous",
+            status="email_verification_required",
+            diagnostics=diagnostics,
+        )
+    if candidate_count == 0:
+        raise AuthBrowserEmailOtpError(
+            "email_code_control_not_found",
+            status="email_verification_required",
+            diagnostics=diagnostics,
+        )
+    if not targets:
+        only = candidate_details[0]
+        reason = (
+            "email_code_control_not_visible"
+            if not only["visible"] or not only["bounding_box_exists"]
+            else "email_code_control_not_found"
+        )
+        raise AuthBrowserEmailOtpError(
+            reason,
+            status="email_verification_required",
+            diagnostics=diagnostics,
+        )
+
+    target = targets[0]
+    only = candidate_details[0]
+    if not only["visible"] or not only["bounding_box_exists"]:
+        raise AuthBrowserEmailOtpError(
+            "email_code_control_not_visible",
+            status="email_verification_required",
+            diagnostics=diagnostics,
+        )
+    return replace(
+        target,
+        candidate_count=candidate_count,
+        candidate_details=tuple(candidate_details),
+    )
+
+
+async def _locator_candidates_including_hidden(
+    surface: Any,
+    selector: str,
+) -> tuple[list[Any], int, bool]:
+    try:
+        locator = surface.locator(selector)
+        count_method = getattr(locator, "count", None)
+        count = int(await count_method()) if callable(count_method) else 1
+        if count < 1 or count > 20:
+            return [], max(0, count), False
+        candidates: list[Any] = []
+        for index in range(count):
+            nth = getattr(locator, "nth", None)
+            candidates.append(nth(index) if callable(nth) else getattr(locator, "first", locator))
+        return candidates, count, False
+    except Exception:
+        return [], 0, True
+
+
+async def _email_code_request_marker_names(locator: Any) -> tuple[str, ...]:
+    compact_values = await _locator_control_values(locator)
+    return tuple(
+        key
+        for key, marker in _EMAIL_CODE_REQUEST_TEXT_MARKERS
+        if any(marker in value for value in compact_values)
+    )
+
+
+async def _locator_control_values(locator: Any) -> tuple[str, ...]:
+    values: list[str] = []
+    inner_text = getattr(locator, "inner_text", None)
+    if callable(inner_text):
+        try:
+            values.append(str(await inner_text(timeout=500) or ""))
+        except Exception:
+            pass
+    get_attribute = getattr(locator, "get_attribute", None)
+    if callable(get_attribute):
+        for name in ("value", "aria-label"):
+            try:
+                values.append(str(await get_attribute(name, timeout=500) or ""))
+            except Exception:
+                pass
+    return tuple(
+        dict.fromkeys(re.sub(r"\s+", "", value) for value in values if value.strip())
+    )
+
+
+async def _email_code_control_details(
+    locator: Any,
+    *,
+    surface_identity: str,
+    same_challenge_surface: bool,
+    matched_markers: tuple[str, ...],
+) -> dict[str, Any]:
+    tag_name = "unknown"
+    evaluate = getattr(locator, "evaluate", None)
+    if callable(evaluate):
+        try:
+            tag_name = str(
+                await evaluate("element => String(element.tagName || '').toLowerCase()") or "unknown"
+            )[:32]
+        except Exception:
+            pass
+    role = await _locator_attribute(locator, "role")
+    input_type = await _locator_attribute(locator, "type")
+    visible = await _locator_is_visible(locator)
+    enabled = await _locator_is_enabled(locator)
+    return {
+        "surface_identity": surface_identity,
+        "tag": tag_name,
+        "role": role,
+        "type": input_type,
+        "visible": visible,
+        "enabled": enabled,
+        "bounding_box_exists": await _locator_has_bounding_box(locator),
+        "same_challenge_surface": same_challenge_surface,
+        "matched_marker_names": matched_markers,
+    }
+
+
+async def _locator_attribute(locator: Any, name: str) -> str | None:
+    get_attribute = getattr(locator, "get_attribute", None)
+    if not callable(get_attribute):
+        return None
+    try:
+        value = re.sub(r"\s+", " ", str(await get_attribute(name, timeout=500) or "")).strip()
+    except Exception:
+        return None
+    return value[:64] or None
+
+
+async def _locator_is_visible(locator: Any) -> bool:
+    method = getattr(locator, "is_visible", None)
+    if not callable(method):
+        return False
+    try:
+        return bool(await method(timeout=500))
+    except Exception:
+        return False
+
+
+async def _locator_has_bounding_box(locator: Any) -> bool:
+    method = getattr(locator, "bounding_box", None)
+    if not callable(method):
+        return False
+    try:
+        return await method(timeout=500) is not None
+    except Exception:
+        return False
+
+
+async def _email_code_request_state(target: _EmailOtpSurfaceTarget) -> _EmailCodeRequestState:
+    body = re.sub(r"\s+", " ", await _safe_body_text(target.surface)).strip()
+    return _EmailCodeRequestState(
+        control_values=await _locator_control_values(target.request_control),
+        visible=await _locator_is_visible(target.request_control),
+        enabled=await _locator_is_enabled(target.request_control),
+        bounding_box_exists=await _locator_has_bounding_box(target.request_control),
+        countdown_visible=bool(_EMAIL_CODE_REQUEST_COUNTDOWN_PATTERN.search(body)),
+        success_markers=tuple(
+            key for key, marker in _EMAIL_CODE_REQUEST_SUCCESS_MARKERS if marker in body
+        ),
+        captcha_markers=await _captcha_evidence(target.surface),
+    )
+
+
+async def _confirm_email_code_request(
+    target: _EmailOtpSurfaceTarget,
+    *,
+    before: _EmailCodeRequestState,
+    sleep: Callable[[float], Awaitable[None]],
+) -> str:
+    for delay in _EMAIL_CODE_REQUEST_CONFIRM_DELAYS_SECONDS:
+        if delay > 0:
+            await sleep(delay)
+        if target.surface_type == "frame" and not _auth_frame_is_live(target.surface):
+            return "frame_detached"
+        current = await _email_code_request_state(target)
+        if current.captcha_markers:
+            return "captcha_detected"
+        if not current.enabled and current.visible and current.bounding_box_exists:
+            return "control_disabled"
+        if current.countdown_visible and not before.countdown_visible:
+            return "countdown_visible"
+        if any(marker not in before.success_markers for marker in current.success_markers):
+            return "success_marker_visible"
+        if current.control_values and current.control_values != before.control_values:
+            return "request_text_changed"
+    return "not_confirmed"
 
 
 async def _visible_locator_candidates(surface: Any, selector: str) -> list[Any]:
@@ -2130,6 +2515,7 @@ def _log_auth_event(
     *,
     runtime: _AuthBrowserRuntime | None = None,
     session: Any | None = None,
+    log_level: int = logging.INFO,
     **fields: Any,
 ) -> None:
     runtime_public_id = getattr(runtime, "auth_public_id", "unknown")
@@ -2138,15 +2524,10 @@ def _log_auth_event(
         if runtime_public_id != "unknown"
         else _mask_auth_public_id(getattr(session, "public_id", None))
     )
-    auth_session_id = getattr(
-        runtime,
-        "auth_session_id",
-        getattr(session, "id", None),
-    )
     payload: dict[str, Any] = {
         "event": str(event),
         "auth_public_id": auth_public_id,
-        "auth_session_id": auth_session_id,
+        "auth_session_ref": auth_public_id,
     }
     payload.update(
         {
@@ -2154,7 +2535,8 @@ def _log_auth_event(
             for key, value in fields.items()
         }
     )
-    logger.info(
+    logger.log(
+        log_level,
         "user_1688_auth_event %s",
         json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")),
     )
@@ -2368,6 +2750,7 @@ def _extract_visible_masked_email(value: Any) -> str | None:
 
 def _mask_sensitive_text(value: Any) -> str:
     text = str(value or "")
+    text = _MASKED_EMAIL_PATTERN.sub("[email-redacted]", text)
     text = _EMAIL_VALUE_PATTERN.sub("[email-redacted]", text)
     text = _SIX_DIGIT_VALUE_PATTERN.sub("[otp-redacted]", text)
     return _SECRET_ASSIGNMENT_PATTERN.sub(lambda match: f"{match.group(1)}=[redacted]", text)
@@ -2395,12 +2778,21 @@ def _sanitize_auth_url(value: Any) -> str:
 
 
 def _safe_log_value(key: str, value: Any) -> Any:
+    safe_key = key.casefold()
+    if safe_key in {"token", "otp", "cookie", "cookies", "profile", "html", "email", "exception"} or safe_key.endswith(
+        ("_token", "_otp", "_cookie", "_cookies", "_profile", "_profile_path", "_html", "_email", "_exception")
+    ):
+        return "[redacted]"
     if isinstance(value, (list, tuple, set)):
         return [_safe_log_value(key, item) for item in value]
     if isinstance(value, dict):
         return {str(item_key): _safe_log_value(str(item_key), item) for item_key, item in value.items()}
     if isinstance(value, str):
-        return _sanitize_auth_url(value) if key.casefold().endswith("url") else _mask_sensitive_text(value)
+        return (
+            _sanitize_auth_url(value)
+            if key.casefold().endswith(("url", "urls"))
+            else _mask_sensitive_text(value)
+        )
     return value
 
 
