@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import re
+import unicodedata
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from os import getenv
@@ -171,23 +172,64 @@ _EMAIL_OTP_CONFIRM_TEXT_MARKERS = (
     ("confirm_submit", "\u63d0\u4ea4"),
     ("confirm_verify", "\u9a8c\u8bc1"),
     ("confirm_next", "\u4e0b\u4e00\u6b65"),
+    ("confirm_complete", "\u5b8c\u6210"),
 )
-_EMAIL_CODE_CONFIRM_SELECTOR = ", ".join(
-    selector.format(marker=marker)
-    for _, marker in _EMAIL_OTP_CONFIRM_TEXT_MARKERS
-    for selector in (
-        'button:has-text("{marker}")',
-        '[role="button"]:has-text("{marker}")',
-        'a:has-text("{marker}")',
-        'input[type="button"][value="{marker}"]',
-        'input[type="submit"][value="{marker}"]',
-        'button[aria-label="{marker}"]',
-        'a[aria-label="{marker}"]',
-        'input[type="button"][aria-label="{marker}"]',
-        'input[type="submit"][aria-label="{marker}"]',
-        '[role="button"][aria-label="{marker}"]',
-    )
+_EMAIL_CODE_CONFIRM_SELECTOR = (
+    'button, input[type="submit" i], input[type="button" i], '
+    'a, [role="button" i], [onclick]'
 )
+_EMAIL_OTP_CONFIRM_STRUCTURE_PROBE = r"""
+(control, otpInput) => {
+    const normalize = value => String(value || "").normalize("NFKC").replace(/\s+/g, "");
+    const labelCategories = new Map([
+        ["\u786e\u5b9a", "confirm_definite"],
+        ["\u786e\u8ba4", "confirm_confirm"],
+        ["\u63d0\u4ea4", "confirm_submit"],
+        ["\u9a8c\u8bc1", "confirm_verify"],
+        ["\u4e0b\u4e00\u6b65", "confirm_next"],
+        ["\u5b8c\u6210", "confirm_complete"],
+    ]);
+    const challengeContainer = element => element && element.closest([
+        '[role="dialog"]', '[aria-modal="true"]',
+        '[class*="challenge" i]', '[id*="challenge" i]',
+        '[class*="verify" i]', '[id*="verify" i]',
+        '[class*="identity" i]', '[id*="identity" i]'
+    ].join(','));
+    const controlForm = control.form || control.closest('form');
+    const otpForm = otpInput && (otpInput.form || otpInput.closest('form'));
+    const controlContainer = challengeContainer(control);
+    const otpContainer = challengeContainer(otpInput);
+    const clickableSelector = 'button, a, input[type="submit" i], input[type="button" i], [role="button" i], [onclick]';
+    const descendants = Array.from(control.querySelectorAll('*'));
+    const descendantCategory = descendants
+        .filter(element => element.closest(clickableSelector) === control)
+        .map(element => labelCategories.get(normalize(element.textContent)))
+        .find(Boolean) || "none";
+    const tag = String(control.tagName || "").toLowerCase();
+    const role = String(control.getAttribute('role') || "").toLowerCase();
+    const type = String(control.getAttribute('type') || "").toLowerCase();
+    const effectiveType = String(control.type || (tag === 'button' ? 'submit' : type)).toLowerCase();
+    const submitCapable = (tag === 'button' && effectiveType === 'submit') ||
+        (tag === 'input' && effectiveType === 'submit');
+    return {
+        form_associated: Boolean(controlForm),
+        otp_form_associated: Boolean(otpForm),
+        same_form: Boolean(controlForm && otpForm && controlForm === otpForm),
+        same_challenge_container: Boolean(
+            (controlContainer && otpContainer && controlContainer === otpContainer) ||
+            (!controlContainer && !otpContainer && control.parentElement === otpInput?.parentElement)
+        ),
+        submit_capable: submitCapable,
+        clickable_ancestor: Boolean(
+            tag === 'button' || tag === 'a' || role === 'button' ||
+            (tag === 'input' && (type === 'submit' || type === 'button')) ||
+            control.hasAttribute('onclick')
+        ),
+        descendant_label_match: descendantCategory !== "none",
+        descendant_label_category: descendantCategory,
+    };
+}
+"""
 _EMAIL_OTP_REJECTED_TEXT_MARKERS = (
     ("incorrect_code", "\u9a8c\u8bc1\u7801\u9519\u8bef"),
     ("incorrect_code", "\u9a8c\u8bc1\u7801\u4e0d\u6b63\u786e"),
@@ -376,6 +418,9 @@ class _EmailOtpSurfaceTarget:
     surface_url: str = ""
     candidate_count: int = 0
     candidate_details: tuple[dict[str, Any], ...] = ()
+    confirm_control_strategy: str = "not_selected"
+    same_surface_candidate_count: int = 0
+    submit_capable_candidate_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -699,6 +744,9 @@ class User1688AuthBrowserBroker:
             "fill_attempted": False,
             "click_attempted": False,
             "post_click_evidence_category": "not_started",
+            "same_surface_candidate_count": 0,
+            "submit_capable_candidate_count": 0,
+            "selected_control_strategy": "not_selected",
         }
         try:
             runtime, page = await self._require_live_email_otp_runtime(
@@ -743,6 +791,9 @@ class User1688AuthBrowserBroker:
                     matched_marker_names=target.matched_markers,
                     candidate_count=target.candidate_count,
                     candidate_details=target.candidate_details,
+                    same_surface_candidate_count=target.same_surface_candidate_count,
+                    submit_capable_candidate_count=target.submit_capable_candidate_count,
+                    selected_control_strategy=target.confirm_control_strategy,
                     selected_surface=True,
                 )
                 target = await self._revalidate_email_otp_target(
@@ -2399,26 +2450,98 @@ async def _resolve_email_otp_surface_target(
             status="email_verification_required",
             diagnostics=input_diagnostics,
         )
-    confirm_candidates: list[tuple[Any, dict[str, Any], tuple[str, ...]]] = []
-    for control in controls:
-        matched_markers = await _email_otp_confirm_marker_names(control)
-        if not matched_markers:
-            continue
-        details = await _email_code_control_details(
-            control,
-            surface_identity=surface_identity,
-            same_challenge_surface=True,
-            matched_markers=matched_markers,
+    otp_element_handle = await _locator_element_handle(otp_input)
+    inspected_controls: list[tuple[Any, dict[str, Any], tuple[str, ...], int]] = []
+    try:
+        for control in controls:
+            details, matched_markers, priority = await _email_otp_confirm_details(
+                control,
+                otp_element_handle=otp_element_handle,
+                surface_identity=surface_identity,
+            )
+            inspected_controls.append((control, details, matched_markers, priority))
+    finally:
+        await _dispose_locator_handle(otp_element_handle)
+
+    if surface_type == "frame" and not _auth_frame_is_live(surface):
+        raise AuthBrowserEmailOtpError(
+            "email_otp_frame_detached",
+            status="email_verification_required",
+            diagnostics=input_diagnostics,
         )
-        details["candidate_kind"] = "confirm_control"
-        confirm_candidates.append((control, details, matched_markers))
-    candidate_details = (*input_details, *(item[1] for item in confirm_candidates))
+
+    strongest_priority = max((item[3] for item in inspected_controls), default=0)
+    confirm_candidates = [
+        item for item in inspected_controls if item[3] == strongest_priority and strongest_priority > 0
+    ]
+    selected_control_strategy = (
+        str(confirm_candidates[0][1]["selection_strategy"])
+        if len(confirm_candidates) == 1
+        else "ambiguous"
+        if len(confirm_candidates) > 1
+        else "not_selected"
+    )
+    for _, details, _, priority in inspected_controls:
+        details["selected"] = len(confirm_candidates) == 1 and priority == strongest_priority
+        if priority < strongest_priority and priority > 0:
+            details["rejection_reason"] = "weaker_than_selected_evidence"
+        elif len(confirm_candidates) > 1 and priority == strongest_priority:
+            details["rejection_reason"] = "ambiguous_equal_strength"
+    control_details = tuple(item[1] for item in inspected_controls)
+    candidate_details = (*input_details, *control_details)
+    submit_capable_count = sum(bool(item[1]["submit_capable"]) for item in inspected_controls)
+    same_form_submit_count = sum(
+        bool(item[1]["submit_capable"] and item[1]["same_form"])
+        for item in inspected_controls
+    )
+    visible_enabled_same_form_submit_count = sum(
+        bool(
+            item[1]["submit_capable"]
+            and item[1]["same_form"]
+            and item[1]["visible"]
+            and item[1]["enabled"]
+            and item[1]["bounding_box_exists"]
+        )
+        for item in inspected_controls
+    )
+    visible_enabled_same_container_submit_count = sum(
+        bool(
+            item[1]["submit_capable"]
+            and item[1]["same_challenge_container"]
+            and item[1]["visible"]
+            and item[1]["enabled"]
+            and item[1]["bounding_box_exists"]
+        )
+        for item in inspected_controls
+    )
+    for _, details, _, _ in inspected_controls:
+        available_submit = bool(
+            details["submit_capable"]
+            and details["visible"]
+            and details["enabled"]
+            and details["bounding_box_exists"]
+        )
+        details["only_visible_enabled_submit_in_same_form"] = bool(
+            available_submit
+            and details["same_form"]
+            and visible_enabled_same_form_submit_count == 1
+        )
+        details["only_visible_enabled_submit_in_same_container"] = bool(
+            available_submit
+            and details["same_challenge_container"]
+            and visible_enabled_same_container_submit_count == 1
+        )
     diagnostics = {
         **surface_diagnostics,
         "selected_frame_identity": surface_identity,
         "selected_surface_url": surface_url,
         "candidate_count": len(input_candidates) + len(confirm_candidates),
         "candidate_details": candidate_details,
+        "same_surface_candidate_count": control_raw_count,
+        "submit_capable_candidate_count": submit_capable_count,
+        "same_form_submit_candidate_count": same_form_submit_count,
+        "visible_enabled_same_form_submit_candidate_count": visible_enabled_same_form_submit_count,
+        "selected_control_strategy": selected_control_strategy,
     }
     if control_raw_count > 20 or len(confirm_candidates) > 1:
         raise AuthBrowserEmailOtpError(
@@ -2432,7 +2555,7 @@ async def _resolve_email_otp_surface_target(
             status="email_verification_required",
             diagnostics=diagnostics,
         )
-    confirm_control, confirm_details, confirm_markers = confirm_candidates[0]
+    confirm_control, confirm_details, confirm_markers, _ = confirm_candidates[0]
     if not confirm_details["visible"] or not confirm_details["bounding_box_exists"]:
         raise AuthBrowserEmailOtpError(
             "email_otp_confirm_not_visible",
@@ -2455,6 +2578,9 @@ async def _resolve_email_otp_surface_target(
         surface_url=surface_url,
         candidate_count=len(input_candidates) + len(confirm_candidates),
         candidate_details=candidate_details,
+        confirm_control_strategy=selected_control_strategy,
+        same_surface_candidate_count=control_raw_count,
+        submit_capable_candidate_count=submit_capable_count,
     )
 
 
@@ -2644,13 +2770,191 @@ async def _locator_control_values(locator: Any) -> tuple[str, ...]:
     )
 
 
-async def _email_otp_confirm_marker_names(locator: Any) -> tuple[str, ...]:
-    compact_values = await _locator_control_values(locator)
-    return tuple(
-        key
-        for key, marker in _EMAIL_OTP_CONFIRM_TEXT_MARKERS
-        if marker in compact_values
+def _normalize_email_otp_confirm_label(value: Any) -> str:
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(value or "")))
+
+
+def _email_otp_confirm_label_category(value: Any) -> str:
+    normalized = _normalize_email_otp_confirm_label(value)
+    return next(
+        (
+            key
+            for key, marker in _EMAIL_OTP_CONFIRM_TEXT_MARKERS
+            if normalized == _normalize_email_otp_confirm_label(marker)
+        ),
+        "none",
     )
+
+
+async def _email_otp_confirm_details(
+    locator: Any,
+    *,
+    otp_element_handle: Any,
+    surface_identity: str,
+) -> tuple[dict[str, Any], tuple[str, ...], int]:
+    visible_text = await _locator_inner_text(locator)
+    value = await _locator_attribute(locator, "value")
+    aria_label = await _locator_attribute(locator, "aria-label")
+    title = await _locator_attribute(locator, "title")
+    visible_label_category = _email_otp_confirm_label_category(visible_text)
+    value_label_category = _email_otp_confirm_label_category(value)
+    aria_label_category = _email_otp_confirm_label_category(aria_label)
+    title_label_category = _email_otp_confirm_label_category(title)
+    direct_categories = tuple(
+        dict.fromkeys(
+            category
+            for category in (
+                visible_label_category,
+                value_label_category,
+                aria_label_category,
+                title_label_category,
+            )
+            if category != "none"
+        )
+    )
+    structure = await _email_otp_confirm_structure(locator, otp_element_handle)
+    descendant_category = str(structure.get("descendant_label_category") or "none")
+    all_categories = list(direct_categories)
+    if descendant_category != "none":
+        all_categories.append(descendant_category)
+    matched_markers = tuple(dict.fromkeys(all_categories))
+    tag_name = await _locator_tag_name(locator)
+    role = (await _locator_attribute(locator, "role") or "").casefold()
+    input_type = (await _locator_attribute(locator, "type") or "").casefold()
+    role_category = role if role in {"button", "link"} else "none" if not role else "other"
+    type_category = (
+        input_type
+        if input_type in {"button", "submit"}
+        else "none"
+        if not input_type
+        else "other"
+    )
+    allowed_direct_type = (
+        tag_name in {"button", "a"}
+        or role == "button"
+        or (tag_name == "input" and input_type in {"submit", "button"})
+    )
+    same_form = bool(structure.get("same_form"))
+    same_container = bool(structure.get("same_challenge_container"))
+    different_form = bool(
+        structure.get("form_associated")
+        and structure.get("otp_form_associated")
+        and not same_form
+    )
+    same_scope = (same_form or same_container) and not different_form
+    descendant_clickable = bool(
+        structure.get("descendant_label_match") and structure.get("clickable_ancestor")
+    )
+    submit_capable = bool(structure.get("submit_capable"))
+    visible = await _locator_is_visible(locator)
+    enabled = await _locator_is_enabled(locator)
+    bounding_box_exists = await _locator_has_bounding_box(locator)
+    priority = 0
+    strategy = "not_selected"
+    rejection_reason = "no_strong_confirmation_evidence"
+    if different_form:
+        rejection_reason = "different_form"
+    elif not same_scope:
+        rejection_reason = "different_challenge_container"
+    elif direct_categories and allowed_direct_type:
+        priority = 2
+        strategy = "exact_normalized_label"
+        rejection_reason = "none"
+    elif descendant_clickable:
+        priority = 2
+        strategy = "descendant_text_clickable_ancestor"
+        rejection_reason = "none"
+    elif submit_capable and same_form and visible and enabled and bounding_box_exists:
+        priority = 1
+        strategy = "unique_same_form_submit"
+        rejection_reason = "none"
+    elif submit_capable and same_form:
+        rejection_reason = "submit_control_unavailable"
+    elif direct_categories:
+        rejection_reason = "unsupported_control_type"
+
+    details = {
+        "candidate_kind": "confirm_control",
+        "surface_identity": surface_identity,
+        "tag": tag_name,
+        "role": role_category,
+        "type": type_category,
+        "visible_label_category": visible_label_category,
+        "value_label_category": value_label_category,
+        "aria_label_category": aria_label_category,
+        "title_label_category": title_label_category,
+        "aria_title_label_category": (
+            aria_label_category if aria_label_category != "none" else title_label_category
+        ),
+        "visible": visible,
+        "enabled": enabled,
+        "bounding_box_exists": bounding_box_exists,
+        "same_challenge_surface": True,
+        "same_form": same_form,
+        "same_challenge_container": same_container,
+        "form_associated": bool(structure.get("form_associated")),
+        "submit_capable": submit_capable,
+        "descendant_label_match": bool(structure.get("descendant_label_match")),
+        "descendant_label_category": descendant_category,
+        "clickable_ancestor": bool(structure.get("clickable_ancestor")),
+        "matched_marker_names": matched_markers,
+        "selection_strategy": strategy,
+        "rejection_reason": rejection_reason,
+    }
+    return details, matched_markers, priority
+
+
+async def _email_otp_confirm_structure(locator: Any, otp_element_handle: Any) -> dict[str, Any]:
+    evaluate = getattr(locator, "evaluate", None)
+    if not callable(evaluate) or otp_element_handle is None:
+        return {}
+    try:
+        result = await evaluate(_EMAIL_OTP_CONFIRM_STRUCTURE_PROBE, otp_element_handle)
+    except Exception:
+        return {}
+    return dict(result) if isinstance(result, dict) else {}
+
+
+async def _locator_element_handle(locator: Any) -> Any:
+    method = getattr(locator, "element_handle", None)
+    if not callable(method):
+        return None
+    try:
+        return await method(timeout=500)
+    except Exception:
+        return None
+
+
+async def _dispose_locator_handle(handle: Any) -> None:
+    method = getattr(handle, "dispose", None)
+    if not callable(method):
+        return
+    try:
+        await method()
+    except Exception:
+        pass
+
+
+async def _locator_inner_text(locator: Any) -> str:
+    method = getattr(locator, "inner_text", None)
+    if not callable(method):
+        return ""
+    try:
+        return str(await method(timeout=500) or "")
+    except Exception:
+        return ""
+
+
+async def _locator_tag_name(locator: Any) -> str:
+    evaluate = getattr(locator, "evaluate", None)
+    if callable(evaluate):
+        try:
+            return str(
+                await evaluate("element => String(element.tagName || '').toLowerCase()") or "unknown"
+            )[:32]
+        except Exception:
+            pass
+    return "unknown"
 
 
 async def _email_otp_input_details(

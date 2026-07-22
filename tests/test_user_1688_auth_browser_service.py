@@ -66,6 +66,7 @@ class FakeActionLocator:
         *,
         action: str,
         text: str = "",
+        value: str | None = None,
         visible: bool = True,
         enabled: bool = True,
         editable: bool = True,
@@ -73,6 +74,7 @@ class FakeActionLocator:
         input_type: str | None = None,
         role: str | None = None,
         aria_label: str | None = None,
+        title: str | None = None,
         bounding_box_exists: bool = True,
         on_click=None,
         on_fill=None,
@@ -84,10 +86,15 @@ class FakeActionLocator:
         element_id: str | None = None,
         fill_error: bool = False,
         click_error: bool = False,
+        descendant_text: str | None = None,
+        form_key: str | None = None,
+        container_key: str | None = "challenge",
+        clickable_ancestor: bool | None = None,
     ) -> None:
         self.actions = actions
         self.action = action
         self.text = text
+        self.value = value
         self.visible = visible
         self.enabled = enabled
         self.editable = editable
@@ -95,6 +102,7 @@ class FakeActionLocator:
         self.input_type = input_type
         self.role = role
         self.aria_label = aria_label
+        self.title = title
         self.bounding_box_exists = bounding_box_exists
         self.on_click = on_click
         self.on_fill = on_fill
@@ -106,6 +114,10 @@ class FakeActionLocator:
         self.element_id = element_id
         self.fill_error = fill_error
         self.click_error = click_error
+        self.descendant_text = descendant_text
+        self.form_key = form_key
+        self.container_key = container_key
+        self.clickable_ancestor = clickable_ancestor
         self.fill_count = 0
         self.filled_lengths: list[int] = []
 
@@ -123,13 +135,15 @@ class FakeActionLocator:
 
     async def get_attribute(self, name: str, **_kwargs):
         if name == "value":
-            return self.text
+            return self.text if self.value is None else self.value
         if name == "type":
             return self.input_type
         if name == "role":
             return self.role
         if name == "aria-label":
             return self.aria_label
+        if name == "title":
+            return self.title
         if name == "maxlength":
             return self.maxlength
         if name == "inputmode":
@@ -144,8 +158,45 @@ class FakeActionLocator:
             return self.element_id
         return None
 
-    async def evaluate(self, _expression: str):
+    async def evaluate(self, expression: str, otp_input=None):
+        if "descendant_label_category" in expression:
+            labels = {
+                "\u786e\u5b9a": "confirm_definite",
+                "\u786e\u8ba4": "confirm_confirm",
+                "\u63d0\u4ea4": "confirm_submit",
+                "\u9a8c\u8bc1": "confirm_verify",
+                "\u4e0b\u4e00\u6b65": "confirm_next",
+                "\u5b8c\u6210": "confirm_complete",
+            }
+            descendant_label = "".join((self.descendant_text or "").split())
+            input_type = (self.input_type or "").casefold()
+            effective_type = input_type or ("submit" if self.tag == "button" else "")
+            submit_capable = (self.tag == "button" and effective_type == "submit") or (
+                self.tag == "input" and effective_type == "submit"
+            )
+            clickable = self.clickable_ancestor
+            if clickable is None:
+                clickable = (
+                    self.tag in {"button", "a"}
+                    or (self.role or "").casefold() == "button"
+                    or submit_capable
+                )
+            return {
+                "form_associated": self.form_key is not None,
+                "otp_form_associated": getattr(otp_input, "form_key", None) is not None,
+                "same_form": self.form_key is not None
+                and self.form_key == getattr(otp_input, "form_key", None),
+                "same_challenge_container": self.container_key is not None
+                and self.container_key == getattr(otp_input, "container_key", None),
+                "submit_capable": submit_capable,
+                "clickable_ancestor": bool(clickable),
+                "descendant_label_match": descendant_label in labels,
+                "descendant_label_category": labels.get(descendant_label, "none"),
+            }
         return self.tag
+
+    async def element_handle(self, **_kwargs):
+        return self
 
     async def bounding_box(self, **_kwargs):
         if not self.visible or not self.bounding_box_exists:
@@ -1297,6 +1348,314 @@ def test_email_otp_submit_supports_strong_confirmation_control_types(
             assert actions == ["otp_filled", "confirm_clicked"]
         finally:
             await _stop_fake_runtime(task)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("control_kwargs", "expected_strategy", "expected_category_field", "expected_category"),
+    [
+        (
+            {"tag": "button", "text": "\u786e\u5b9a"},
+            "exact_normalized_label",
+            "visible_label_category",
+            "confirm_definite",
+        ),
+        (
+            {"tag": "button", "text": "\u786e \u5b9a", "descendant_text": "\u786e\u5b9a"},
+            "exact_normalized_label",
+            "visible_label_category",
+            "confirm_definite",
+        ),
+        (
+            {"tag": "input", "input_type": "submit", "value": "\u786e\u5b9a"},
+            "exact_normalized_label",
+            "value_label_category",
+            "confirm_definite",
+        ),
+        (
+            {"tag": "input", "input_type": "button", "value": "\u786e\u8ba4"},
+            "exact_normalized_label",
+            "value_label_category",
+            "confirm_confirm",
+        ),
+        (
+            {"tag": "div", "role": "button", "aria_label": "\u63d0\u4ea4"},
+            "exact_normalized_label",
+            "aria_label_category",
+            "confirm_submit",
+        ),
+        (
+            {"tag": "a", "title": "\u5b8c\u6210"},
+            "exact_normalized_label",
+            "title_label_category",
+            "confirm_complete",
+        ),
+        (
+            {
+                "tag": "div",
+                "descendant_text": "\u4e0b\u4e00\u6b65",
+                "clickable_ancestor": True,
+            },
+            "descendant_text_clickable_ancestor",
+            "descendant_label_category",
+            "confirm_next",
+        ),
+    ],
+)
+def test_email_otp_confirm_resolves_supported_structural_evidence(
+    control_kwargs: dict[str, object],
+    expected_strategy: str,
+    expected_category_field: str,
+    expected_category: str,
+) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        control = FakeActionLocator(actions, action="confirm_clicked", **control_kwargs)
+        page = FakeAuthPage(
+            body_text=_EMAIL_CHALLENGE_BODY,
+            selector_locators={
+                broker_module._EMAIL_OTP_INPUT_SELECTOR: [_otp_input(actions)],
+                broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [control],
+            },
+        )
+
+        target = await broker_module._resolve_email_otp_surface_target(
+            page,
+            action="submit_code",
+        )
+
+        confirm_details = next(
+            item for item in target.candidate_details if item["candidate_kind"] == "confirm_control"
+        )
+        assert target.confirm_control is control
+        assert target.confirm_control_strategy == expected_strategy
+        assert confirm_details[expected_category_field] == expected_category
+        assert confirm_details["same_challenge_container"] is True
+        assert confirm_details["selected"] is True
+        assert actions == []
+
+    asyncio.run(run())
+
+
+def test_email_otp_confirm_accepts_only_visible_enabled_submit_in_same_form() -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        otp_input = _otp_input(actions, form_key="otp-form")
+        submit = FakeActionLocator(
+            actions,
+            action="confirm_clicked",
+            tag="input",
+            input_type="submit",
+            value="continue",
+            form_key="otp-form",
+        )
+        page = FakeAuthPage(
+            body_text=_EMAIL_CHALLENGE_BODY,
+            selector_locators={
+                broker_module._EMAIL_OTP_INPUT_SELECTOR: [otp_input],
+                broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [submit],
+            },
+        )
+
+        target = await broker_module._resolve_email_otp_surface_target(
+            page,
+            action="submit_code",
+        )
+        details = next(
+            item for item in target.candidate_details if item["candidate_kind"] == "confirm_control"
+        )
+
+        assert target.confirm_control is submit
+        assert target.confirm_control_strategy == "unique_same_form_submit"
+        assert details["only_visible_enabled_submit_in_same_form"] is True
+        assert details["visible_label_category"] == "none"
+        assert actions == []
+
+    asyncio.run(run())
+
+
+def test_email_otp_confirm_rejects_submit_in_different_form_without_filling() -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        page = FakeAuthPage(
+            body_text=_EMAIL_CHALLENGE_BODY,
+            selector_locators={
+                broker_module._EMAIL_OTP_INPUT_SELECTOR: [
+                    _otp_input(actions, form_key="otp-form")
+                ],
+                broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [
+                    FakeActionLocator(
+                        actions,
+                        action="must_not_click",
+                        tag="input",
+                        input_type="submit",
+                        value="continue",
+                        form_key="other-form",
+                    )
+                ],
+            },
+        )
+
+        with pytest.raises(AuthBrowserEmailOtpError) as blocked:
+            await broker_module._resolve_email_otp_surface_target(page, action="submit_code")
+
+        assert blocked.value.code == "email_otp_confirm_not_found"
+        details = next(
+            item
+            for item in blocked.value.diagnostics["candidate_details"]
+            if item["candidate_kind"] == "confirm_control"
+        )
+        assert details["same_form"] is False
+        assert details["rejection_reason"] == "different_form"
+        assert blocked.value.diagnostics["selected_control_strategy"] == "not_selected"
+        assert actions == []
+
+    asyncio.run(run())
+
+
+def test_email_otp_confirm_rejects_multiple_same_form_submit_controls_as_ambiguous() -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        submits = [
+            FakeActionLocator(
+                actions,
+                action="must_not_click",
+                tag="input",
+                input_type="submit",
+                value=f"continue-{index}",
+                form_key="otp-form",
+            )
+            for index in range(2)
+        ]
+        page = FakeAuthPage(
+            body_text=_EMAIL_CHALLENGE_BODY,
+            selector_locators={
+                broker_module._EMAIL_OTP_INPUT_SELECTOR: [
+                    _otp_input(actions, form_key="otp-form")
+                ],
+                broker_module._EMAIL_CODE_CONFIRM_SELECTOR: submits,
+            },
+        )
+
+        with pytest.raises(AuthBrowserEmailOtpError) as blocked:
+            await broker_module._resolve_email_otp_surface_target(page, action="submit_code")
+
+        assert blocked.value.code == "email_otp_confirm_ambiguous"
+        assert blocked.value.diagnostics["selected_control_strategy"] == "ambiguous"
+        assert blocked.value.diagnostics["visible_enabled_same_form_submit_candidate_count"] == 2
+        assert actions == []
+
+    asyncio.run(run())
+
+
+def test_email_otp_confirm_rejects_generic_button_without_label_or_form() -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        page = FakeAuthPage(
+            body_text=_EMAIL_CHALLENGE_BODY,
+            selector_locators={
+                broker_module._EMAIL_OTP_INPUT_SELECTOR: [_otp_input(actions)],
+                broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [
+                    FakeActionLocator(actions, action="must_not_click", text="continue")
+                ],
+            },
+        )
+
+        with pytest.raises(AuthBrowserEmailOtpError) as blocked:
+            await broker_module._resolve_email_otp_surface_target(page, action="submit_code")
+
+        assert blocked.value.code == "email_otp_confirm_not_found"
+        details = next(
+            item
+            for item in blocked.value.diagnostics["candidate_details"]
+            if item["candidate_kind"] == "confirm_control"
+        )
+        assert details["rejection_reason"] == "no_strong_confirmation_evidence"
+        assert details["submit_capable"] is True
+        assert actions == []
+
+    asyncio.run(run())
+
+
+def test_email_otp_confirm_prefers_unique_strong_label_over_generic_form_submit() -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        otp_input = _otp_input(actions, form_key="otp-form")
+        generic_submit = FakeActionLocator(
+            actions,
+            action="must_not_click",
+            tag="input",
+            input_type="submit",
+            value="continue",
+            form_key="otp-form",
+        )
+        strong = FakeActionLocator(
+            actions,
+            action="confirm_clicked",
+            tag="button",
+            text="\u9a8c\u8bc1",
+            form_key="otp-form",
+        )
+        page = FakeAuthPage(
+            body_text=_EMAIL_CHALLENGE_BODY,
+            selector_locators={
+                broker_module._EMAIL_OTP_INPUT_SELECTOR: [otp_input],
+                broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [generic_submit, strong],
+            },
+        )
+
+        target = await broker_module._resolve_email_otp_surface_target(
+            page,
+            action="submit_code",
+        )
+
+        generic_details = next(
+            item
+            for item in target.candidate_details
+            if item["candidate_kind"] == "confirm_control" and item["type"] == "submit"
+        )
+        assert target.confirm_control is strong
+        assert target.confirm_control_strategy == "exact_normalized_label"
+        assert generic_details["rejection_reason"] == "weaker_than_selected_evidence"
+        assert actions == []
+
+    asyncio.run(run())
+
+
+def test_email_otp_confirm_diagnostics_are_structural_and_secret_safe() -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        page = FakeAuthPage(
+            body_text=f"{_EMAIL_CHALLENGE_BODY} private-page-html top-secret-token 739104",
+            selector_locators={
+                broker_module._EMAIL_OTP_INPUT_SELECTOR: [_otp_input(actions)],
+                broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [
+                    FakeActionLocator(
+                        actions,
+                        action="must_not_click",
+                        text="private-page-html buyer@example.com top-secret-token 739104",
+                    )
+                ],
+            },
+        )
+
+        with pytest.raises(AuthBrowserEmailOtpError) as blocked:
+            await broker_module._resolve_email_otp_surface_target(page, action="submit_code")
+
+        encoded = json.dumps(blocked.value.diagnostics, ensure_ascii=False)
+        assert blocked.value.code == "email_otp_confirm_not_found"
+        assert '"same_surface_candidate_count": 1' in encoded
+        assert '"submit_capable_candidate_count": 1' in encoded
+        assert '"selected_control_strategy": "not_selected"' in encoded
+        for secret in (
+            "private-page-html",
+            "buyer@example.com",
+            "top-secret-token",
+            "739104",
+        ):
+            assert secret not in encoded
+        assert actions == []
 
     asyncio.run(run())
 
