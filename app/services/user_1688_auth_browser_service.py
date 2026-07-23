@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from os import getenv
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from app.browser.browser_session import (
     BrowserContextShutdownResult,
@@ -101,6 +101,17 @@ _PHONE_CONFIRMATION_MARKERS = (
     "\u8bf7\u786e\u8ba4\u767b\u5f55",
     "\u767b\u5f55\u786e\u8ba4",
     "\u624b\u673a\u786e\u8ba4",
+)
+_POST_OTP_SMS_CHALLENGE_MARKERS = (
+    "\u77ed\u4fe1\u9a8c\u8bc1\u7801",
+    "\u624b\u673a\u9a8c\u8bc1\u7801",
+    "\u83b7\u53d6\u77ed\u4fe1\u9a8c\u8bc1\u7801",
+)
+_POST_OTP_QR_CHALLENGE_MARKERS = (
+    "\u626b\u7801\u767b\u5f55",
+    "\u4f7f\u75281688/\u6dd8\u5b9dapp\u626b\u7801\u767b\u5f55",
+    *_QR_EXPIRED_MARKERS,
+    *_QR_SCANNED_SUCCESS_MARKERS,
 )
 _AUTH_SUCCESS_TEXT_MARKERS = (
     "\u767b\u5f55\u6210\u529f",
@@ -603,6 +614,8 @@ class _PhoneBindingSurfaceEvidence:
     control_visible: bool
     control_enabled: bool
     control_bounding_box_exists: bool
+    control_actionable: bool
+    control_target_category: str
     same_container: bool
     candidate_root_tag: str
     candidate_root_dom_depth: int
@@ -4056,6 +4069,42 @@ def _normalize_phone_binding_label(value: Any) -> str:
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(value or "")))
 
 
+def _phone_binding_control_is_actionable(
+    *,
+    tag: str,
+    role: str,
+    input_type: str,
+) -> bool:
+    return bool(
+        tag in {"a", "button"}
+        or role == "button"
+        or (tag == "input" and input_type in {"button", "submit"})
+    )
+
+
+def _phone_binding_control_target_category(
+    *,
+    surface_url: Any,
+    raw_target: Any,
+) -> str:
+    target = str(raw_target or "").strip()
+    if not target:
+        return "none"
+    parsed_target = urlparse(target)
+    if parsed_target.scheme and parsed_target.scheme.casefold() not in {"http", "https"}:
+        return "not_categorizable"
+    if target.startswith("#"):
+        return "same_document"
+    try:
+        resolved = urljoin(str(surface_url or ""), target)
+    except Exception:
+        return "not_categorizable"
+    parsed_resolved = urlparse(resolved)
+    if parsed_resolved.scheme.casefold() not in {"http", "https"}:
+        return "not_categorizable"
+    return _post_otp_url_category(resolved)
+
+
 async def _phone_binding_surface_evidence(
     surface_type: Literal["page", "frame"],
     surface: Any,
@@ -4118,6 +4167,21 @@ async def _phone_binding_surface_evidence(
         else "none"
         if not input_type
         else "other"
+    )
+    control_actionable = _phone_binding_control_is_actionable(
+        tag=control_tag,
+        role=role,
+        input_type=input_type,
+    )
+    raw_control_target = None
+    if control is not None:
+        for attribute_name in ("href", "formaction", "action"):
+            raw_control_target = await _locator_attribute(control, attribute_name)
+            if raw_control_target:
+                break
+    control_target_category = _phone_binding_control_target_category(
+        surface_url=getattr(surface, "url", ""),
+        raw_target=raw_control_target,
     )
     structural_evidence: dict[str, Any] = {}
     heading_handle = await _locator_element_handle(heading) if heading is not None else None
@@ -4220,6 +4284,8 @@ async def _phone_binding_surface_evidence(
         control_visible=control_visible,
         control_enabled=control_enabled,
         control_bounding_box_exists=control_bounding_box_exists,
+        control_actionable=control_actionable,
+        control_target_category=control_target_category,
         same_container=same_container,
         candidate_root_tag=candidate_root_tag,
         candidate_root_dom_depth=candidate_root_dom_depth,
@@ -4234,6 +4300,106 @@ async def _phone_binding_surface_evidence(
     )
 
 
+def _deduplicate_recognized_challenges(
+    recognized_challenges: list[tuple[str, str]],
+) -> tuple[tuple[str, str], ...]:
+    deduplicated: list[tuple[str, str]] = []
+    seen_categories: set[str] = set()
+    for category, reason in recognized_challenges:
+        if category in seen_categories:
+            continue
+        seen_categories.add(category)
+        deduplicated.append((category, reason))
+    return tuple(deduplicated)
+
+
+def _phone_binding_page_root_rejection_categories(
+    evidence_items: list[_PhoneBindingSurfaceEvidence],
+    *,
+    canonical_surface_count: int,
+    competing_challenge_categories: tuple[str, ...],
+) -> tuple[str, ...]:
+    rejections: list[str] = []
+    if len(evidence_items) != 1:
+        rejections.append(
+            "multiple_phone_binding_surfaces"
+            if evidence_items
+            else "phone_binding_surface_not_found"
+        )
+        if canonical_surface_count != 1:
+            rejections.append("cross_frame")
+        if competing_challenge_categories:
+            rejections.append("competing_security_challenge")
+        return tuple(dict.fromkeys(rejections))
+
+    evidence = evidence_items[0]
+    if (
+        canonical_surface_count != 1
+        or evidence.surface_type != "page"
+        or evidence.surface_identity_category != "page_main_document"
+    ):
+        rejections.append("cross_frame")
+    if (
+        evidence.heading_count != 1
+        or evidence.canonical_heading_count != 1
+    ):
+        rejections.append(
+            "multiple_heading_candidates"
+            if max(evidence.heading_count, evidence.canonical_heading_count) > 1
+            else "exact_heading_not_found"
+        )
+    if (
+        evidence.control_count != 1
+        or evidence.canonical_control_count != 1
+    ):
+        rejections.append(
+            "multiple_control_candidates"
+            if max(evidence.control_count, evidence.canonical_control_count) > 1
+            else "exact_control_not_found"
+        )
+    if evidence.url_category not in {
+        "alibaba_account_security",
+        "taobao_security",
+    }:
+        rejections.append("untrusted_url")
+    if not evidence.heading_visible:
+        rejections.append("heading_not_visible")
+    if not evidence.heading_bounding_box_exists:
+        rejections.append("heading_not_bounded")
+    if not evidence.control_actionable:
+        rejections.append("control_not_actionable")
+    if not evidence.control_visible:
+        rejections.append("control_not_visible")
+    if not evidence.control_enabled:
+        rejections.append("control_disabled")
+    if not evidence.control_bounding_box_exists:
+        rejections.append("control_not_bounded")
+    if not evidence.node_sets_overlap:
+        rejections.append("candidate_node_sets_do_not_overlap")
+    if evidence.form_conflict:
+        rejections.append("form_conflict")
+    if not evidence.same_container and (
+        evidence.nearest_common_ancestor_category != "document_root"
+    ):
+        rejections.append("common_ancestor_not_document_root")
+    if (
+        evidence.nearest_common_ancestor_category == "document_root"
+        and evidence.candidate_root_tag not in {"body", "html"}
+    ):
+        rejections.append("document_root_tag_mismatch")
+    if evidence.control_target_category not in {
+        "none",
+        "not_categorizable",
+        "same_document",
+        "alibaba_account_security",
+        "taobao_security",
+    }:
+        rejections.append("untrusted_control_target")
+    if competing_challenge_categories:
+        rejections.append("competing_security_challenge")
+    return tuple(dict.fromkeys(rejections))
+
+
 def _phone_binding_diagnostics(
     evidence_items: list[_PhoneBindingSurfaceEvidence],
     *,
@@ -4241,6 +4407,9 @@ def _phone_binding_diagnostics(
     canonical_surface_count: int,
     deduplicated_surface_count: int,
     canonicalization_categories: set[str],
+    selected_detection_strategy: str,
+    competing_challenge_categories: tuple[str, ...],
+    page_root_rejection_categories: tuple[str, ...],
 ) -> dict[str, Any]:
     detected_count = sum(1 for evidence in evidence_items if evidence.detected)
     diagnostics: dict[str, Any] = {
@@ -4257,6 +4426,23 @@ def _phone_binding_diagnostics(
             "page_main_frame_same_document"
             if "page_main_frame_same_document" in canonicalization_categories
             else "none"
+        ),
+        "phone_binding_selected_detection_strategy": selected_detection_strategy,
+        "phone_binding_competing_challenge_count": len(
+            competing_challenge_categories
+        ),
+        "phone_binding_competing_challenge_category": (
+            "none"
+            if not competing_challenge_categories
+            else competing_challenge_categories[0]
+            if len(competing_challenge_categories) == 1
+            else "multiple"
+        ),
+        "phone_binding_competing_challenge_categories": (
+            competing_challenge_categories
+        ),
+        "phone_binding_page_root_rejection_categories": (
+            page_root_rejection_categories
         ),
     }
     if len(evidence_items) != 1:
@@ -4287,6 +4473,10 @@ def _phone_binding_diagnostics(
             "phone_binding_control_enabled": evidence.control_enabled,
             "phone_binding_control_bounding_box_exists": (
                 evidence.control_bounding_box_exists
+            ),
+            "phone_binding_control_actionable": evidence.control_actionable,
+            "phone_binding_control_target_category": (
+                evidence.control_target_category
             ),
             "phone_binding_same_container": evidence.same_container,
             "phone_binding_candidate_root_tag": evidence.candidate_root_tag,
@@ -4375,6 +4565,86 @@ async def _classify_email_otp_post_submit_state(
                 recognized_challenges.append(
                     ("phone_confirmation", "email_otp_post_submit_phone_confirmation")
                 )
+            email_text_categories = {
+                key
+                for key, marker in _EMAIL_CHALLENGE_TEXT_MARKERS
+                if marker in compact_body
+            }
+            if (
+                "email_verification" in email_text_categories
+                or {"request_code", "six_digit_code"}.issubset(
+                    email_text_categories
+                )
+            ):
+                recognized_challenges.append(
+                    ("email_otp", "email_otp_post_submit_unknown_state")
+                )
+            if any(
+                marker in compact_body
+                for marker in _POST_OTP_SMS_CHALLENGE_MARKERS
+            ):
+                recognized_challenges.append(
+                    ("sms_verification", "email_otp_post_submit_unknown_state")
+                )
+            if any(
+                marker in compact_body
+                for marker in _POST_OTP_QR_CHALLENGE_MARKERS
+            ):
+                recognized_challenges.append(
+                    ("qr_login", "email_otp_post_submit_qr_returned")
+                )
+
+    detection = inspection.detection
+    if (
+        detection.status == "email_verification_required"
+        or detection.email_challenge_detected
+    ):
+        recognized_challenges.append(
+            ("email_otp", "email_otp_post_submit_unknown_state")
+        )
+    if detection.status == "waiting_for_phone_confirm":
+        recognized_challenges.append(
+            ("phone_confirmation", "email_otp_post_submit_phone_confirmation")
+        )
+    if detection.status == "waiting_for_scan" and (
+        detection.reason == "qr_expired" or detection.qr_state_text is not None
+    ):
+        recognized_challenges.append(
+            ("qr_login", "email_otp_post_submit_qr_returned")
+        )
+
+    deduplicated_challenges = _deduplicate_recognized_challenges(
+        recognized_challenges
+    )
+    competing_challenge_categories = tuple(
+        category for category, _ in deduplicated_challenges
+    )
+    page_root_rejection_categories = (
+        _phone_binding_page_root_rejection_categories(
+            phone_binding_evidence,
+            canonical_surface_count=phone_binding_canonical_surface_count,
+            competing_challenge_categories=competing_challenge_categories,
+        )
+    )
+    selected_detection_strategy = "none"
+    if (
+        len(phone_binding_evidence) == 1
+        and phone_binding_evidence[0].detected
+        and not competing_challenge_categories
+    ):
+        selected_detection_strategy = "unique_trusted_common_container_pair"
+    elif (
+        len(phone_binding_evidence) == 1
+        and not phone_binding_evidence[0].same_container
+        and phone_binding_evidence[0].nearest_common_ancestor_category
+        == "document_root"
+        and not page_root_rejection_categories
+    ):
+        phone_binding_evidence[0] = replace(
+            phone_binding_evidence[0],
+            detected=True,
+        )
+        selected_detection_strategy = "unique_trusted_page_root_pair"
 
     phone_diagnostics = _phone_binding_diagnostics(
         phone_binding_evidence,
@@ -4382,6 +4652,9 @@ async def _classify_email_otp_post_submit_state(
         canonical_surface_count=phone_binding_canonical_surface_count,
         deduplicated_surface_count=phone_binding_deduplicated_surface_count,
         canonicalization_categories=phone_binding_canonicalization_categories,
+        selected_detection_strategy=selected_detection_strategy,
+        competing_challenge_categories=competing_challenge_categories,
+        page_root_rejection_categories=page_root_rejection_categories,
     )
     detected_phone_surfaces = tuple(
         evidence for evidence in phone_binding_evidence if evidence.detected
@@ -4390,23 +4663,25 @@ async def _classify_email_otp_post_submit_state(
         if (
             len(phone_binding_evidence) == 1
             and len(detected_phone_surfaces) == 1
-            and not recognized_challenges
+            and not deduplicated_challenges
         ):
             return (
                 "phone_binding",
                 "email_otp_post_submit_phone_binding_required",
                 phone_diagnostics,
             )
+        if deduplicated_challenges:
+            category, reason = deduplicated_challenges[0]
+            return category, reason, phone_diagnostics
         return (
             "phone_binding_ambiguous",
             "email_otp_post_submit_phone_binding_ambiguous",
             phone_diagnostics,
         )
-    if recognized_challenges:
-        category, reason = recognized_challenges[0]
+    if deduplicated_challenges:
+        category, reason = deduplicated_challenges[0]
         return category, reason, phone_diagnostics
 
-    detection = inspection.detection
     if detection.status == "waiting_for_phone_confirm":
         return (
             "phone_confirmation",

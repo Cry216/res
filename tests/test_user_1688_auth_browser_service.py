@@ -98,6 +98,9 @@ class FakeActionLocator:
         node_sets_overlap: bool = True,
         canonical_heading_count: int = 1,
         canonical_control_count: int = 1,
+        href: str | None = None,
+        form_action: str | None = None,
+        dom_action: str | None = None,
     ) -> None:
         self.actions = actions
         self.action = action
@@ -132,6 +135,9 @@ class FakeActionLocator:
         self.node_sets_overlap = node_sets_overlap
         self.canonical_heading_count = canonical_heading_count
         self.canonical_control_count = canonical_control_count
+        self.href = href
+        self.form_action = form_action
+        self.dom_action = dom_action
         self.fill_count = 0
         self.filled_lengths: list[int] = []
 
@@ -170,6 +176,12 @@ class FakeActionLocator:
             return self.name
         if name == "id":
             return self.element_id
+        if name == "href":
+            return self.href
+        if name == "formaction":
+            return self.form_action
+        if name == "action":
+            return self.dom_action
         return None
 
     async def evaluate(self, expression: str, otp_input=None):
@@ -190,6 +202,7 @@ class FakeActionLocator:
             same_container = (
                 self.container_key is not None
                 and self.container_key == getattr(otp_input, "container_key", None)
+                and self.nearest_common_ancestor_category != "document_root"
                 and self.node_sets_overlap
                 and self.canonical_heading_count == 1
                 and self.canonical_control_count == 1
@@ -477,6 +490,11 @@ def _phone_binding_locators(
     node_sets_overlap: bool = True,
     canonical_heading_count: int = 1,
     canonical_control_count: int = 1,
+    heading_tag: str = "h1",
+    control_tag: str = "button",
+    control_type: str | None = None,
+    control_role: str | None = None,
+    control_href: str | None = None,
 ) -> dict[str, list[FakeActionLocator]]:
     return {
         broker_module._PHONE_BINDING_HEADING_SELECTOR: [
@@ -484,7 +502,7 @@ def _phone_binding_locators(
                 actions,
                 action="unused_heading",
                 text=heading_text,
-                tag="h1",
+                tag=heading_tag,
                 container_key=heading_container,
                 form_key=heading_form,
             )
@@ -494,7 +512,10 @@ def _phone_binding_locators(
                 actions,
                 action="bind_phone_clicked",
                 text=control_text,
-                tag="button",
+                tag=control_tag,
+                input_type=control_type,
+                role=control_role,
+                href=control_href,
                 container_key=control_container,
                 form_key=control_form,
                 visible=control_visible,
@@ -1802,6 +1823,339 @@ def test_phone_binding_page_and_main_frame_wrappers_canonicalize_one_document(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    (
+        "root_tag",
+        "control_tag",
+        "control_type",
+        "control_role",
+        "control_href",
+        "expected_target_category",
+    ),
+    [
+        (
+            "body",
+            "a",
+            None,
+            None,
+            "/security/bind-mobile",
+            "taobao_security",
+        ),
+        ("html", "button", None, None, None, "none"),
+        ("body", "input", "submit", None, None, "none"),
+        ("body", "div", None, "button", None, "none"),
+    ],
+    ids=[
+        "body-exact-link",
+        "document-element-button",
+        "body-input-submit",
+        "body-role-button",
+    ],
+)
+def test_phone_binding_classifier_accepts_unique_trusted_page_root_pair(
+    root_tag: str,
+    control_tag: str,
+    control_type: str | None,
+    control_role: str | None,
+    control_href: str | None,
+    expected_target_category: str,
+) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        page = FakeAuthPage(
+            body_text="\u7ed1\u5b9a\u624b\u673a",
+            cookies=[{"name": "cookie2", "value": "weak-cookie-hint"}],
+            selector_locators=_phone_binding_locators(
+                actions,
+                heading_text="\u7ed1\u5b9a\u624b\u673a",
+                control_text="\u7ed1\u5b9a\u624b\u673a",
+                heading_container="heading-wrapper",
+                control_container="control-wrapper",
+                heading_tag="h2",
+                control_tag=control_tag,
+                control_type=control_type,
+                control_role=control_role,
+                control_href=control_href,
+                candidate_root_tag=root_tag,
+                candidate_root_dom_depth=1 if root_tag == "body" else 0,
+                nearest_common_ancestor_category="document_root",
+            ),
+        )
+        page.url = "https://passport.taobao.com/security/bind-mobile"
+
+        category, reason, diagnostics = await _classify_post_otp_test_page(page)
+
+        assert category == "phone_binding"
+        assert reason == "email_otp_post_submit_phone_binding_required"
+        assert diagnostics["phone_binding_candidate_surface_count"] == 1
+        assert diagnostics["phone_binding_detected_surface_count"] == 1
+        assert diagnostics["phone_binding_canonical_surface_count"] == 1
+        assert diagnostics["phone_binding_heading_count"] == 1
+        assert diagnostics["phone_binding_control_count"] == 1
+        assert diagnostics["phone_binding_same_container"] is False
+        assert diagnostics["phone_binding_nearest_common_ancestor_category"] == (
+            "document_root"
+        )
+        assert diagnostics["phone_binding_node_sets_overlap"] is True
+        assert diagnostics["phone_binding_form_conflict"] is False
+        assert diagnostics["phone_binding_control_actionable"] is True
+        assert diagnostics["phone_binding_control_target_category"] == (
+            expected_target_category
+        )
+        assert diagnostics["phone_binding_competing_challenge_count"] == 0
+        assert diagnostics["phone_binding_selected_detection_strategy"] == (
+            "unique_trusted_page_root_pair"
+        )
+        assert diagnostics["phone_binding_page_root_rejection_categories"] == ()
+        assert actions == []
+
+    asyncio.run(run())
+
+
+def test_phone_binding_unique_page_root_pair_uses_canonical_page_main_frame_document() -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        locators = _phone_binding_locators(
+            actions,
+            heading_container="heading-wrapper",
+            control_container="control-wrapper",
+            heading_tag="h2",
+            control_tag="a",
+            control_href="/security/bind-mobile",
+            candidate_root_tag="body",
+            candidate_root_dom_depth=1,
+            nearest_common_ancestor_category="document_root",
+        )
+        page = FakeAuthPage(
+            body_text="\u7ed1\u5b9a\u624b\u673a",
+            selector_locators=locators,
+        )
+        page.url = "https://passport.taobao.com/security/bind-mobile"
+        main_frame = FakeAuthFrame(
+            url=page.url,
+            body_text=page.body_text,
+            selector_locators=locators,
+        )
+        page.main_frame = main_frame
+        page.frames = [main_frame]
+
+        category, reason, diagnostics = await _classify_post_otp_test_page(page)
+
+        assert category == "phone_binding"
+        assert reason == "email_otp_post_submit_phone_binding_required"
+        assert diagnostics["phone_binding_raw_surface_count"] == 2
+        assert diagnostics["phone_binding_canonical_surface_count"] == 1
+        assert diagnostics["phone_binding_deduplicated_surface_count"] == 1
+        assert diagnostics["phone_binding_surface_canonicalization"] == (
+            "page_main_frame_same_document"
+        )
+        assert diagnostics["phone_binding_surface_identity_category"] == (
+            "page_main_document"
+        )
+        assert diagnostics["phone_binding_selected_detection_strategy"] == (
+            "unique_trusted_page_root_pair"
+        )
+        assert actions == []
+
+    asyncio.run(run())
+
+
+def test_phone_binding_unique_page_root_pair_ignores_unrelated_generic_control() -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        locators = _phone_binding_locators(
+            actions,
+            heading_container="heading-wrapper",
+            control_container="control-wrapper",
+            heading_tag="h2",
+            control_tag="a",
+            candidate_root_tag="body",
+            candidate_root_dom_depth=1,
+            nearest_common_ancestor_category="document_root",
+        )
+        locators[broker_module._PHONE_BINDING_CONTROL_SELECTOR].append(
+            FakeActionLocator(
+                actions,
+                action="unrelated_clicked",
+                text="\u7ee7\u7eed",
+                tag="button",
+            )
+        )
+        page = FakeAuthPage(
+            body_text="\u7ed1\u5b9a\u624b\u673a \u7ee7\u7eed",
+            selector_locators=locators,
+        )
+        page.url = "https://passport.taobao.com/security/bind-mobile"
+
+        category, reason, diagnostics = await _classify_post_otp_test_page(page)
+
+        assert category == "phone_binding"
+        assert reason == "email_otp_post_submit_phone_binding_required"
+        assert diagnostics["phone_binding_control_count"] == 1
+        assert diagnostics["phone_binding_selected_detection_strategy"] == (
+            "unique_trusted_page_root_pair"
+        )
+        assert actions == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_rejection"),
+    [
+        ("two_headings", "multiple_heading_candidates"),
+        ("two_controls", "multiple_control_candidates"),
+        ("untrusted_url", "untrusted_url"),
+        ("untrusted_control_target", "untrusted_control_target"),
+        ("non_actionable_control", "control_not_actionable"),
+        ("hidden_control", "control_not_visible"),
+        ("disabled_control", "control_disabled"),
+        ("unbounded_control", "control_not_bounded"),
+        ("form_conflict", "form_conflict"),
+        ("extra_child_frame", "cross_frame"),
+    ],
+)
+def test_phone_binding_unique_page_root_pair_rejects_non_singleton_or_unsafe_evidence(
+    case: str,
+    expected_rejection: str,
+) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        locators = _phone_binding_locators(
+            actions,
+            heading_container="heading-wrapper",
+            control_container="control-wrapper",
+            heading_tag="h2",
+            control_tag="div" if case == "non_actionable_control" else "a",
+            control_href=(
+                "https://example.com/security/bind-mobile"
+                if case == "untrusted_control_target"
+                else "/security/bind-mobile"
+            ),
+            control_visible=case != "hidden_control",
+            control_enabled=case != "disabled_control",
+            control_bounding_box_exists=case != "unbounded_control",
+            heading_form="heading-form" if case == "form_conflict" else None,
+            control_form="control-form" if case == "form_conflict" else None,
+            candidate_root_tag="body",
+            candidate_root_dom_depth=1,
+            nearest_common_ancestor_category="document_root",
+        )
+        if case == "two_headings":
+            locators[broker_module._PHONE_BINDING_HEADING_SELECTOR].append(
+                FakeActionLocator(
+                    actions,
+                    action="unused_second_heading",
+                    text="\u7ed1\u5b9a\u624b\u673a",
+                    tag="h3",
+                )
+            )
+        if case == "two_controls":
+            locators[broker_module._PHONE_BINDING_CONTROL_SELECTOR].append(
+                FakeActionLocator(
+                    actions,
+                    action="unused_second_control",
+                    text="\u7ed1\u5b9a\u624b\u673a",
+                    tag="button",
+                )
+            )
+        page = FakeAuthPage(
+            body_text="\u7ed1\u5b9a\u624b\u673a",
+            selector_locators=locators,
+        )
+        page.url = (
+            "https://example.com/security/bind-mobile"
+            if case == "untrusted_url"
+            else "https://passport.taobao.com/security/bind-mobile"
+        )
+        if case == "extra_child_frame":
+            page.frames = [FakeAuthFrame(url="https://example.com/empty")]
+
+        category, reason, diagnostics = await _classify_post_otp_test_page(page)
+
+        assert category == "phone_binding_ambiguous"
+        assert reason == "email_otp_post_submit_phone_binding_ambiguous"
+        assert diagnostics["phone_binding_detected_surface_count"] == 0
+        assert diagnostics["phone_binding_selected_detection_strategy"] == "none"
+        assert expected_rejection in diagnostics[
+            "phone_binding_page_root_rejection_categories"
+        ]
+        assert actions == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("challenge_body", "expected_category", "expected_reason"),
+    [
+        (
+            "\u8bf7\u62d6\u52a8\u6ed1\u5757",
+            "slider",
+            "email_otp_post_submit_slider",
+        ),
+        (
+            "\u4eba\u673a\u9a8c\u8bc1",
+            "captcha",
+            "email_otp_post_submit_captcha",
+        ),
+        (
+            _EMAIL_CHALLENGE_BODY,
+            "email_otp",
+            "email_otp_post_submit_unknown_state",
+        ),
+        (
+            "\u77ed\u4fe1\u9a8c\u8bc1\u7801",
+            "sms_verification",
+            "email_otp_post_submit_unknown_state",
+        ),
+        (
+            "\u626b\u7801\u767b\u5f55",
+            "qr_login",
+            "email_otp_post_submit_qr_returned",
+        ),
+    ],
+    ids=["slider", "captcha", "email-otp", "sms", "qr-login"],
+)
+def test_phone_binding_unique_page_root_pair_yields_to_competing_security_challenge(
+    challenge_body: str,
+    expected_category: str,
+    expected_reason: str,
+) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        page = FakeAuthPage(
+            body_text=f"\u7ed1\u5b9a\u624b\u673a {challenge_body}",
+            selector_locators=_phone_binding_locators(
+                actions,
+                heading_container="heading-wrapper",
+                control_container="control-wrapper",
+                heading_tag="h2",
+                control_tag="a",
+                candidate_root_tag="body",
+                candidate_root_dom_depth=1,
+                nearest_common_ancestor_category="document_root",
+            ),
+        )
+        page.url = "https://passport.taobao.com/security/bind-mobile"
+
+        category, reason, diagnostics = await _classify_post_otp_test_page(page)
+
+        assert category == expected_category
+        assert reason == expected_reason
+        assert diagnostics["phone_binding_detected_surface_count"] == 0
+        assert diagnostics["phone_binding_selected_detection_strategy"] == "none"
+        assert diagnostics["phone_binding_competing_challenge_count"] == 1
+        assert diagnostics["phone_binding_competing_challenge_category"] == (
+            expected_category
+        )
+        assert "competing_security_challenge" in diagnostics[
+            "phone_binding_page_root_rejection_categories"
+        ]
+        assert actions == []
+
+    asyncio.run(run())
+
+
 def test_phone_binding_main_frame_wrapper_is_not_collapsed_across_url_categories() -> None:
     async def run() -> None:
         actions: list[str] = []
@@ -2057,7 +2411,20 @@ def test_email_otp_post_submit_retains_phone_binding_without_clicking_or_cold_sh
                 "\u7ed1\u5b9a\u624b\u673a"
             )
             page.url = "https://account.1688.com/security/bind-mobile"
-            page.selector_locators = _phone_binding_locators(actions)
+            page.selector_locators = _phone_binding_locators(
+                actions,
+                heading_container="heading-wrapper",
+                control_container="control-wrapper",
+                heading_tag="h2",
+                control_tag="a",
+                control_href=(
+                    "https://passport.taobao.com/security/bind-mobile"
+                    "?account=secret-account-id"
+                ),
+                candidate_root_tag="body",
+                candidate_root_dom_depth=1,
+                nearest_common_ancestor_category="document_root",
+            )
             main_frame = FakeAuthFrame(
                 url=page.url,
                 body_text=page.body_text,
@@ -2093,17 +2460,34 @@ def test_email_otp_post_submit_retains_phone_binding_without_clicking_or_cold_sh
                 "email_otp_post_submit_phone_binding_required"
             )
             assert status.last_error == "email_otp_post_submit_phone_binding_required"
+            assert session.status == User1688AuthSessionStatus.WAITING_FOR_LOGIN.value
+            assert session.completed_at is None
             assert runtime.cold_verification_requested is False
             assert runtime.task is task and not task.done()
             assert runtime.page is page
+            assert runtime.stopping is False
             assert actions == ["otp_filled", "confirm_clicked"]
             assert "bind_phone_clicked" not in actions
             assert '"recognized_challenge_category":"phone_binding"' in caplog.text
             assert '"phone_binding_surface_type":"page"' in caplog.text
             assert '"phone_binding_deduplicated_surface_count":1' in caplog.text
-            assert '"phone_binding_control_tag":"button"' in caplog.text
-            assert '"phone_binding_same_container":true' in caplog.text
+            assert '"phone_binding_control_tag":"a"' in caplog.text
+            assert '"phone_binding_same_container":false' in caplog.text
+            assert (
+                '"phone_binding_selected_detection_strategy":'
+                '"unique_trusted_page_root_pair"'
+                in caplog.text
+            )
+            assert (
+                '"phone_binding_control_target_category":"taobao_security"'
+                in caplog.text
+            )
+            assert (
+                '"final_reason_code":"email_otp_post_submit_phone_binding_required"'
+                in caplog.text
+            )
             assert "\u7ed1\u5b9a\u624b\u673a" not in caplog.text
+            assert "secret-account-id" not in caplog.text
             assert "739104" not in caplog.text
         finally:
             await _stop_fake_runtime(task)
