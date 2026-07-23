@@ -29,12 +29,15 @@ from app.services.user_1688_session_service import (
 )
 
 logger = logging.getLogger(__name__)
+_auth_event_logger = logging.getLogger("uvicorn.error.auth_1688")
+_auth_event_logger.setLevel(logging.INFO)
 
 AuthBrowserPublicStatus = Literal[
     "waiting",
     "browser_starting",
     "waiting_for_scan",
     "waiting_for_phone_confirm",
+    "phone_binding_required",
     "security_verification_required",
     "email_verification_required",
     "connected",
@@ -231,6 +234,55 @@ _EMAIL_OTP_CONFIRM_STRUCTURE_PROBE = r"""
     };
 }
 """
+_PHONE_BINDING_LABEL = "\u7ed1\u5b9a\u624b\u673a"
+_PHONE_BINDING_HEADING_SELECTOR = "h1, h2, h3, h4, h5, h6, [role=\"heading\" i]"
+_PHONE_BINDING_CONTROL_SELECTOR = (
+    'button, input[type="submit" i], input[type="button" i], '
+    'a, [role="button" i]'
+)
+_PHONE_BINDING_SAME_CONTAINER_PROBE = r"""
+(control, heading) => {
+    const phone_binding_same_container = true;
+    const container = element => element && element.closest([
+        'form', '[role="dialog"]', '[aria-modal="true"]',
+        '[class*="bind" i]', '[id*="bind" i]',
+        '[class*="phone" i]', '[id*="phone" i]',
+        '[class*="mobile" i]', '[id*="mobile" i]',
+        '[class*="security" i]', '[id*="security" i]',
+        '[class*="verify" i]', '[id*="verify" i]',
+        'section'
+    ].join(','));
+    const controlContainer = container(control);
+    const headingContainer = container(heading);
+    const ancestors = element => {
+        const values = [];
+        let current = element && element.parentElement;
+        while (current && current !== document.body && current !== document.documentElement && values.length < 6) {
+            values.push(current);
+            current = current.parentElement;
+        }
+        return values;
+    };
+    const controlAncestors = ancestors(control);
+    const headingAncestors = ancestors(heading);
+    const closeCommonAncestor = controlAncestors.some(
+        (candidate, controlDepth) => {
+            const headingDepth = headingAncestors.indexOf(candidate);
+            return headingDepth >= 0 && controlDepth + headingDepth <= 6;
+        }
+    );
+    return {
+        same_container: Boolean(
+            phone_binding_same_container &&
+            (
+                (controlContainer && headingContainer && controlContainer === headingContainer) ||
+                (!controlContainer && !headingContainer && control.parentElement === heading?.parentElement) ||
+                closeCommonAncestor
+            )
+        ),
+    };
+}
+"""
 _EMAIL_OTP_REJECTED_TEXT_MARKERS = (
     ("incorrect_code", "\u9a8c\u8bc1\u7801\u9519\u8bef"),
     ("incorrect_code", "\u9a8c\u8bc1\u7801\u4e0d\u6b63\u786e"),
@@ -287,6 +339,7 @@ _EMAIL_CODE_REQUEST_COUNTDOWN_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _SECURITY_CHALLENGE_STATUSES = {
+    "phone_binding_required",
     "security_verification_required",
     "email_verification_required",
 }
@@ -296,6 +349,7 @@ _EMAIL_OTP_POST_SUBMIT_REASON_CODES = frozenset(
         "email_otp_post_submit_navigation",
         "email_otp_post_submit_warm_authenticated",
         "email_otp_post_submit_phone_confirmation",
+        "email_otp_post_submit_phone_binding_required",
         "email_otp_post_submit_captcha",
         "email_otp_post_submit_slider",
         "email_otp_post_submit_unusual_login",
@@ -477,6 +531,25 @@ class _EmailCodeRequestState:
     captcha_markers: tuple[str, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class _PhoneBindingSurfaceEvidence:
+    surface_type: Literal["page", "frame"]
+    url_category: str
+    heading_count: int
+    control_count: int
+    heading_visible: bool
+    heading_bounding_box_exists: bool
+    control_tag: str
+    control_role: str
+    control_type: str
+    control_visible: bool
+    control_enabled: bool
+    control_bounding_box_exists: bool
+    same_container: bool
+    account_header_hint_category: str
+    detected: bool
+
+
 class User1688AuthBrowserBroker:
     def __init__(
         self,
@@ -578,6 +651,19 @@ class User1688AuthBrowserBroker:
             if status.status in {"connected", "failed", "stale_runtime"}:
                 return status
             return await self.start(session)
+        if not await self._manual_check_runtime_is_current(session, runtime):
+            _log_auth_event(
+                "manual_check_revalidation_failed",
+                runtime=runtime,
+                session=session,
+                reason="auth_session_no_longer_active",
+            )
+            return replace(
+                await self.get_runtime_state(session),
+                status="stale_runtime",
+                last_error="auth_session_no_longer_active",
+                login_detection_reason="auth_session_no_longer_active",
+            )
         if runtime_status == "connected":
             await self._guarded_transition(runtime, mark_auth_session_connected, (now := self._clock()), runtime_owned=True, completed_at=now)
             return await self.get_runtime_state(session)
@@ -587,10 +673,24 @@ class User1688AuthBrowserBroker:
             return await self.get_runtime_state(session)
 
         async with runtime.page_lock:
+            if not await self._manual_check_runtime_is_current(session, runtime):
+                _log_auth_event(
+                    "manual_check_revalidation_failed",
+                    runtime=runtime,
+                    session=session,
+                    reason="auth_session_no_longer_active",
+                )
+                return replace(
+                    await self.get_runtime_state(session),
+                    status="stale_runtime",
+                    last_error="auth_session_no_longer_active",
+                    login_detection_reason="auth_session_no_longer_active",
+                )
             async with self._lock:
                 runtime_matches = (
                     self._runtimes.get(session.id) is runtime
                     and runtime.page is page
+                    and not runtime.stopping
                     and not runtime.cold_verification_requested
                 )
             if not runtime_matches:
@@ -605,20 +705,62 @@ class User1688AuthBrowserBroker:
             await _log_auth_inspection(runtime, "manual_check_warm_inspection", inspection)
             if inspection.detection.status == "connected" and inspection.page is not page:
                 await self._set_runtime_page(runtime, inspection.page)
+            post_otp_reason_override = await _retained_phone_binding_reason_override(
+                runtime,
+                page,
+                inspection,
+            )
             authenticated_candidate = await self._apply_page_detection(
                 runtime,
                 detection=inspection.detection,
                 screenshot_png=inspection.screenshot_png,
                 qr_expired=inspection.qr_expired,
                 pages_count=inspection.pages_count,
+                post_otp_reason_override=post_otp_reason_override,
             )
             if (
                 not authenticated_candidate
                 and runtime.qr_scanned_seen
                 and inspection.detection.status not in _SECURITY_CHALLENGE_STATUSES
+                and runtime.status not in _SECURITY_CHALLENGE_STATUSES
             ):
                 await self._verify_post_confirm_login(runtime, inspection.page)
         return await self.get_runtime_state(session)
+
+    async def _manual_check_runtime_is_current(
+        self,
+        session: User1688AuthSessionView,
+        runtime: _AuthBrowserRuntime,
+    ) -> bool:
+        try:
+            expected_profile = _validated_profile_dir(session)
+        except (AttributeError, TypeError, ValueError):
+            return False
+        async with self._lock:
+            runtime_matches = (
+                self._runtimes.get(session.id) is runtime
+                and runtime.auth_session_id == session.id
+                and runtime.telegram_user_id == session.telegram_user_id
+                and runtime.profile_dir == expected_profile
+                and not runtime.stopping
+            )
+        if not runtime_matches:
+            return False
+        if await self._guarded_transition(
+            runtime,
+            None,
+            _as_utc(self._clock()) or _utc_now(),
+            runtime_owned=True,
+        ) is None:
+            return False
+        async with self._lock:
+            return (
+                self._runtimes.get(session.id) is runtime
+                and runtime.auth_session_id == session.id
+                and runtime.telegram_user_id == session.telegram_user_id
+                and runtime.profile_dir == expected_profile
+                and not runtime.stopping
+            )
 
     async def request_email_verification_code_for_session(
         self,
@@ -1154,6 +1296,7 @@ class User1688AuthBrowserBroker:
         pages_count = frames_count = 0
         url_category = title_category = "unavailable"
         navigation = False
+        challenge_diagnostics: dict[str, Any] = {}
 
         def log_state(
             reason_code: str,
@@ -1173,6 +1316,7 @@ class User1688AuthBrowserBroker:
                 warm_evidence_category=warm_evidence_category,
                 confirmation_strategy=safe_strategy,
                 final_reason_code=reason_code,
+                challenge_diagnostics=challenge_diagnostics,
             )
 
         await self._set_runtime(
@@ -1228,16 +1372,21 @@ class User1688AuthBrowserBroker:
             if inspection.page is not runtime.page and _auth_page_is_live(inspection.page):
                 await self._set_runtime_page(runtime, inspection.page)
 
+            (
+                challenge_category,
+                challenge_reason,
+                challenge_diagnostics,
+            ) = await _classify_email_otp_post_submit_state(
+                primary_page,
+                inspection,
+            )
             authenticated_candidate = await self._apply_page_detection(
                 runtime,
                 detection=inspection.detection,
                 screenshot_png=inspection.screenshot_png,
                 qr_expired=inspection.qr_expired,
                 pages_count=inspection.pages_count,
-            )
-            challenge_category, challenge_reason = await _classify_email_otp_post_submit_state(
-                primary_page,
-                inspection,
+                post_otp_reason_override=challenge_reason,
             )
             title_category = _post_otp_title_category(inspection.detection.page_title)
             frames_count = sum(
@@ -1849,12 +1998,20 @@ class User1688AuthBrowserBroker:
                                 )
                             if inspection.detection.status == "connected" and inspection.page is not page:
                                 await self._set_runtime_page(runtime, inspection.page)
+                            post_otp_reason_override = (
+                                await _retained_phone_binding_reason_override(
+                                    runtime,
+                                    page,
+                                    inspection,
+                                )
+                            )
                             authenticated_candidate = await self._apply_page_detection(
                                 runtime,
                                 screenshot_png=inspection.screenshot_png,
                                 qr_expired=inspection.qr_expired,
                                 detection=inspection.detection,
                                 pages_count=inspection.pages_count,
+                                post_otp_reason_override=post_otp_reason_override,
                             )
                         if authenticated_candidate:
                             break
@@ -2072,8 +2229,10 @@ class User1688AuthBrowserBroker:
         screenshot_png: bytes | None,
         qr_expired: bool,
         pages_count: int,
+        post_otp_reason_override: str | None = None,
     ) -> bool:
         effective = detection
+        safe_post_otp_override = _safe_post_otp_reason_code(post_otp_reason_override)
         challenge_was_active = (
             runtime.status in _SECURITY_CHALLENGE_STATUSES
             or runtime.security_challenge_detected
@@ -2082,7 +2241,25 @@ class User1688AuthBrowserBroker:
         qr_scanned_at = runtime.qr_scanned_at
         if detection.qr_scanned and qr_scanned_at is None:
             qr_scanned_at = self._clock()
-        if detection.status == "connected":
+        if safe_post_otp_override is not None:
+            forced_status = _post_otp_status_for_reason(safe_post_otp_override)
+            forced_security_challenge = forced_status in _SECURITY_CHALLENGE_STATUSES
+            effective = replace(
+                detection,
+                status=forced_status,
+                qr_scanned=runtime.qr_scanned_seen or detection.qr_scanned,
+                phone_confirmation_pending=False,
+                reason=safe_post_otp_override,
+                security_challenge_detected=forced_security_challenge,
+                email_challenge_detected=(
+                    detection.email_challenge_detected
+                    if forced_status == "email_verification_required"
+                    else False
+                ),
+                challenge_evidence=(safe_post_otp_override,),
+                masked_email=None,
+            )
+        elif detection.status == "connected":
             _log_auth_event(
                 "warm_authentication_evidence_accepted",
                 runtime=runtime,
@@ -2142,7 +2319,13 @@ class User1688AuthBrowserBroker:
             status=effective.status,
             screenshot_png=screenshot_png,
             qr_expired=qr_expired,
-            error=None if effective.status != "failed" else "auth_session_no_longer_active",
+            error=(
+                safe_post_otp_override
+                if safe_post_otp_override is not None
+                else None
+                if effective.status != "failed"
+                else "auth_session_no_longer_active"
+            ),
             current_url=effective.current_url,
             qr_scanned=qr_scanned_seen,
             qr_scanned_seen=qr_scanned_seen,
@@ -2165,17 +2348,21 @@ class User1688AuthBrowserBroker:
             ),
             cold_verification_requested=True if detection.status == "connected" else None,
             suppress_challenge_screenshots=(
-                False
+                True
+                if effective.status == "phone_binding_required"
+                else False
                 if effective.status != "email_verification_required"
                 else None
             ),
             post_otp_reason_code=(
-                "email_otp_post_submit_warm_authenticated"
+                safe_post_otp_override
+                if safe_post_otp_override is not None
+                else "email_otp_post_submit_warm_authenticated"
                 if detection.status == "connected" and runtime.post_otp_reason_code is not None
                 else ...
             ),
         )
-        return detection.status == "connected"
+        return detection.status == "connected" and safe_post_otp_override is None
 
     async def _fail(self, runtime: _AuthBrowserRuntime, error: str) -> None:
         await self._guarded_transition(runtime, mark_auth_session_failed, (now := self._clock()), runtime_owned=True, error=error, failed_at=now)
@@ -3593,6 +3780,11 @@ def _status_from_db_session(session: User1688AuthSessionView) -> AuthBrowserPubl
     if status == User1688AuthSessionStatus.FAILED.value:
         return "failed"
     if status == User1688AuthSessionStatus.WAITING_FOR_LOGIN.value:
+        if (
+            _safe_post_otp_reason_code(getattr(session, "last_error", None))
+            == "email_otp_post_submit_phone_binding_required"
+        ):
+            return "phone_binding_required"
         return "waiting"
     return "waiting"
 
@@ -3654,6 +3846,18 @@ def _post_otp_url_category(value: Any) -> str:
         return "authenticated_account_candidate"
     if path.rstrip("/") == "/member/login_unusual.htm":
         return "unusual_login"
+    if host in {
+        "account.1688.com",
+        "passport.1688.com",
+        "account.alibaba.com",
+        "accounts.alibaba.com",
+        "passport.alibaba.com",
+    }:
+        return "alibaba_account_security"
+    if host == "login.alibaba.com" and any(
+        marker in path for marker in ("bind", "mobile", "phone", "security", "safe", "verify")
+    ):
+        return "alibaba_account_security"
     if host in {"login.1688.com", "login.taobao.com"}:
         return "login"
     if host in {"passport.taobao.com", "aq.taobao.com", "sec.taobao.com"}:
@@ -3666,9 +3870,11 @@ def _post_otp_url_category(value: Any) -> str:
 
 
 def _post_otp_title_category(value: Any) -> str:
-    compact = re.sub(r"\s+", "", str(value or "")).casefold()
+    compact = _normalize_phone_binding_label(value).casefold()
     if not compact:
         return "none"
+    if _PHONE_BINDING_LABEL in compact:
+        return "phone_binding"
     if any(marker in compact for _, marker in _EMAIL_CHALLENGE_TITLE_MARKERS):
         return "email_verification"
     if any(marker in compact for _, marker in _SECURITY_CHALLENGE_TITLE_MARKERS):
@@ -3694,6 +3900,8 @@ def _post_otp_warm_evidence_category(reason: Any) -> str:
 
 
 def _post_otp_status_for_reason(reason_code: str) -> AuthBrowserPublicStatus:
+    if reason_code == "email_otp_post_submit_phone_binding_required":
+        return "phone_binding_required"
     if reason_code == "email_otp_post_submit_phone_confirmation":
         return "waiting_for_phone_confirm"
     if reason_code == "email_otp_post_submit_login_page":
@@ -3712,45 +3920,285 @@ def _live_frame_ids(primary_page: Any) -> tuple[int, ...]:
     )
 
 
+def _normalize_phone_binding_label(value: Any) -> str:
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(value or "")))
+
+
+async def _phone_binding_surface_evidence(
+    surface_type: Literal["page", "frame"],
+    surface: Any,
+    *,
+    compact_body: str,
+) -> _PhoneBindingSurfaceEvidence:
+    heading_candidates, _, _ = await _locator_candidates_including_hidden(
+        surface,
+        _PHONE_BINDING_HEADING_SELECTOR,
+    )
+    control_candidates, _, _ = await _locator_candidates_including_hidden(
+        surface,
+        _PHONE_BINDING_CONTROL_SELECTOR,
+    )
+    exact_headings = [
+        locator
+        for locator in heading_candidates
+        if _normalize_phone_binding_label(await _locator_inner_text(locator))
+        == _PHONE_BINDING_LABEL
+    ]
+    exact_controls: list[Any] = []
+    for locator in control_candidates:
+        values = list(await _locator_control_values(locator))
+        title = await _locator_attribute(locator, "title")
+        if title:
+            values.append(title)
+        if any(
+            _normalize_phone_binding_label(value) == _PHONE_BINDING_LABEL
+            for value in values
+        ):
+            exact_controls.append(locator)
+
+    heading = exact_headings[0] if len(exact_headings) == 1 else None
+    control = exact_controls[0] if len(exact_controls) == 1 else None
+    heading_visible = bool(heading and await _locator_is_visible(heading))
+    heading_bounding_box_exists = bool(
+        heading and await _locator_has_bounding_box(heading)
+    )
+    control_visible = bool(control and await _locator_is_visible(control))
+    control_enabled = bool(control and await _locator_is_enabled(control))
+    control_bounding_box_exists = bool(
+        control and await _locator_has_bounding_box(control)
+    )
+    control_tag = await _locator_tag_name(control) if control is not None else "none"
+    role = (
+        (await _locator_attribute(control, "role") or "").casefold()
+        if control is not None
+        else ""
+    )
+    input_type = (
+        (await _locator_attribute(control, "type") or "").casefold()
+        if control is not None
+        else ""
+    )
+    control_role = role if role in {"button", "link"} else "none" if not role else "other"
+    control_type = (
+        input_type
+        if input_type in {"button", "submit"}
+        else "none"
+        if not input_type
+        else "other"
+    )
+    same_container = False
+    heading_handle = await _locator_element_handle(heading) if heading is not None else None
+    try:
+        if control is not None and heading_handle is not None:
+            evaluate = getattr(control, "evaluate", None)
+            if callable(evaluate):
+                try:
+                    result = await evaluate(
+                        _PHONE_BINDING_SAME_CONTAINER_PROBE,
+                        heading_handle,
+                    )
+                    if isinstance(result, dict):
+                        same_container = bool(result.get("same_container"))
+                except Exception:
+                    same_container = False
+    finally:
+        await _dispose_locator_handle(heading_handle)
+
+    url_category = _post_otp_url_category(getattr(surface, "url", ""))
+    trusted_account_security_page = url_category in {
+        "alibaba_account_security",
+        "taobao_security",
+    }
+    account_header_hint_category = (
+        "account_header_hint_present"
+        if any(marker in compact_body for marker in _CONNECTED_TEXT_MARKERS)
+        else "none"
+    )
+    detected = bool(
+        len(exact_headings) == 1
+        and len(exact_controls) == 1
+        and trusted_account_security_page
+        and heading_visible
+        and heading_bounding_box_exists
+        and control_visible
+        and control_enabled
+        and control_bounding_box_exists
+        and same_container
+    )
+    return _PhoneBindingSurfaceEvidence(
+        surface_type=surface_type,
+        url_category=url_category,
+        heading_count=len(exact_headings),
+        control_count=len(exact_controls),
+        heading_visible=heading_visible,
+        heading_bounding_box_exists=heading_bounding_box_exists,
+        control_tag=control_tag,
+        control_role=control_role,
+        control_type=control_type,
+        control_visible=control_visible,
+        control_enabled=control_enabled,
+        control_bounding_box_exists=control_bounding_box_exists,
+        same_container=same_container,
+        account_header_hint_category=account_header_hint_category,
+        detected=detected,
+    )
+
+
+def _phone_binding_diagnostics(
+    evidence_items: list[_PhoneBindingSurfaceEvidence],
+) -> dict[str, Any]:
+    detected_count = sum(1 for evidence in evidence_items if evidence.detected)
+    diagnostics: dict[str, Any] = {
+        "phone_binding_candidate_surface_count": len(evidence_items),
+        "phone_binding_detected_surface_count": detected_count,
+    }
+    if len(evidence_items) != 1:
+        diagnostics["phone_binding_surface_type"] = (
+            "none" if not evidence_items else "multiple"
+        )
+        return diagnostics
+    evidence = evidence_items[0]
+    diagnostics.update(
+        {
+            "phone_binding_surface_type": evidence.surface_type,
+            "phone_binding_heading_count": evidence.heading_count,
+            "phone_binding_control_count": evidence.control_count,
+            "phone_binding_heading_visible": evidence.heading_visible,
+            "phone_binding_heading_bounding_box_exists": (
+                evidence.heading_bounding_box_exists
+            ),
+            "phone_binding_control_tag": evidence.control_tag,
+            "phone_binding_control_role": evidence.control_role,
+            "phone_binding_control_type": evidence.control_type,
+            "phone_binding_control_visible": evidence.control_visible,
+            "phone_binding_control_enabled": evidence.control_enabled,
+            "phone_binding_control_bounding_box_exists": (
+                evidence.control_bounding_box_exists
+            ),
+            "phone_binding_same_container": evidence.same_container,
+            "phone_binding_account_header_hint_category": (
+                evidence.account_header_hint_category
+            ),
+            "phone_binding_url_category": evidence.url_category,
+        }
+    )
+    return diagnostics
+
+
 async def _classify_email_otp_post_submit_state(
     primary_page: Any,
     inspection: _AuthPageInspection,
-) -> tuple[str, str | None]:
+) -> tuple[str, str | None, dict[str, Any]]:
+    phone_binding_evidence: list[_PhoneBindingSurfaceEvidence] = []
+    recognized_challenges: list[tuple[str, str]] = []
     for page in _live_auth_context_pages(primary_page):
-        for _, surface in _live_auth_page_surfaces(page):
+        for surface_type, surface in _live_auth_page_surfaces(page):
             compact_body = re.sub(r"\s+", "", await _safe_body_text(surface)).casefold()
+            phone_evidence = await _phone_binding_surface_evidence(
+                surface_type,
+                surface,
+                compact_body=compact_body,
+            )
+            if phone_evidence.heading_count or phone_evidence.control_count:
+                phone_binding_evidence.append(phone_evidence)
             captcha_evidence = await _captcha_evidence(surface)
             if any("slider_" in marker for marker in captcha_evidence):
-                return "slider", "email_otp_post_submit_slider"
-            if captcha_evidence:
-                return "captcha", "email_otp_post_submit_captcha"
+                recognized_challenges.append(("slider", "email_otp_post_submit_slider"))
+            elif captcha_evidence:
+                recognized_challenges.append(("captcha", "email_otp_post_submit_captcha"))
             parsed = urlparse(str(getattr(surface, "url", "") or ""))
             if (
                 (parsed.hostname or "").casefold() == "login.taobao.com"
                 and (parsed.path or "").casefold().rstrip("/")
                 == "/member/login_unusual.htm"
             ) or any(marker in compact_body for marker in _POST_OTP_UNUSUAL_LOGIN_MARKERS):
-                return "unusual_login", "email_otp_post_submit_unusual_login"
-            if any(marker in compact_body for marker in _POST_OTP_ACCOUNT_SELECTION_MARKERS):
-                return "account_selection", "email_otp_post_submit_account_selection"
-            if any(marker in compact_body for marker in _POST_OTP_CONSENT_MARKERS):
-                return "consent", "email_otp_post_submit_consent"
-            if any(marker in compact_body for marker in _PHONE_CONFIRMATION_MARKERS):
-                return "phone_confirmation", "email_otp_post_submit_phone_confirmation"
+                recognized_challenges.append(
+                    ("unusual_login", "email_otp_post_submit_unusual_login")
+                )
+            elif any(marker in compact_body for marker in _POST_OTP_ACCOUNT_SELECTION_MARKERS):
+                recognized_challenges.append(
+                    ("account_selection", "email_otp_post_submit_account_selection")
+                )
+            elif any(marker in compact_body for marker in _POST_OTP_CONSENT_MARKERS):
+                recognized_challenges.append(("consent", "email_otp_post_submit_consent"))
+            elif any(marker in compact_body for marker in _PHONE_CONFIRMATION_MARKERS):
+                recognized_challenges.append(
+                    ("phone_confirmation", "email_otp_post_submit_phone_confirmation")
+                )
+
+    phone_diagnostics = _phone_binding_diagnostics(phone_binding_evidence)
+    detected_phone_surfaces = tuple(
+        evidence for evidence in phone_binding_evidence if evidence.detected
+    )
+    if phone_binding_evidence:
+        if (
+            len(phone_binding_evidence) == 1
+            and len(detected_phone_surfaces) == 1
+            and not recognized_challenges
+        ):
+            return (
+                "phone_binding",
+                "email_otp_post_submit_phone_binding_required",
+                phone_diagnostics,
+            )
+        return (
+            "phone_binding_ambiguous",
+            "email_otp_post_submit_unknown_state",
+            phone_diagnostics,
+        )
+    if recognized_challenges:
+        category, reason = recognized_challenges[0]
+        return category, reason, phone_diagnostics
 
     detection = inspection.detection
     if detection.status == "waiting_for_phone_confirm":
-        return "phone_confirmation", "email_otp_post_submit_phone_confirmation"
+        return (
+            "phone_confirmation",
+            "email_otp_post_submit_phone_confirmation",
+            phone_diagnostics,
+        )
     if detection.status == "waiting_for_scan":
-        return "qr_returned", "email_otp_post_submit_qr_returned"
+        return "qr_returned", "email_otp_post_submit_qr_returned", phone_diagnostics
     if detection.status == "login_required" and (
         detection.reason == "login_required_ui_visible"
         or _post_otp_url_category(detection.current_url) == "login"
     ):
-        return "login_page", "email_otp_post_submit_login_page"
+        return "login_page", "email_otp_post_submit_login_page", phone_diagnostics
     if detection.status in _SECURITY_CHALLENGE_STATUSES:
-        return "unsupported_security_challenge", "email_otp_post_submit_unknown_state"
-    return "none", None
+        return (
+            "unsupported_security_challenge",
+            "email_otp_post_submit_unknown_state",
+            phone_diagnostics,
+        )
+    return "none", None, phone_diagnostics
+
+
+async def _retained_phone_binding_reason_override(
+    runtime: _AuthBrowserRuntime,
+    primary_page: Any,
+    inspection: _AuthPageInspection,
+) -> str | None:
+    if (
+        runtime.post_otp_reason_code
+        != "email_otp_post_submit_phone_binding_required"
+    ):
+        return None
+    _, recognized_reason, _ = await _classify_email_otp_post_submit_state(
+        primary_page,
+        inspection,
+    )
+    if recognized_reason is not None:
+        return recognized_reason
+    if inspection.detection.status == "connected":
+        return None
+    if inspection.detection.reason in {
+        "auth_success_hint_only",
+        "authenticated_cookie_hint_only",
+        "authenticated_navigation_hint_only",
+        "authenticated_state_not_found",
+    }:
+        return "email_otp_post_submit_phone_binding_required"
+    return None
 
 
 def _log_email_otp_post_submit(
@@ -3766,6 +4214,7 @@ def _log_email_otp_post_submit(
     warm_evidence_category: str,
     confirmation_strategy: str,
     final_reason_code: str,
+    challenge_diagnostics: dict[str, Any] | None = None,
 ) -> None:
     _log_auth_event(
         "email_otp_post_submit_reconciliation",
@@ -3783,6 +4232,7 @@ def _log_email_otp_post_submit(
             _safe_post_otp_reason_code(final_reason_code)
             or "email_otp_post_submit_unknown_state"
         ),
+        **dict(challenge_diagnostics or {}),
     )
 
 
@@ -3820,7 +4270,7 @@ def _log_auth_event(
             for key, value in fields.items()
         }
     )
-    logger.log(
+    _auth_event_logger.log(
         log_level,
         "user_1688_auth_event %s",
         json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")),
@@ -4064,8 +4514,42 @@ def _sanitize_auth_url(value: Any) -> str:
 
 def _safe_log_value(key: str, value: Any) -> Any:
     safe_key = key.casefold()
-    if safe_key in {"token", "otp", "cookie", "cookies", "profile", "html", "email", "exception"} or safe_key.endswith(
-        ("_token", "_otp", "_cookie", "_cookies", "_profile", "_profile_path", "_html", "_email", "_exception")
+    if safe_key in {
+        "token",
+        "otp",
+        "cookie",
+        "cookies",
+        "profile",
+        "profile_path",
+        "html",
+        "email",
+        "exception",
+        "phone",
+        "phone_number",
+        "mobile",
+        "mobile_number",
+        "account",
+        "account_name",
+        "username",
+    } or safe_key.endswith(
+        (
+            "_token",
+            "_otp",
+            "_cookie",
+            "_cookies",
+            "_profile",
+            "_profile_path",
+            "_html",
+            "_email",
+            "_exception",
+            "_phone",
+            "_phone_number",
+            "_mobile",
+            "_mobile_number",
+            "_account",
+            "_account_name",
+            "_username",
+        )
     ):
         return "[redacted]"
     if isinstance(value, (list, tuple, set)):

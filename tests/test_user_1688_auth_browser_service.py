@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
+import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -159,6 +161,11 @@ class FakeActionLocator:
         return None
 
     async def evaluate(self, expression: str, otp_input=None):
+        if "phone_binding_same_container" in expression:
+            return {
+                "same_container": self.container_key is not None
+                and self.container_key == getattr(otp_input, "container_key", None),
+            }
         if "descendant_label_category" in expression:
             labels = {
                 "\u786e\u5b9a": "confirm_definite",
@@ -404,6 +411,60 @@ def _otp_input(actions: list[str], **kwargs) -> FakeActionLocator:
     )
 
 
+def _phone_binding_locators(
+    actions: list[str],
+    *,
+    heading_text: str = "\u7ed1\u5b9a\u624b\u673a",
+    control_text: str = "\u7ed1\u5b9a\u624b\u673a",
+    heading_container: str | None = "phone-binding",
+    control_container: str | None = "phone-binding",
+    control_visible: bool = True,
+    control_enabled: bool = True,
+    control_bounding_box_exists: bool = True,
+) -> dict[str, list[FakeActionLocator]]:
+    return {
+        broker_module._PHONE_BINDING_HEADING_SELECTOR: [
+            FakeActionLocator(
+                actions,
+                action="unused_heading",
+                text=heading_text,
+                tag="h1",
+                container_key=heading_container,
+            )
+        ],
+        broker_module._PHONE_BINDING_CONTROL_SELECTOR: [
+            FakeActionLocator(
+                actions,
+                action="bind_phone_clicked",
+                text=control_text,
+                tag="button",
+                container_key=control_container,
+                visible=control_visible,
+                enabled=control_enabled,
+                bounding_box_exists=control_bounding_box_exists,
+            )
+        ],
+    }
+
+
+async def _classify_post_otp_test_page(page: FakeAuthPage):
+    detection = AuthPageDetection(
+        status="login_required",
+        current_url=page.url,
+        qr_scanned=True,
+        phone_confirmation_pending=False,
+        reason="authenticated_navigation_hint_only",
+    )
+    inspection = broker_module._AuthPageInspection(
+        page=page,
+        detection=detection,
+        screenshot_png=None,
+        qr_expired=False,
+        pages_count=1,
+    )
+    return await broker_module._classify_email_otp_post_submit_state(page, inspection)
+
+
 async def _install_live_email_runtime(
     monkeypatch,
     tmp_path: Path,
@@ -424,6 +485,7 @@ async def _install_live_email_runtime(
         status=User1688AuthSessionStatus.WAITING_FOR_LOGIN.value,
         expires_at=now + timedelta(minutes=5),
         last_error=None,
+        completed_at=None,
         is_expired=False,
     )
     FakeAuthContext(page)
@@ -1502,6 +1564,557 @@ def test_email_otp_post_submit_classifies_additional_verification_without_clicki
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    ("placement", "label"),
+    [
+        ("page", "\u7ed1\u5b9a\u624b\u673a"),
+        ("page", "\u3000\u7ed1 \u5b9a \u624b \u673a\u3000"),
+        ("frame", "\u7ed1\u5b9a\u624b\u673a"),
+    ],
+    ids=["exact-production-label", "nfkc-whitespace", "valid-iframe"],
+)
+def test_phone_binding_classifier_requires_exact_structural_evidence(
+    placement: str,
+    label: str,
+) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        locators = _phone_binding_locators(
+            actions,
+            heading_text=label,
+            control_text=label,
+        )
+        page = FakeAuthPage(body_text="\u6d88\u606f\u4e2d\u5fc3 \u4e70\u5bb6\u4e2d\u5fc3")
+        if placement == "page":
+            page.url = "https://account.1688.com/security/bind-mobile"
+            page.selector_locators = locators
+        else:
+            page.url = "https://www.1688.com/"
+            page.frames = [
+                FakeAuthFrame(
+                    url="https://passport.alibaba.com/security/bind-mobile",
+                    body_text="\u6d88\u606f\u4e2d\u5fc3 \u4e70\u5bb6\u4e2d\u5fc3",
+                    selector_locators=locators,
+                )
+            ]
+
+        category, reason, diagnostics = await _classify_post_otp_test_page(page)
+
+        assert category == "phone_binding"
+        assert reason == "email_otp_post_submit_phone_binding_required"
+        assert diagnostics["phone_binding_candidate_surface_count"] == 1
+        assert diagnostics["phone_binding_detected_surface_count"] == 1
+        assert diagnostics["phone_binding_surface_type"] == placement
+        assert diagnostics["phone_binding_heading_count"] == 1
+        assert diagnostics["phone_binding_control_count"] == 1
+        assert diagnostics["phone_binding_control_tag"] == "button"
+        assert diagnostics["phone_binding_control_visible"] is True
+        assert diagnostics["phone_binding_control_enabled"] is True
+        assert diagnostics["phone_binding_control_bounding_box_exists"] is True
+        assert diagnostics["phone_binding_same_container"] is True
+        assert diagnostics["phone_binding_account_header_hint_category"] == (
+            "account_header_hint_present"
+        )
+        assert actions == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("variant", "control"),
+    [
+        (
+            "nested-span",
+            {
+                "text": "\u7ed1\u5b9a\u624b\u673a",
+                "tag": "button",
+                "descendant_text": "\u7ed1\u5b9a\u624b\u673a",
+            },
+        ),
+        (
+            "input-submit-value",
+            {
+                "text": "",
+                "value": "\u7ed1\u5b9a\u624b\u673a",
+                "tag": "input",
+                "input_type": "submit",
+            },
+        ),
+        (
+            "role-button",
+            {
+                "text": "\u7ed1\u5b9a\u624b\u673a",
+                "tag": "div",
+                "role": "button",
+            },
+        ),
+    ],
+    ids=["nested-span", "input-submit-value", "role-button"],
+)
+def test_phone_binding_classifier_accepts_supported_exact_control_shapes(
+    variant: str,
+    control: dict[str, object],
+) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        heading = FakeActionLocator(
+            actions,
+            action="unused_heading",
+            text="\u7ed1\u5b9a\u624b\u673a",
+            tag="h2",
+            container_key="phone-binding",
+        )
+        primary_control = FakeActionLocator(
+            actions,
+            action="bind_phone_clicked",
+            container_key="phone-binding",
+            **control,
+        )
+        frame = FakeAuthFrame(
+            url="https://passport.alibaba.com/security/bind-mobile",
+            selector_locators={
+                broker_module._PHONE_BINDING_HEADING_SELECTOR: [heading],
+                broker_module._PHONE_BINDING_CONTROL_SELECTOR: [primary_control],
+            },
+        )
+        page = FakeAuthPage(frames=[frame])
+        page.url = "https://www.1688.com/"
+
+        category, reason, diagnostics = await _classify_post_otp_test_page(page)
+
+        assert variant in {"nested-span", "input-submit-value", "role-button"}
+        assert category == "phone_binding"
+        assert reason == "email_otp_post_submit_phone_binding_required"
+        assert diagnostics["phone_binding_control_tag"] == str(control["tag"])
+        assert actions == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "generic_phone",
+        "generic_orange_button",
+        "binding_paragraph_unrelated_button",
+        "account_hint_without_binding",
+        "untrusted_url",
+        "different_frames",
+        "different_containers",
+        "hidden_control",
+        "disabled_control",
+        "multiple_surfaces",
+    ],
+)
+def test_phone_binding_classifier_rejects_weak_or_ambiguous_evidence(case: str) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        page = FakeAuthPage()
+        page.url = "https://account.1688.com/security/bind-mobile"
+        if case == "generic_phone":
+            page.body_text = "\u624b\u673a"
+            page.selector_locators = _phone_binding_locators(
+                actions,
+                heading_text="\u624b\u673a",
+                control_text="\u7ee7\u7eed",
+            )
+        elif case == "generic_orange_button":
+            page.selector_locators = _phone_binding_locators(
+                actions,
+                control_text="\u7ee7\u7eed",
+            )
+        elif case == "binding_paragraph_unrelated_button":
+            page.body_text = "\u7ed1\u5b9a"
+            page.selector_locators = _phone_binding_locators(
+                actions,
+                heading_text="\u5b89\u5168\u9a8c\u8bc1",
+                control_text="\u7ee7\u7eed",
+            )
+        elif case == "account_hint_without_binding":
+            page.body_text = "\u6d88\u606f\u4e2d\u5fc3 \u4e70\u5bb6\u4e2d\u5fc3"
+            page.selector_locators = {}
+        elif case == "untrusted_url":
+            page.url = "https://example.com/security/bind-mobile"
+            page.selector_locators = _phone_binding_locators(actions)
+        elif case == "different_frames":
+            page.selector_locators = {}
+            page.frames = [
+                FakeAuthFrame(
+                    url="https://account.1688.com/security/bind-mobile",
+                    selector_locators={
+                        broker_module._PHONE_BINDING_HEADING_SELECTOR: [
+                            _phone_binding_locators(actions)[
+                                broker_module._PHONE_BINDING_HEADING_SELECTOR
+                            ][0]
+                        ]
+                    },
+                ),
+                FakeAuthFrame(
+                    url="https://account.1688.com/security/bind-mobile",
+                    selector_locators={
+                        broker_module._PHONE_BINDING_CONTROL_SELECTOR: [
+                            _phone_binding_locators(actions)[
+                                broker_module._PHONE_BINDING_CONTROL_SELECTOR
+                            ][0]
+                        ]
+                    },
+                ),
+            ]
+        elif case == "different_containers":
+            page.selector_locators = _phone_binding_locators(
+                actions,
+                heading_container="heading-card",
+                control_container="control-card",
+            )
+        elif case == "hidden_control":
+            page.selector_locators = _phone_binding_locators(
+                actions,
+                control_visible=False,
+            )
+        elif case == "disabled_control":
+            page.selector_locators = _phone_binding_locators(
+                actions,
+                control_enabled=False,
+            )
+        else:
+            page.selector_locators = _phone_binding_locators(actions)
+            page.frames = [
+                FakeAuthFrame(
+                    url="https://passport.alibaba.com/security/bind-mobile",
+                    selector_locators=_phone_binding_locators(actions),
+                )
+            ]
+
+        category, reason, diagnostics = await _classify_post_otp_test_page(page)
+
+        assert category != "phone_binding"
+        assert reason != "email_otp_post_submit_phone_binding_required"
+        assert diagnostics["phone_binding_detected_surface_count"] != 1 or (
+            diagnostics["phone_binding_candidate_surface_count"] != 1
+        )
+        assert actions == []
+
+    asyncio.run(run())
+
+
+def test_email_otp_post_submit_retains_phone_binding_without_clicking_or_cold_shutdown(
+    monkeypatch,
+    tmp_path: Path,
+    caplog,
+) -> None:
+    async def run() -> None:
+        caplog.set_level("INFO", logger=broker_module.__name__)
+        actions: list[str] = []
+        page = FakeAuthPage(body_text=_EMAIL_CHALLENGE_BODY)
+        page.url = "https://passport.taobao.com/iv/identity_verify.htm"
+
+        def show_phone_binding() -> None:
+            page.body_text = (
+                "\u6d88\u606f\u4e2d\u5fc3 \u4e70\u5bb6\u4e2d\u5fc3 "
+                "\u7ed1\u5b9a\u624b\u673a"
+            )
+            page.url = "https://account.1688.com/security/bind-mobile"
+            page.selector_locators = _phone_binding_locators(actions)
+
+        page.selector_locators = {
+            broker_module._EMAIL_OTP_INPUT_SELECTOR: [_otp_input(actions)],
+            broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [
+                FakeActionLocator(
+                    actions,
+                    action="confirm_clicked",
+                    text="\u786e\u5b9a",
+                    on_click=show_phone_binding,
+                )
+            ],
+        }
+        broker, runtime, session, task = await _install_live_email_runtime(
+            monkeypatch,
+            tmp_path,
+            page,
+        )
+        try:
+            status = await broker.submit_email_verification_code_for_session(
+                session,
+                "739104",
+            )
+
+            assert status.status == "phone_binding_required"
+            assert status.post_otp_reason_code == (
+                "email_otp_post_submit_phone_binding_required"
+            )
+            assert status.last_error == "email_otp_post_submit_phone_binding_required"
+            assert runtime.cold_verification_requested is False
+            assert runtime.task is task and not task.done()
+            assert runtime.page is page
+            assert actions == ["otp_filled", "confirm_clicked"]
+            assert "bind_phone_clicked" not in actions
+            assert '"recognized_challenge_category":"phone_binding"' in caplog.text
+            assert '"phone_binding_surface_type":"page"' in caplog.text
+            assert '"phone_binding_control_tag":"button"' in caplog.text
+            assert '"phone_binding_same_container":true' in caplog.text
+            assert "\u7ed1\u5b9a\u624b\u673a" not in caplog.text
+            assert "739104" not in caplog.text
+        finally:
+            await _stop_fake_runtime(task)
+
+    asyncio.run(run())
+
+
+def test_safe_auth_events_reach_configured_uvicorn_logger_without_global_info_change() -> None:
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    uvicorn_parent = logging.getLogger("uvicorn.error")
+    root_level = logging.getLogger().level
+    uvicorn_parent.addHandler(handler)
+    try:
+        broker_module._log_auth_event(
+            "email_otp_post_submit_reconciliation",
+            final_reason_code="email_otp_post_submit_phone_binding_required",
+            recognized_challenge_category="phone_binding",
+            url_category="alibaba_account_security",
+            page_title_category="phone_binding",
+            pages_count=1,
+            frames_count=1,
+            selected_confirmation_strategy="exact_normalized_label",
+            elapsed_reconciliation_seconds=0.5,
+            warm_evidence_category="unconfirmed_hint",
+            otp="739104",
+            email="buyer@example.com",
+            token="top-secret-token",
+            cookies="private-cookie",
+            phone_number="+123456789",
+            html="<private>",
+            account_name="private-account",
+            profile_path="C:/private/profile",
+        )
+    finally:
+        uvicorn_parent.removeHandler(handler)
+
+    logged = stream.getvalue()
+    assert broker_module._auth_event_logger.name == "uvicorn.error.auth_1688"
+    assert broker_module._auth_event_logger.level == logging.INFO
+    assert broker_module._auth_event_logger.propagate is True
+    assert logging.getLogger().level == root_level
+    assert logged.count("user_1688_auth_event") == 1
+    assert '"final_reason_code":"email_otp_post_submit_phone_binding_required"' in logged
+    assert '"recognized_challenge_category":"phone_binding"' in logged
+    assert '"url_category":"alibaba_account_security"' in logged
+    assert '"page_title_category":"phone_binding"' in logged
+    assert '"pages_count":1' in logged
+    assert '"frames_count":1' in logged
+    assert '"selected_confirmation_strategy":"exact_normalized_label"' in logged
+    assert '"elapsed_reconciliation_seconds":0.5' in logged
+    assert '"warm_evidence_category":"unconfirmed_hint"' in logged
+    for secret in (
+        "739104",
+        "buyer@example.com",
+        "top-secret-token",
+        "private-cookie",
+        "+123456789",
+        "<private>",
+        "private-account",
+        "C:/private/profile",
+    ):
+        assert secret not in logged
+
+
+def test_phone_binding_polling_preserves_specific_state_and_manual_check_reenters_warm_flow(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        page = FakeAuthPage(
+            body_text="\u6d88\u606f\u4e2d\u5fc3 \u4e70\u5bb6\u4e2d\u5fc3 \u7ed1\u5b9a\u624b\u673a",
+            selector_locators=_phone_binding_locators(actions),
+        )
+        page.url = "https://account.1688.com/security/bind-mobile"
+        broker, runtime, session, task = await _install_live_email_runtime(
+            monkeypatch,
+            tmp_path,
+            page,
+        )
+        runtime.status = "phone_binding_required"
+        runtime.error = "email_otp_post_submit_phone_binding_required"
+        runtime.post_otp_reason_code = "email_otp_post_submit_phone_binding_required"
+        runtime.email_challenge_detected = False
+        try:
+            retained = await broker.check_login_for_session(session)
+            assert retained.status == "phone_binding_required"
+            assert retained.post_otp_reason_code == (
+                "email_otp_post_submit_phone_binding_required"
+            )
+            assert retained.last_error == "email_otp_post_submit_phone_binding_required"
+            assert runtime.task is task and not task.done()
+            assert runtime.page is page
+            assert runtime.cold_verification_requested is False
+            assert actions == []
+
+            page.body_text = "\u4eba\u673a\u9a8c\u8bc1"
+            page.url = "https://passport.taobao.com/security/captcha"
+            page.selector_locators.clear()
+            additional_challenge = await broker.check_login_for_session(session)
+
+            assert additional_challenge.status == "security_verification_required"
+            assert additional_challenge.post_otp_reason_code == (
+                "email_otp_post_submit_captcha"
+            )
+            assert runtime.cold_verification_requested is False
+            assert runtime.task is task and not task.done()
+            assert runtime.page is page
+            assert actions == []
+
+            page.body_text = "\u9000\u51fa\u767b\u5f55 \u4e70\u5bb6\u4e2d\u5fc3"
+            page.url = "https://work.1688.com/home"
+            page.selector_locators.clear()
+            completed_manual_check = await broker.check_login_for_session(session)
+
+            assert completed_manual_check.status == "waiting"
+            assert completed_manual_check.post_otp_reason_code == (
+                "email_otp_post_submit_warm_authenticated"
+            )
+            assert runtime.cold_verification_requested is True
+            assert runtime.task is task and not task.done()
+            assert runtime.page is page
+            assert actions == []
+        finally:
+            await _stop_fake_runtime(task)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mismatch", ["owner", "profile"])
+def test_phone_binding_manual_check_rejects_owner_or_profile_mismatch_before_inspection(
+    monkeypatch,
+    tmp_path: Path,
+    mismatch: str,
+) -> None:
+    async def run() -> None:
+        page = FakeAuthPage(
+            body_text="\u6d88\u606f\u4e2d\u5fc3 \u4e70\u5bb6\u4e2d\u5fc3 \u7ed1\u5b9a\u624b\u673a",
+            selector_locators=_phone_binding_locators([]),
+        )
+        page.url = "https://account.1688.com/security/bind-mobile"
+        broker, runtime, session, task = await _install_live_email_runtime(
+            monkeypatch,
+            tmp_path,
+            page,
+        )
+        runtime.status = "phone_binding_required"
+        if mismatch == "owner":
+            session.telegram_user_id += 1
+        else:
+            session.profile_dir = str(tmp_path / "wrong-profile")
+
+        async def forbidden_inspection(*_args, **_kwargs):
+            raise AssertionError("mismatched manual check must not inspect the page")
+
+        monkeypatch.setattr(broker_module, "_inspect_auth_context_pages", forbidden_inspection)
+        try:
+            status = await broker.check_login_for_session(session)
+            assert status.status == "stale_runtime"
+            assert status.last_error == "auth_session_no_longer_active"
+            assert runtime.cold_verification_requested is False
+            assert runtime.page is page
+            assert runtime.task is task and not task.done()
+        finally:
+            await _stop_fake_runtime(task)
+
+    asyncio.run(run())
+
+
+def test_phone_binding_manual_check_rejects_noncurrent_session_before_inspection(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        page = FakeAuthPage(
+            body_text="\u6d88\u606f\u4e2d\u5fc3 \u4e70\u5bb6\u4e2d\u5fc3 \u7ed1\u5b9a\u624b\u673a",
+            selector_locators=_phone_binding_locators([]),
+        )
+        page.url = "https://account.1688.com/security/bind-mobile"
+        broker, runtime, session, task = await _install_live_email_runtime(
+            monkeypatch,
+            tmp_path,
+            page,
+        )
+        runtime.status = "phone_binding_required"
+        guard_calls: list[tuple[object, object, object]] = []
+
+        async def not_current(subject, transition, _now, **kwargs):
+            guard_calls.append((subject, transition, kwargs))
+            return None
+
+        async def forbidden_inspection(*_args, **_kwargs):
+            raise AssertionError("noncurrent manual check must not inspect the page")
+
+        monkeypatch.setattr(broker, "_guarded_transition", not_current)
+        monkeypatch.setattr(broker_module, "_inspect_auth_context_pages", forbidden_inspection)
+        try:
+            status = await broker.check_login_for_session(session)
+            assert status.status == "stale_runtime"
+            assert status.last_error == "auth_session_no_longer_active"
+            assert runtime.cold_verification_requested is False
+            assert runtime.page is page
+            assert runtime.task is task and not task.done()
+            assert len(guard_calls) == 1
+            assert guard_calls[0][0] is runtime
+            assert guard_calls[0][1] is None
+            assert guard_calls[0][2]["runtime_owned"] is True
+        finally:
+            await _stop_fake_runtime(task)
+
+    asyncio.run(run())
+
+
+def test_phone_binding_reason_is_persisted_and_restored_from_waiting_db_session(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        page = FakeAuthPage()
+        broker, runtime, session, task = await _install_live_email_runtime(
+            monkeypatch,
+            tmp_path,
+            page,
+        )
+        transition_fields: dict[str, object] = {}
+
+        async def capture_transition(subject, transition, *_args, **kwargs):
+            if transition is None:
+                return subject
+            transition_fields.update(kwargs)
+            return SimpleNamespace(applied=True, session=session)
+
+        monkeypatch.setattr(broker, "_guarded_transition", capture_transition)
+        try:
+            retained = await broker._retain_email_otp_post_submit_reason(
+                runtime,
+                "email_otp_post_submit_phone_binding_required",
+                status="phone_binding_required",
+            )
+
+            assert retained is True
+            assert transition_fields["last_error"] == (
+                "email_otp_post_submit_phone_binding_required"
+            )
+            assert session.status == User1688AuthSessionStatus.WAITING_FOR_LOGIN.value
+            assert session.completed_at is None
+            assert runtime.status == "phone_binding_required"
+            assert runtime.error == "email_otp_post_submit_phone_binding_required"
+            db_view = SimpleNamespace(
+                status=User1688AuthSessionStatus.WAITING_FOR_LOGIN.value,
+                last_error="email_otp_post_submit_phone_binding_required",
+            )
+            assert broker_module._status_from_db_session(db_view) == (
+                "phone_binding_required"
+            )
+        finally:
+            await _stop_fake_runtime(task)
+
+    asyncio.run(run())
+
+
 def test_email_otp_post_submit_unknown_state_times_out_and_polling_preserves_reason(
     monkeypatch,
     tmp_path: Path,
@@ -1773,6 +2386,12 @@ def test_email_otp_public_status_distinguishes_checking_challenge_completed_and_
             False,
             post_otp_reason_code="email_otp_post_submit_captcha",
         ),
+        "phone_binding": AuthBrowserStatusView(
+            1,
+            "phone_binding_required",
+            False,
+            post_otp_reason_code="email_otp_post_submit_phone_binding_required",
+        ),
         "completed": AuthBrowserStatusView(1, "connected", False),
         "not_confirmed": AuthBrowserStatusView(
             1,
@@ -1785,6 +2404,14 @@ def test_email_otp_public_status_distinguishes_checking_challenge_completed_and_
 
     assert "still being checked" in payloads["checking"]["message"]
     assert "CAPTCHA" in payloads["challenge"]["message"]
+    assert payloads["phone_binding"]["status"] == "phone_binding_required"
+    assert payloads["phone_binding"]["post_otp_reason_code"] == (
+        "email_otp_post_submit_phone_binding_required"
+    )
+    assert payloads["phone_binding"]["message"] == (
+        "Alibaba requires you to bind a mobile phone before login can finish. "
+        "Complete this manually in the open browser, then click Check login now."
+    )
     assert payloads["completed"]["status"] == "connected"
     assert "not confirmed" in payloads["not_confirmed"]["message"]
     for payload in payloads.values():
@@ -3176,8 +3803,15 @@ def test_cold_verification_rejection_keeps_db_waiting_and_profile(
     asyncio.run(run())
 
 
-def test_manual_check_during_cold_verification_only_returns_pending(monkeypatch) -> None:
+def test_manual_check_during_cold_verification_only_returns_pending(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
     async def run() -> None:
+        profile_root = tmp_path / "browser_profiles_commercial"
+        profile_dir = (profile_root / "client_42").resolve(strict=False)
+        profile_dir.mkdir(parents=True)
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
         broker = User1688AuthBrowserBroker()
         keep_active = asyncio.Event()
         task = asyncio.create_task(keep_active.wait())
@@ -3185,7 +3819,7 @@ def test_manual_check_during_cold_verification_only_returns_pending(monkeypatch)
         runtime = broker_module._AuthBrowserRuntime(
             auth_session_id=401,
             telegram_user_id=42,
-            profile_dir=Path("profiles/client_42"),
+            profile_dir=profile_dir,
             expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
             status="waiting",
             task=task,
@@ -3201,11 +3835,17 @@ def test_manual_check_during_cold_verification_only_returns_pending(monkeypatch)
         async def forbidden_inspection(*_args, **_kwargs):
             raise AssertionError("manual check inspected a closing or cold context")
 
+        async def current(subject, transition, *_args, **_kwargs):
+            assert transition is None
+            return subject
+
         monkeypatch.setattr(broker_module, "_profile_process_ids", no_processes)
         monkeypatch.setattr(broker_module, "_inspect_auth_context_pages", forbidden_inspection)
+        monkeypatch.setattr(broker, "_guarded_transition", current)
         session = SimpleNamespace(
             id=runtime.auth_session_id,
             telegram_user_id=42,
+            profile_dir=str(profile_dir),
             status=User1688AuthSessionStatus.WAITING_FOR_LOGIN.value,
             last_error=None,
         )
@@ -4024,6 +4664,11 @@ def test_check_login_preserves_email_challenge_runtime_and_masks_secrets(
             is_expired=False,
         )
 
+        async def current(subject, transition, *_args, **_kwargs):
+            assert transition is None
+            return subject
+
+        monkeypatch.setattr(broker, "_guarded_transition", current)
         try:
             status = await broker.check_login_for_session(session)
             assert status.status == "email_verification_required"
@@ -4188,9 +4833,14 @@ def test_runtime_qr_scan_is_sticky_when_qr_later_expires() -> None:
 def test_manual_post_confirm_check_without_connected_markers_stays_pending(
     monkeypatch,
     caplog,
+    tmp_path: Path,
 ) -> None:
     async def run() -> None:
         caplog.set_level("INFO", logger=broker_module.__name__)
+        profile_root = tmp_path / "browser_profiles_commercial"
+        profile_dir = (profile_root / "client_42").resolve(strict=False)
+        profile_dir.mkdir(parents=True)
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
         broker = User1688AuthBrowserBroker(sleep=lambda _seconds: asyncio.sleep(0))
         page = FakeAuthPage(
             body_text="\u4e8c\u7ef4\u7801\u5df2\u5931\u6548 \u5237\u65b0\u4e8c\u7ef4\u7801",
@@ -4202,7 +4852,7 @@ def test_manual_post_confirm_check_without_connected_markers_stays_pending(
         runtime = broker_module._AuthBrowserRuntime(
             auth_session_id=303,
             telegram_user_id=42,
-            profile_dir=Path("unused"),
+            profile_dir=profile_dir,
             expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
             status="waiting_for_phone_confirm",
             page=page,
@@ -4215,11 +4865,17 @@ def test_manual_post_confirm_check_without_connected_markers_stays_pending(
         async def no_processes(_user_id: int):
             return ()
 
+        async def current(subject, transition, *_args, **_kwargs):
+            assert transition is None
+            return subject
+
         monkeypatch.setattr(broker_module, "_profile_process_ids", no_processes)
+        monkeypatch.setattr(broker, "_guarded_transition", current)
         session = SimpleNamespace(
             id=runtime.auth_session_id,
             telegram_user_id=42,
             public_id="public-id-123456",
+            profile_dir=str(profile_dir),
             status=User1688AuthSessionStatus.WAITING_FOR_LOGIN.value,
             last_error=None,
         )
@@ -4238,7 +4894,7 @@ def test_manual_post_confirm_check_without_connected_markers_stays_pending(
         diagnostic_logs = "\n".join(
             record.getMessage()
             for record in caplog.records
-            if record.name == broker_module.__name__
+            if record.name == broker_module._auth_event_logger.name
         )
         assert "public-id-123456" not in diagnostic_logs
         assert '"auth_public_id":"publ...56"' in diagnostic_logs
@@ -4623,7 +5279,7 @@ def test_auth_browser_html_has_separate_qr_refresh_and_full_screenshot_link() ->
     assert "/auth/1688/safe-token/refresh-qr" in html
     assert "/auth/1688/safe-token/restart" in html
     assert "/auth/1688/safe-token/check-login" in html
-    assert "I confirmed on phone / Check login now" in html
+    assert "I completed phone binding / Check login now" in html
     assert "Restart auth browser" in html
     assert "Request verification code" in html
     assert "Enter 6-digit code" in html
@@ -4638,9 +5294,14 @@ def test_auth_browser_html_has_separate_qr_refresh_and_full_screenshot_link() ->
         "messageNode.className='warning';return;}"
     ) in html
     assert "messageNode.textContent=otpActionError||emailVerificationMessage" in html
+    assert "messageNode.textContent=otpActionError||currentState.message||phoneBindingRequiredMessage" in html
     assert "messageNode.textContent=otpActionError||securityVerificationMessage" in html
     assert "messageNode.textContent=otpActionError||'QR scanned. Confirm login on your phone.'" in html
     assert "Taobao requires an email verification code." in html
+    assert (
+        "Alibaba requires you to bind a mobile phone before login can finish. "
+        "Complete this manually in the open browser, then click Check login now."
+    ) in html
     assert "Browser process IDs" not in html
     assert "runtime_active" not in html
     assert "current_url" not in html
@@ -4657,6 +5318,16 @@ def test_auth_browser_html_has_separate_qr_refresh_and_full_screenshot_link() ->
     assert "b***r@example.com" in email_html
     assert 'id="email-verification" style=""' in email_html
     assert 'id="auth-shot"' in email_html and 'style="display:none"' in email_html
+    phone_binding_html = auth_1688_route._auth_browser_page(
+        raw_token="safe-token",
+        masked_profile="client_****0017",
+        initial_status="phone_binding_required",
+        screenshot_available=True,
+        post_otp_reason_code="email_otp_post_submit_phone_binding_required",
+    )
+    assert "I completed phone binding / Check login now" in phone_binding_html
+    assert 'id="auth-shot"' in phone_binding_html
+    assert 'style="display:none"' in phone_binding_html
     assert "buyer@example.com" not in auth_1688_route._auth_browser_page(
         raw_token="safe-token",
         masked_profile="client_****0017",
