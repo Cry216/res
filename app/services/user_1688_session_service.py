@@ -247,6 +247,7 @@ async def mark_auth_session_waiting_for_login(
     auth_session_id: int,
     *,
     used_at: datetime | None = None,
+    last_error: str | None = None,
     session: AsyncSession | None = None,
 ) -> User1688AuthSessionTransitionResult:
     if session is None:
@@ -255,11 +256,17 @@ async def mark_auth_session_waiting_for_login(
                 local_session,
                 auth_session_id=auth_session_id,
                 used_at=used_at,
+                last_error=last_error,
             )
             await local_session.commit()
             return result
 
-    return await _mark_auth_session_waiting_for_login(session, auth_session_id=auth_session_id, used_at=used_at)
+    return await _mark_auth_session_waiting_for_login(
+        session,
+        auth_session_id=auth_session_id,
+        used_at=used_at,
+        last_error=last_error,
+    )
 
 
 async def mark_auth_session_connected(
@@ -516,19 +523,24 @@ async def _mark_auth_session_waiting_for_login(
     *,
     auth_session_id: int,
     used_at: datetime | None,
+    last_error: str | None = None,
 ) -> User1688AuthSessionTransitionResult:
+    status_kwargs: dict[str, object] = {}
+    if last_error is not None:
+        status_kwargs["last_error"] = str(last_error)
     auth_session = await set_user_1688_auth_session_status(
         auth_session_id=auth_session_id,
         status=User1688AuthSessionStatus.WAITING_FOR_LOGIN,
         used_at=used_at or datetime.now(timezone.utc),
         session=session,
+        **status_kwargs,
     )
     if auth_session is None: return User1688AuthSessionTransitionResult(applied=False)
     await set_user_1688_auth_status(
         telegram_user_id=auth_session.telegram_user_id,
         auth_status=User1688AuthStatus.WAITING_FOR_LOGIN,
         auth_started_at=auth_session.used_at,
-        last_auth_error=None,
+        last_auth_error=str(last_error) if last_error is not None else None,
         session=session,
     )
     return User1688AuthSessionTransitionResult(applied=True, session=_auth_session_view(auth_session))

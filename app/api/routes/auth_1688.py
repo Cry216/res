@@ -142,12 +142,14 @@ async def submit_1688_email_verification_code(
         return _email_otp_error_response(exc)
     finally:
         otp_code = ""
+    payload = _status_payload(status)
     return JSONResponse(
         {
             "ok": True,
-            **_status_payload(status),
+            **payload,
             "result": "email_otp_submitted_confirmed",
-            "message": "Verification accepted. Checking login status.",
+            "message": payload.get("message")
+            or "Verification submitted. Authentication is still being checked.",
         },
         headers={"Cache-Control": "no-store"},
     )
@@ -311,6 +313,7 @@ async def open_1688_auth_link(raw_token: str) -> HTMLResponse:
             email_code_request_cooldown_seconds=(
                 broker_status.email_code_request_cooldown_seconds
             ),
+            post_otp_reason_code=broker_status.post_otp_reason_code,
         ),
         media_type=_HTML_MEDIA_TYPE,
         headers={"Cache-Control": "no-store"},
@@ -551,6 +554,7 @@ def _auth_browser_page(
     phone_confirmation_pending: bool = False,
     masked_email: str | None = None,
     email_code_request_cooldown_seconds: int = 0,
+    post_otp_reason_code: str | None = None,
 ) -> str:
     encoded_token = quote(str(raw_token), safe="")
     status_path = f"/auth/1688/{encoded_token}/status"
@@ -573,6 +577,10 @@ def _auth_browser_page(
     initial_masked_email_json = json.dumps(_public_masked_email(masked_email) or "")
     initial_cooldown_json = json.dumps(
         max(0, int(email_code_request_cooldown_seconds or 0))
+    )
+    initial_post_otp_reason_json = json.dumps(str(post_otp_reason_code or ""))
+    initial_message_json = json.dumps(
+        _public_status_message(initial_status, post_otp_reason_code) or ""
     )
     initial_challenge = initial_status in {
         "security_verification_required",
@@ -632,7 +640,7 @@ def _auth_browser_page(
         "    </main>\n"
         "    <script>\n"
         f"      const initialStatus = {initial_status_json};\n"
-        f"      let currentState = {{status:initialStatus,qr_expired:{initial_qr_expired_json},screenshot_available:{initial_screenshot_json},qr_scanned:{initial_qr_scanned_json},phone_confirmation_pending:{initial_phone_pending_json},masked_email:{initial_masked_email_json},email_code_request_cooldown_seconds:{initial_cooldown_json}}};\n"
+        f"      let currentState = {{status:initialStatus,qr_expired:{initial_qr_expired_json},screenshot_available:{initial_screenshot_json},qr_scanned:{initial_qr_scanned_json},phone_confirmation_pending:{initial_phone_pending_json},masked_email:{initial_masked_email_json},email_code_request_cooldown_seconds:{initial_cooldown_json},post_otp_reason_code:{initial_post_otp_reason_json},message:{initial_message_json}}};\n"
         f"      const statusUrl = {json.dumps(status_path)};\n"
         f"      const screenshotUrl = {json.dumps(screenshot_path)};\n"
         f"      const refreshQrUrl = {json.dumps(refresh_qr_path)};\n"
@@ -661,7 +669,7 @@ def _auth_browser_page(
         "      function updateCooldown(){const remaining=Math.max(0,Math.ceil((cooldownUntil-Date.now())/1000));cooldownNode.textContent=remaining>0?'Request another code in '+remaining+'s':'';requestEmailButton.disabled=otpBusy||remaining>0;if(remaining<=0&&cooldownTimer!==null){clearInterval(cooldownTimer);cooldownTimer=null;}}\n"
         "      function startCooldown(seconds){const value=Math.max(0,Number(seconds)||0);if(value<=0){updateCooldown();return;}cooldownUntil=Math.max(cooldownUntil,Date.now()+value*1000);if(cooldownTimer===null){cooldownTimer=setInterval(updateCooldown,250);}updateCooldown();}\n"
         "      function setOtpBusy(value){otpBusy=Boolean(value);submitEmailButton.disabled=otpBusy;otpInput.disabled=otpBusy;updateCooldown();}\n"
-        "      function render(data){currentState={...currentState,...data};const email=currentState.status==='email_verification_required';const challenge=email||currentState.status==='security_verification_required';statusNode.textContent=currentState.status||initialStatus;emailPanel.style.display=email?'block':'none';maskedEmailNode.textContent=currentState.masked_email?'Email: '+currentState.masked_email:'';restartButton.style.display=(currentState.status==='failed'||currentState.status==='stale_runtime')?'inline-block':'none';refreshQrButton.style.display=challenge?'none':'inline-block';fullScreenshotLink.style.display=challenge?'none':'inline';if(currentState.email_code_request_cooldown_seconds){startCooldown(currentState.email_code_request_cooldown_seconds);}if(currentState.screenshot_available&&!challenge){shot.style.display='block';shot.src=screenshotUrl+'?v='+Date.now();}else{shot.style.display='none';shot.removeAttribute('src');}if(currentState.status==='connected'){otpActionError='';emailPanel.style.display='none';messageNode.textContent='Connected. Return to Telegram and run /browser_status_1688.';messageNode.className='success';stopPolling();}else if(email){messageNode.textContent=otpActionError||emailVerificationMessage;messageNode.className='warning';}else if(currentState.status==='security_verification_required'){messageNode.textContent=otpActionError||securityVerificationMessage;messageNode.className='warning';}else if(currentState.status==='waiting_for_phone_confirm'){messageNode.textContent=otpActionError||'QR scanned. Confirm login on your phone.';messageNode.className='warning';}else if(currentState.status==='stale_runtime'){stopPolling(otpActionError||'The login browser is unavailable. Use Restart auth browser.');}else if(currentState.status==='failed'){stopPolling(otpActionError||currentState.message||'The auth browser failed. Use Restart auth browser.');}}\n"
+        "      function render(data){currentState={...currentState,...data};const email=currentState.status==='email_verification_required';const challenge=email||currentState.status==='security_verification_required';statusNode.textContent=currentState.status||initialStatus;emailPanel.style.display=email?'block':'none';maskedEmailNode.textContent=currentState.masked_email?'Email: '+currentState.masked_email:'';restartButton.style.display=(currentState.status==='failed'||currentState.status==='stale_runtime')?'inline-block':'none';refreshQrButton.style.display=challenge?'none':'inline-block';fullScreenshotLink.style.display=challenge?'none':'inline';if(currentState.email_code_request_cooldown_seconds){startCooldown(currentState.email_code_request_cooldown_seconds);}if(currentState.screenshot_available&&!challenge){shot.style.display='block';shot.src=screenshotUrl+'?v='+Date.now();}else{shot.style.display='none';shot.removeAttribute('src');}if(currentState.status==='connected'){otpActionError='';emailPanel.style.display='none';messageNode.textContent='Connected. Return to Telegram and run /browser_status_1688.';messageNode.className='success';stopPolling();}else if(email){messageNode.textContent=otpActionError||emailVerificationMessage;messageNode.className='warning';}else if(currentState.status==='security_verification_required'){messageNode.textContent=otpActionError||securityVerificationMessage;if(!otpActionError&&currentState.message){messageNode.textContent=currentState.message;}messageNode.className='warning';}else if(currentState.status==='waiting_for_phone_confirm'){messageNode.textContent=otpActionError||'QR scanned. Confirm login on your phone.';if(!otpActionError&&currentState.message){messageNode.textContent=currentState.message;}messageNode.className='warning';}else if(currentState.status==='stale_runtime'){stopPolling(otpActionError||currentState.message||'The login browser is unavailable. Use Restart auth browser.');}else if(currentState.status==='failed'){stopPolling(otpActionError||currentState.message||'The auth browser failed. Use Restart auth browser.');}else if(currentState.message){messageNode.textContent=currentState.message;messageNode.className='warning';}}\n"
         "      function errorDetail(data){const detail=data&&data.detail;if(detail&&typeof detail==='object'){return detail.message||detail.code;}return detail||data.message||data.error||'Request failed';}\n"
         "      async function refreshAuth(){\n"
         "        try {\n"
@@ -715,7 +723,8 @@ async def _check_login_state(session):
 
 
 def _status_payload(status) -> dict[str, object]:
-    return {
+    post_otp_reason_code = getattr(status, "post_otp_reason_code", None)
+    payload = {
         "status": status.status,
         "screenshot_available": bool(status.screenshot_available),
         "qr_expired": bool(status.qr_expired),
@@ -726,8 +735,11 @@ def _status_payload(status) -> dict[str, object]:
             0,
             int(getattr(status, "email_code_request_cooldown_seconds", 0) or 0),
         ),
-        "message": _public_status_message(status.status),
+        "message": _public_status_message(status.status, post_otp_reason_code),
     }
+    if post_otp_reason_code:
+        payload["post_otp_reason_code"] = post_otp_reason_code
+    return payload
 
 
 def _public_masked_email(value: object) -> str | None:
@@ -739,8 +751,61 @@ def _public_masked_email(value: object) -> str | None:
     return text
 
 
-def _public_status_message(status: object) -> str | None:
+def _public_status_message(
+    status: object,
+    post_otp_reason_code: object = None,
+) -> str | None:
     value = str(status or "")
+    post_otp_messages = {
+        "email_otp_post_submit_waiting": (
+            "Verification submitted. Authentication is still being checked."
+        ),
+        "email_otp_post_submit_warm_authenticated": (
+            "Authentication evidence was found. Completing secure verification."
+        ),
+        "email_otp_post_submit_phone_confirmation": (
+            "Additional Taobao phone confirmation is required. Complete it in the same browser session."
+        ),
+        "email_otp_post_submit_captcha": (
+            "Additional Taobao CAPTCHA verification is required in the same browser session."
+        ),
+        "email_otp_post_submit_slider": (
+            "Additional Taobao slider verification is required in the same browser session."
+        ),
+        "email_otp_post_submit_unusual_login": (
+            "Taobao requires unusual-login verification in the same browser session."
+        ),
+        "email_otp_post_submit_account_selection": (
+            "Taobao requires account selection in the same browser session."
+        ),
+        "email_otp_post_submit_consent": (
+            "Taobao requires consent in the same browser session."
+        ),
+        "email_otp_post_submit_login_page": (
+            "The login page returned after code submission. Authentication was not confirmed."
+        ),
+        "email_otp_post_submit_qr_returned": (
+            "The QR login page returned after code submission. Authentication was not confirmed."
+        ),
+        "email_otp_post_submit_unknown_state": (
+            "Taobao requires additional verification that must be completed manually in the same browser session."
+        ),
+        "email_otp_post_submit_timeout": (
+            "Verification was submitted, but authentication was not confirmed. The browser remains open for diagnosis."
+        ),
+        "email_otp_post_submit_warm_evidence_not_confirmed": (
+            "Authentication hints appeared, but strong evidence was not confirmed. The browser remains open."
+        ),
+        "email_otp_post_submit_runtime_mismatch": (
+            "The login runtime changed while authentication was checked. Authentication was not confirmed."
+        ),
+        "email_otp_post_submit_session_not_current": (
+            "This login session is no longer current. Authentication was not confirmed."
+        ),
+    }
+    post_otp_message = post_otp_messages.get(str(post_otp_reason_code or ""))
+    if post_otp_message is not None:
+        return post_otp_message
     if value == "email_verification_required":
         return _EMAIL_VERIFICATION_MESSAGE
     if value == "security_verification_required":

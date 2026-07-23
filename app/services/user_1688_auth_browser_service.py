@@ -49,6 +49,7 @@ _CHALLENGE_REINSPECTION_DELAYS_SECONDS = (0.25, 0.75)
 _EMAIL_CODE_REQUEST_COOLDOWN_SECONDS = 60
 _EMAIL_CODE_REQUEST_CONFIRM_DELAYS_SECONDS = (0.0, 0.25, 0.75)
 _EMAIL_OTP_SUBMIT_CONFIRM_DELAYS_SECONDS = (0.0, 0.25, 0.75, 1.5)
+_EMAIL_OTP_POST_SUBMIT_DELAYS_SECONDS = (0.0, 0.5, 1.0, 2.0, 3.0, 4.0, 4.0)
 
 _LOGIN_UI_MARKERS = (
     "\u5bc6\u7801\u767b\u5f55",
@@ -256,6 +257,25 @@ _CAPTCHA_DOM_SELECTORS = (
     ("captcha_frame", 'iframe[src*="captcha" i], iframe[src*="nocaptcha" i]'),
     ("captcha_control", '#nocaptcha, [class*="captcha" i], [id*="captcha" i]'),
 )
+_POST_OTP_UNUSUAL_LOGIN_MARKERS = (
+    "\u767b\u5f55\u5f02\u5e38",
+    "\u5f02\u5e38\u767b\u5f55",
+    "unusuallogin",
+    "verifyyouridentity",
+)
+_POST_OTP_ACCOUNT_SELECTION_MARKERS = (
+    "\u9009\u62e9\u8d26\u53f7",
+    "\u8bf7\u9009\u62e9\u8d26\u53f7",
+    "\u9009\u62e9\u8d26\u6237",
+    "chooseaccount",
+    "selectaccount",
+)
+_POST_OTP_CONSENT_MARKERS = (
+    "\u540c\u610f\u5e76\u7ee7\u7eed",
+    "\u6388\u6743\u5e76\u7ee7\u7eed",
+    "agreeandcontinue",
+    "authorizeandcontinue",
+)
 _EMAIL_CODE_REQUEST_SUCCESS_MARKERS = (
     ("code_sent", "\u9a8c\u8bc1\u7801\u5df2\u53d1\u9001"),
     ("send_succeeded", "\u53d1\u9001\u6210\u529f"),
@@ -270,6 +290,27 @@ _SECURITY_CHALLENGE_STATUSES = {
     "security_verification_required",
     "email_verification_required",
 }
+_EMAIL_OTP_POST_SUBMIT_REASON_CODES = frozenset(
+    {
+        "email_otp_post_submit_waiting",
+        "email_otp_post_submit_navigation",
+        "email_otp_post_submit_warm_authenticated",
+        "email_otp_post_submit_phone_confirmation",
+        "email_otp_post_submit_captcha",
+        "email_otp_post_submit_slider",
+        "email_otp_post_submit_unusual_login",
+        "email_otp_post_submit_account_selection",
+        "email_otp_post_submit_consent",
+        "email_otp_post_submit_login_page",
+        "email_otp_post_submit_qr_returned",
+        "email_otp_post_submit_unknown_state",
+        "email_otp_post_submit_timeout",
+        "email_otp_post_submit_runtime_mismatch",
+        "email_otp_post_submit_session_not_current",
+        "email_otp_post_submit_frame_replaced",
+        "email_otp_post_submit_warm_evidence_not_confirmed",
+    }
+)
 _EMAIL_VALUE_PATTERN = re.compile(
     r"(?i)(?<![\w.+-])[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}(?![\w.-])"
 )
@@ -316,6 +357,7 @@ class AuthBrowserStatusView:
     email_challenge_detected: bool = False
     masked_email: str | None = None
     email_code_request_cooldown_seconds: int = 0
+    post_otp_reason_code: str | None = None
 
     @property
     def error(self) -> str | None:
@@ -384,6 +426,7 @@ class _AuthBrowserRuntime:
     masked_email: str | None = None
     email_code_requested_at: datetime | None = None
     suppress_challenge_screenshots: bool = False
+    post_otp_reason_code: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -486,6 +529,7 @@ class User1688AuthBrowserBroker:
                     status=_status_from_db_session(session),
                     screenshot_available=False,
                     last_error=session.last_error,
+                    post_otp_reason_code=_safe_post_otp_reason_code(session.last_error),
                 )
         process_ids = await _profile_process_ids(session.telegram_user_id)
         if runtime_unavailable and process_ids and view.status not in {"connected", "failed"}:
@@ -735,6 +779,7 @@ class User1688AuthBrowserBroker:
         filled_input: Any | None = None
         filled = False
         confirmed = False
+        post_submit_status: AuthBrowserStatusView | None = None
         diagnostics: dict[str, Any] = {
             "selected_surface": False,
             "selected_frame_identity": "not_selected",
@@ -823,6 +868,11 @@ class User1688AuthBrowserBroker:
                     session,
                     target,
                 )
+                confirmation_strategy = target.confirm_control_strategy
+                submitted_surface_type = target.surface_type
+                submitted_frame_id = (
+                    id(target.surface) if target.surface_type == "frame" else None
+                )
                 diagnostics["click_attempted"] = True
                 try:
                     assert target.confirm_control is not None
@@ -847,6 +897,16 @@ class User1688AuthBrowserBroker:
                         status=runtime.status,
                     )
                 confirmed = True
+                target = None
+                filled_input = None
+                post_submit_status = await self._reconcile_email_otp_post_submit(
+                    runtime,
+                    page,
+                    session,
+                    confirmation_strategy=confirmation_strategy,
+                    submitted_surface_type=submitted_surface_type,
+                    submitted_frame_id=submitted_frame_id,
+                )
 
             _log_auth_event(
                 "email_otp_submit_diagnostic",
@@ -855,7 +915,7 @@ class User1688AuthBrowserBroker:
                 **diagnostics,
                 final_reason_code="email_otp_submitted_confirmed",
             )
-            return await self.check_login_for_session(session)
+            return post_submit_status or await self.get_runtime_state(session)
         except AuthBrowserEmailOtpError as exc:
             diagnostics.update(exc.diagnostics)
             _log_auth_event(
@@ -1066,11 +1126,290 @@ class User1688AuthBrowserBroker:
             if inspection.detection.status == "connected":
                 return "email_otp_submitted_confirmed", "authenticated_warm_evidence"
             if not inspection.detection.email_challenge_detected:
-                if inspection.detection.security_challenge_detected:
-                    return "email_otp_submit_not_confirmed", "unsupported_challenge"
-                return "email_otp_submitted_confirmed", "email_challenge_disappeared"
+                return (
+                    "email_otp_submitted_confirmed",
+                    "post_submit_security_challenge"
+                    if inspection.detection.security_challenge_detected
+                    else "email_challenge_disappeared",
+                )
 
         return "email_otp_submit_not_confirmed", "email_challenge_unchanged"
+
+    async def _reconcile_email_otp_post_submit(
+        self,
+        runtime: _AuthBrowserRuntime,
+        submitted_page: Any,
+        session: User1688AuthSessionView,
+        *,
+        confirmation_strategy: str,
+        submitted_surface_type: Literal["page", "frame"],
+        submitted_frame_id: int | None,
+    ) -> AuthBrowserStatusView:
+        elapsed_seconds = 0.0
+        previous_page = submitted_page
+        previous_url_category = _post_otp_url_category(getattr(submitted_page, "url", ""))
+        previous_frame_ids = _live_frame_ids(submitted_page)
+        saw_warm_hint = False
+        safe_strategy = _safe_confirmation_strategy(confirmation_strategy)
+        pages_count = frames_count = 0
+        url_category = title_category = "unavailable"
+        navigation = False
+
+        def log_state(
+            reason_code: str,
+            *,
+            challenge_category: str = "none",
+            warm_evidence_category: str = "none",
+        ) -> None:
+            _log_email_otp_post_submit(
+                runtime,
+                elapsed_seconds=elapsed_seconds,
+                pages_count=pages_count,
+                frames_count=frames_count,
+                url_category=url_category,
+                title_category=title_category,
+                navigation_or_page_replacement=navigation,
+                recognized_challenge_category=challenge_category,
+                warm_evidence_category=warm_evidence_category,
+                confirmation_strategy=safe_strategy,
+                final_reason_code=reason_code,
+            )
+
+        await self._set_runtime(
+            runtime,
+            status="waiting",
+            error=None,
+            login_detection_reason="email_otp_post_submit_waiting",
+            post_otp_reason_code="email_otp_post_submit_waiting",
+        )
+        log_state("email_otp_post_submit_waiting")
+
+        for delay_seconds in _EMAIL_OTP_POST_SUBMIT_DELAYS_SECONDS:
+            if delay_seconds > 0:
+                await self._sleep(delay_seconds)
+                elapsed_seconds += delay_seconds
+
+            primary_page, stale_reason = await self._revalidate_email_otp_post_submit_runtime(
+                runtime,
+                submitted_page,
+                session,
+            )
+            if primary_page is None:
+                reason_code = stale_reason or "email_otp_post_submit_runtime_mismatch"
+                await self._set_runtime(
+                    runtime,
+                    status="stale_runtime",
+                    error=reason_code,
+                    login_detection_reason=reason_code,
+                    post_otp_reason_code=reason_code,
+                    cold_verification_requested=False,
+                )
+                log_state(reason_code, challenge_category="stale_runtime")
+                return _runtime_view(runtime, now=self._clock())
+
+            inspection = await _inspect_auth_context_pages_once(
+                primary_page,
+                auth_flow_started=True,
+                qr_scanned_seen=runtime.qr_scanned_seen,
+                capture_screenshot=False,
+            )
+            current_frame_ids = _live_frame_ids(primary_page)
+            frame_replaced = (
+                (
+                    submitted_surface_type == "frame"
+                    and submitted_frame_id not in current_frame_ids
+                )
+                or bool(previous_frame_ids and current_frame_ids != previous_frame_ids)
+            )
+            pages_count = inspection.pages_count
+            url_category = _post_otp_url_category(inspection.detection.current_url)
+            page_replaced = inspection.page is not previous_page
+            navigation = page_replaced or url_category != previous_url_category
+            if inspection.page is not runtime.page and _auth_page_is_live(inspection.page):
+                await self._set_runtime_page(runtime, inspection.page)
+
+            authenticated_candidate = await self._apply_page_detection(
+                runtime,
+                detection=inspection.detection,
+                screenshot_png=inspection.screenshot_png,
+                qr_expired=inspection.qr_expired,
+                pages_count=inspection.pages_count,
+            )
+            challenge_category, challenge_reason = await _classify_email_otp_post_submit_state(
+                primary_page,
+                inspection,
+            )
+            title_category = _post_otp_title_category(inspection.detection.page_title)
+            frames_count = sum(
+                1 for surface in inspection.surface_classifications if surface.surface_type == "frame"
+            )
+
+            if frame_replaced:
+                log_state(
+                    "email_otp_post_submit_frame_replaced",
+                    challenge_category=challenge_category,
+                )
+            elif navigation:
+                log_state(
+                    "email_otp_post_submit_navigation",
+                    challenge_category=challenge_category,
+                )
+
+            if authenticated_candidate:
+                await self._set_runtime(
+                    runtime,
+                    error=None,
+                    post_otp_reason_code="email_otp_post_submit_warm_authenticated",
+                )
+                log_state(
+                    "email_otp_post_submit_warm_authenticated",
+                    warm_evidence_category=_post_otp_warm_evidence_category(
+                        inspection.detection.reason
+                    ),
+                )
+                return await self.get_runtime_state(session)
+
+            if challenge_reason is not None:
+                retained = await self._retain_email_otp_post_submit_reason(
+                    runtime,
+                    challenge_reason,
+                    status=_post_otp_status_for_reason(challenge_reason),
+                )
+                final_reason = (
+                    challenge_reason
+                    if retained
+                    else "email_otp_post_submit_session_not_current"
+                )
+                log_state(final_reason, challenge_category=challenge_category)
+                return await self.get_runtime_state(session)
+
+            if inspection.detection.reason in {
+                "auth_success_hint_only",
+                "authenticated_cookie_hint_only",
+                "authenticated_navigation_hint_only",
+            }:
+                saw_warm_hint = True
+            log_state(
+                "email_otp_post_submit_unknown_state",
+                challenge_category="unknown_state",
+                warm_evidence_category="unconfirmed_hint" if saw_warm_hint else "none",
+            )
+            previous_page = inspection.page
+            previous_url_category = url_category
+            previous_frame_ids = current_frame_ids
+
+        final_reason = (
+            "email_otp_post_submit_warm_evidence_not_confirmed"
+            if saw_warm_hint
+            else "email_otp_post_submit_timeout"
+        )
+        retained = await self._retain_email_otp_post_submit_reason(
+            runtime,
+            final_reason,
+            status="waiting",
+        )
+        if not retained:
+            final_reason = "email_otp_post_submit_session_not_current"
+        log_state(
+            final_reason,
+            challenge_category="unknown_state",
+            warm_evidence_category="unconfirmed_hint" if saw_warm_hint else "none",
+        )
+        return await self.get_runtime_state(session)
+
+    async def _revalidate_email_otp_post_submit_runtime(
+        self,
+        runtime: _AuthBrowserRuntime,
+        submitted_page: Any,
+        session: User1688AuthSessionView,
+    ) -> tuple[Any | None, str | None]:
+        try:
+            expected_profile = _validated_profile_dir(session)
+        except ValueError:
+            return None, "email_otp_post_submit_runtime_mismatch"
+
+        async with self._lock:
+            runtime_matches = (
+                self._runtimes.get(session.id) is runtime
+                and not runtime.stopping
+                and _runtime_is_active(runtime)
+                and runtime.auth_session_id == session.id
+                and runtime.telegram_user_id == session.telegram_user_id
+                and runtime.profile_dir == expected_profile
+            )
+            runtime_page = runtime.page
+        if not runtime_matches:
+            return None, "email_otp_post_submit_runtime_mismatch"
+
+        now = _as_utc(self._clock()) or _utc_now()
+        if now >= runtime.expires_at:
+            await self._guarded_transition(
+                runtime,
+                mark_auth_session_expired,
+                now,
+                runtime_owned=True,
+                allow_elapsed=True,
+                expired_at=now,
+            )
+            return None, "email_otp_post_submit_session_not_current"
+        if await self._guarded_transition(
+            runtime,
+            None,
+            now,
+            runtime_owned=True,
+        ) is None:
+            return None, "email_otp_post_submit_session_not_current"
+
+        seed_page = runtime_page if runtime_page is not None else submitted_page
+        live_pages = tuple(
+            page for page in _live_auth_context_pages(seed_page) if _auth_page_is_live(page)
+        )
+        if not live_pages:
+            return None, "email_otp_post_submit_runtime_mismatch"
+        if runtime_page is not None and _auth_page_is_live(runtime_page):
+            return runtime_page, None
+        replacement = live_pages[0]
+        await self._set_runtime_page(runtime, replacement)
+        return replacement, None
+
+    async def _retain_email_otp_post_submit_reason(
+        self,
+        runtime: _AuthBrowserRuntime,
+        reason_code: str,
+        *,
+        status: AuthBrowserPublicStatus,
+    ) -> bool:
+        safe_reason = _safe_post_otp_reason_code(reason_code)
+        if safe_reason is None:
+            safe_reason = "email_otp_post_submit_unknown_state"
+        now = _as_utc(self._clock()) or _utc_now()
+        transition = await self._guarded_transition(
+            runtime,
+            mark_auth_session_waiting_for_login,
+            now,
+            runtime_owned=True,
+            used_at=now,
+            last_error=safe_reason,
+        )
+        if transition is None or not transition.applied:
+            await self._set_runtime(
+                runtime,
+                status="stale_runtime",
+                error="email_otp_post_submit_session_not_current",
+                login_detection_reason="email_otp_post_submit_session_not_current",
+                post_otp_reason_code="email_otp_post_submit_session_not_current",
+                cold_verification_requested=False,
+            )
+            return False
+        await self._set_runtime(
+            runtime,
+            status=status,
+            error=safe_reason,
+            login_detection_reason=safe_reason,
+            post_otp_reason_code=safe_reason,
+            cold_verification_requested=False,
+        )
+        return True
 
     async def _verify_post_confirm_login(
         self,
@@ -1410,6 +1749,7 @@ class User1688AuthBrowserBroker:
             auth_public_id=_mask_auth_public_id(getattr(session, "public_id", None)),
             status=status,
             error=session.last_error,
+            post_otp_reason_code=_safe_post_otp_reason_code(session.last_error),
         )
         self._runtimes[session.id] = runtime
         if status not in {"connected", "failed"}:
@@ -1829,6 +2169,11 @@ class User1688AuthBrowserBroker:
                 if effective.status != "email_verification_required"
                 else None
             ),
+            post_otp_reason_code=(
+                "email_otp_post_submit_warm_authenticated"
+                if detection.status == "connected" and runtime.post_otp_reason_code is not None
+                else ...
+            ),
         )
         return detection.status == "connected"
 
@@ -1861,6 +2206,7 @@ class User1688AuthBrowserBroker:
         masked_email: str | None | object = ...,
         email_code_requested_at: datetime | None | object = ...,
         suppress_challenge_screenshots: bool | None = None,
+        post_otp_reason_code: str | None | object = ...,
         qr_scanned_seen: bool | None = None,
         qr_scanned_at: datetime | None | object = ...,
         phone_confirm_attempted_at: datetime | None | object = ...,
@@ -1897,6 +2243,8 @@ class User1688AuthBrowserBroker:
                 runtime.email_code_requested_at = email_code_requested_at  # type: ignore[assignment]
             if suppress_challenge_screenshots is not None:
                 runtime.suppress_challenge_screenshots = bool(suppress_challenge_screenshots)
+            if post_otp_reason_code is not ...:
+                runtime.post_otp_reason_code = _safe_post_otp_reason_code(post_otp_reason_code)
             if qr_scanned_seen is not None:
                 runtime.qr_scanned_seen = bool(qr_scanned_seen)
             if qr_scanned_at is not ...:
@@ -3273,6 +3621,167 @@ def _runtime_view(
         email_code_request_cooldown_seconds=_email_code_cooldown_remaining(
             runtime,
             now=_as_utc(now) or _utc_now(),
+        ),
+        post_otp_reason_code=runtime.post_otp_reason_code,
+    )
+
+
+def _safe_post_otp_reason_code(value: Any) -> str | None:
+    reason_code = str(value or "")
+    return reason_code if reason_code in _EMAIL_OTP_POST_SUBMIT_REASON_CODES else None
+
+
+def _safe_confirmation_strategy(value: Any) -> str:
+    strategy = str(value or "")
+    if strategy in {
+        "exact_normalized_label",
+        "descendant_text_clickable_ancestor",
+        "unique_same_form_submit",
+    }:
+        return strategy
+    return "not_selected"
+
+
+def _post_otp_url_category(value: Any) -> str:
+    parsed = urlparse(str(value or ""))
+    host = (parsed.hostname or "").casefold()
+    path = (parsed.path or "").casefold()
+    if not host:
+        return "blank_or_relative"
+    if host == "air.1688.com":
+        return "authenticated_chat_candidate"
+    if host == "work.1688.com":
+        return "authenticated_account_candidate"
+    if path.rstrip("/") == "/member/login_unusual.htm":
+        return "unusual_login"
+    if host in {"login.1688.com", "login.taobao.com"}:
+        return "login"
+    if host in {"passport.taobao.com", "aq.taobao.com", "sec.taobao.com"}:
+        return "taobao_security"
+    if host == "1688.com" or host.endswith(".1688.com"):
+        return "other_1688"
+    if host == "taobao.com" or host.endswith(".taobao.com"):
+        return "other_taobao"
+    return "external_or_unknown"
+
+
+def _post_otp_title_category(value: Any) -> str:
+    compact = re.sub(r"\s+", "", str(value or "")).casefold()
+    if not compact:
+        return "none"
+    if any(marker in compact for _, marker in _EMAIL_CHALLENGE_TITLE_MARKERS):
+        return "email_verification"
+    if any(marker in compact for _, marker in _SECURITY_CHALLENGE_TITLE_MARKERS):
+        return "security_verification"
+    if any(marker in compact for _, marker in _CAPTCHA_TEXT_MARKERS):
+        return "captcha"
+    if "login" in compact or "\u767b\u5f55" in compact:
+        return "login"
+    if any(marker in compact for marker in _POST_OTP_ACCOUNT_SELECTION_MARKERS):
+        return "account_selection"
+    if any(marker in compact for marker in _POST_OTP_CONSENT_MARKERS):
+        return "consent"
+    return "other"
+
+
+def _post_otp_warm_evidence_category(reason: Any) -> str:
+    value = str(reason or "")
+    if value == "authenticated_page_found":
+        return "authenticated_chat_or_page"
+    if value == "authenticated_navigation_found":
+        return "authenticated_account_ui"
+    return "other_strong_authenticated_evidence"
+
+
+def _post_otp_status_for_reason(reason_code: str) -> AuthBrowserPublicStatus:
+    if reason_code == "email_otp_post_submit_phone_confirmation":
+        return "waiting_for_phone_confirm"
+    if reason_code == "email_otp_post_submit_login_page":
+        return "login_required"
+    if reason_code == "email_otp_post_submit_qr_returned":
+        return "waiting_for_scan"
+    return "security_verification_required"
+
+
+def _live_frame_ids(primary_page: Any) -> tuple[int, ...]:
+    return tuple(
+        id(surface)
+        for page in _live_auth_context_pages(primary_page)
+        for surface_type, surface in _live_auth_page_surfaces(page)
+        if surface_type == "frame"
+    )
+
+
+async def _classify_email_otp_post_submit_state(
+    primary_page: Any,
+    inspection: _AuthPageInspection,
+) -> tuple[str, str | None]:
+    for page in _live_auth_context_pages(primary_page):
+        for _, surface in _live_auth_page_surfaces(page):
+            compact_body = re.sub(r"\s+", "", await _safe_body_text(surface)).casefold()
+            captcha_evidence = await _captcha_evidence(surface)
+            if any("slider_" in marker for marker in captcha_evidence):
+                return "slider", "email_otp_post_submit_slider"
+            if captcha_evidence:
+                return "captcha", "email_otp_post_submit_captcha"
+            parsed = urlparse(str(getattr(surface, "url", "") or ""))
+            if (
+                (parsed.hostname or "").casefold() == "login.taobao.com"
+                and (parsed.path or "").casefold().rstrip("/")
+                == "/member/login_unusual.htm"
+            ) or any(marker in compact_body for marker in _POST_OTP_UNUSUAL_LOGIN_MARKERS):
+                return "unusual_login", "email_otp_post_submit_unusual_login"
+            if any(marker in compact_body for marker in _POST_OTP_ACCOUNT_SELECTION_MARKERS):
+                return "account_selection", "email_otp_post_submit_account_selection"
+            if any(marker in compact_body for marker in _POST_OTP_CONSENT_MARKERS):
+                return "consent", "email_otp_post_submit_consent"
+            if any(marker in compact_body for marker in _PHONE_CONFIRMATION_MARKERS):
+                return "phone_confirmation", "email_otp_post_submit_phone_confirmation"
+
+    detection = inspection.detection
+    if detection.status == "waiting_for_phone_confirm":
+        return "phone_confirmation", "email_otp_post_submit_phone_confirmation"
+    if detection.status == "waiting_for_scan":
+        return "qr_returned", "email_otp_post_submit_qr_returned"
+    if detection.status == "login_required" and (
+        detection.reason == "login_required_ui_visible"
+        or _post_otp_url_category(detection.current_url) == "login"
+    ):
+        return "login_page", "email_otp_post_submit_login_page"
+    if detection.status in _SECURITY_CHALLENGE_STATUSES:
+        return "unsupported_security_challenge", "email_otp_post_submit_unknown_state"
+    return "none", None
+
+
+def _log_email_otp_post_submit(
+    runtime: _AuthBrowserRuntime,
+    *,
+    elapsed_seconds: float,
+    pages_count: int,
+    frames_count: int,
+    url_category: str,
+    title_category: str,
+    navigation_or_page_replacement: bool,
+    recognized_challenge_category: str,
+    warm_evidence_category: str,
+    confirmation_strategy: str,
+    final_reason_code: str,
+) -> None:
+    _log_auth_event(
+        "email_otp_post_submit_reconciliation",
+        runtime=runtime,
+        elapsed_reconciliation_seconds=round(max(0.0, elapsed_seconds), 3),
+        pages_count=max(0, int(pages_count)),
+        frames_count=max(0, int(frames_count)),
+        url_category=str(url_category),
+        page_title_category=str(title_category),
+        navigation_or_page_replacement=bool(navigation_or_page_replacement),
+        recognized_challenge_category=str(recognized_challenge_category),
+        warm_evidence_category=str(warm_evidence_category),
+        selected_confirmation_strategy=_safe_confirmation_strategy(confirmation_strategy),
+        final_reason_code=(
+            _safe_post_otp_reason_code(final_reason_code)
+            or "email_otp_post_submit_unknown_state"
         ),
     )
 

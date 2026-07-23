@@ -448,8 +448,10 @@ async def _install_live_email_runtime(
     )
     broker._runtimes[session.id] = runtime
 
-    async def current(subject, *_args, **_kwargs):
-        return subject
+    async def current(subject, transition, *_args, **_kwargs):
+        if transition is None:
+            return subject
+        return SimpleNamespace(applied=True, session=session)
 
     async def no_processes(_user_id: int):
         return ()
@@ -1110,6 +1112,8 @@ def test_email_otp_submit_fills_iframe_confirms_and_enters_existing_reconciliati
             assert runtime.suppress_challenge_screenshots is False
             assert "screenshot" not in page.actions
             assert '"final_reason_code":"email_otp_submitted_confirmed"' in caplog.text
+            assert '"selected_confirmation_strategy":"exact_normalized_label"' in caplog.text
+            assert '"final_reason_code":"email_otp_post_submit_warm_authenticated"' in caplog.text
             assert "739104" not in caplog.text
         finally:
             await _stop_fake_runtime(task)
@@ -1249,6 +1253,545 @@ def test_email_otp_submit_completes_existing_warm_shutdown_cold_verification_flo
             await engine.dispose()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("delayed", [False, True], ids=["immediate", "delayed"])
+def test_email_otp_post_submit_accepts_strong_warm_evidence_without_resubmission(
+    monkeypatch,
+    tmp_path: Path,
+    delayed: bool,
+) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        page = FakeAuthPage(body_text=_EMAIL_CHALLENGE_BODY)
+        page.url = "https://passport.taobao.com/iv/identity_verify.htm"
+        changed = False
+
+        def authenticate() -> None:
+            nonlocal changed
+            changed = True
+            page.body_text = "\u9000\u51fa\u767b\u5f55 \u4e70\u5bb6\u4e2d\u5fc3"
+            page.url = "https://work.1688.com/home"
+            page.selector_locators.clear()
+
+        def submit() -> None:
+            page.body_text = "intermediate shell"
+            page.selector_locators.clear()
+            if not delayed:
+                authenticate()
+
+        otp_input = _otp_input(actions)
+        page.selector_locators = {
+            broker_module._EMAIL_OTP_INPUT_SELECTOR: [otp_input],
+            broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [
+                FakeActionLocator(
+                    actions,
+                    action="confirm_clicked",
+                    text="\u786e\u5b9a",
+                    on_click=submit,
+                )
+            ],
+        }
+        broker, runtime, session, task = await _install_live_email_runtime(
+            monkeypatch, tmp_path, page
+        )
+
+        async def delayed_authentication(seconds: float) -> None:
+            if delayed and seconds > 0 and not changed:
+                authenticate()
+            await asyncio.sleep(0)
+
+        broker._sleep = delayed_authentication
+        try:
+            status = await broker.submit_email_verification_code_for_session(session, "739104")
+            assert status.status == "waiting"
+            assert status.post_otp_reason_code == "email_otp_post_submit_warm_authenticated"
+            assert runtime.cold_verification_requested is True
+            assert actions == ["otp_filled", "confirm_clicked"]
+        finally:
+            await _stop_fake_runtime(task)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("placement", ["replacement", "other_tab"])
+def test_email_otp_post_submit_reacquires_replaced_page_and_other_tab(
+    monkeypatch,
+    tmp_path: Path,
+    caplog,
+    placement: str,
+) -> None:
+    async def run() -> None:
+        caplog.set_level("INFO", logger=broker_module.__name__)
+        actions: list[str] = []
+        frame = FakeAuthFrame(body_text=_EMAIL_CHALLENGE_BODY)
+        page = FakeAuthPage(body_text="public shell", frames=[frame])
+        page.url = "https://passport.taobao.com/iv/identity_verify.htm"
+        authenticated_page = FakeAuthPage(
+            body_text="\u9000\u51fa\u767b\u5f55 \u4e70\u5bb6\u4e2d\u5fc3"
+        )
+        authenticated_page.url = "https://work.1688.com/home"
+        context = FakeAuthContext(page)
+        otp_input = _otp_input(actions)
+        confirm = FakeActionLocator(
+            actions,
+            action="confirm_clicked",
+            text="\u786e\u5b9a",
+        )
+        frame.selector_locators = {
+            broker_module._EMAIL_OTP_INPUT_SELECTOR: [otp_input],
+            broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [confirm],
+        }
+
+        def replace_surface() -> None:
+            frame.detached = True
+            page.body_text = "old shell"
+            context.pages = (
+                [authenticated_page]
+                if placement == "replacement"
+                else [page, authenticated_page]
+            )
+            authenticated_page.context = context
+
+        confirm.on_click = replace_surface
+        broker, runtime, session, task = await _install_live_email_runtime(
+            monkeypatch, tmp_path, page
+        )
+        page.context = context
+        context.pages = [page]
+        try:
+            status = await broker.submit_email_verification_code_for_session(session, "739104")
+            assert status.post_otp_reason_code == "email_otp_post_submit_warm_authenticated"
+            assert runtime.page is authenticated_page
+            assert runtime.cold_verification_requested is True
+            assert '"final_reason_code":"email_otp_post_submit_frame_replaced"' in caplog.text
+        finally:
+            await _stop_fake_runtime(task)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("body_text", "url", "expected_reason", "expected_status", "delayed"),
+    [
+        (
+            "\u8bf7\u5728\u624b\u673a\u4e0a\u786e\u8ba4\u767b\u5f55",
+            "https://passport.taobao.com/phone_confirm",
+            "email_otp_post_submit_phone_confirmation",
+            "waiting_for_phone_confirm",
+            False,
+        ),
+        (
+            "\u4eba\u673a\u9a8c\u8bc1",
+            "https://passport.taobao.com/captcha",
+            "email_otp_post_submit_captcha",
+            "security_verification_required",
+            True,
+        ),
+        (
+            "\u8bf7\u62d6\u52a8\u6ed1\u5757",
+            "https://passport.taobao.com/nocaptcha",
+            "email_otp_post_submit_slider",
+            "security_verification_required",
+            True,
+        ),
+        (
+            "\u767b\u5f55\u5f02\u5e38",
+            "https://login.taobao.com/member/login_unusual.htm",
+            "email_otp_post_submit_unusual_login",
+            "security_verification_required",
+            False,
+        ),
+        (
+            "\u8bf7\u9009\u62e9\u8d26\u53f7",
+            "https://passport.taobao.com/account/select",
+            "email_otp_post_submit_account_selection",
+            "security_verification_required",
+            False,
+        ),
+        (
+            "\u540c\u610f\u5e76\u7ee7\u7eed",
+            "https://passport.taobao.com/authorize",
+            "email_otp_post_submit_consent",
+            "security_verification_required",
+            False,
+        ),
+        (
+            "\u4e3a\u786e\u8ba4\u662f\u4f60\u672c\u4eba\u64cd\u4f5c\uff0c\u8bf7\u5b8c\u6210\u4ee5\u4e0b\u9a8c\u8bc1",
+            "https://passport.taobao.com/security/verify",
+            "email_otp_post_submit_unknown_state",
+            "security_verification_required",
+            False,
+        ),
+        (
+            "\u5bc6\u7801\u767b\u5f55 \u626b\u7801\u767b\u5f55",
+            "https://login.1688.com/member/signin.htm",
+            "email_otp_post_submit_qr_returned",
+            "waiting_for_scan",
+            False,
+        ),
+        (
+            "\u8bf7\u5148\u767b\u5f55",
+            "https://login.1688.com/member/signin.htm",
+            "email_otp_post_submit_login_page",
+            "login_required",
+            False,
+        ),
+    ],
+)
+def test_email_otp_post_submit_classifies_additional_verification_without_clicking(
+    monkeypatch,
+    tmp_path: Path,
+    body_text: str,
+    url: str,
+    expected_reason: str,
+    expected_status: str,
+    delayed: bool,
+) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        page = FakeAuthPage(body_text=_EMAIL_CHALLENGE_BODY)
+        page.url = "https://passport.taobao.com/iv/identity_verify.htm"
+        state_applied = False
+
+        def apply_state() -> None:
+            nonlocal state_applied
+            state_applied = True
+            page.body_text = body_text
+            page.url = url
+            page.selector_locators.clear()
+
+        def submit() -> None:
+            page.body_text = "intermediate shell"
+            page.selector_locators.clear()
+            if not delayed:
+                apply_state()
+
+        otp_input = _otp_input(actions)
+        page.selector_locators = {
+            broker_module._EMAIL_OTP_INPUT_SELECTOR: [otp_input],
+            broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [
+                FakeActionLocator(
+                    actions,
+                    action="confirm_clicked",
+                    text="\u786e\u5b9a",
+                    on_click=submit,
+                )
+            ],
+        }
+        broker, runtime, session, task = await _install_live_email_runtime(
+            monkeypatch, tmp_path, page
+        )
+
+        async def reveal_delayed_challenge(seconds: float) -> None:
+            if delayed and seconds > 0 and not state_applied:
+                apply_state()
+            await asyncio.sleep(0)
+
+        broker._sleep = reveal_delayed_challenge
+        try:
+            status = await broker.submit_email_verification_code_for_session(session, "739104")
+            assert status.post_otp_reason_code == expected_reason
+            assert status.status == expected_status
+            assert runtime.cold_verification_requested is False
+            assert actions == ["otp_filled", "confirm_clicked"]
+            assert task.done() is False
+        finally:
+            await _stop_fake_runtime(task)
+
+    asyncio.run(run())
+
+
+def test_email_otp_post_submit_unknown_state_times_out_and_polling_preserves_reason(
+    monkeypatch,
+    tmp_path: Path,
+    caplog,
+) -> None:
+    async def run() -> None:
+        caplog.set_level("INFO", logger=broker_module.__name__)
+        actions: list[str] = []
+        page = FakeAuthPage(body_text=_EMAIL_CHALLENGE_BODY)
+        page.url = "https://passport.taobao.com/iv/identity_verify.htm"
+
+        def submit() -> None:
+            page.body_text = "private-page-html buyer@example.com token=top-secret 739104"
+            page.url = "https://passport.taobao.com/intermediate?account=private"
+            page.selector_locators.clear()
+
+        page.selector_locators = {
+            broker_module._EMAIL_OTP_INPUT_SELECTOR: [_otp_input(actions)],
+            broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [
+                FakeActionLocator(
+                    actions,
+                    action="confirm_clicked",
+                    text="\u786e\u5b9a",
+                    on_click=submit,
+                )
+            ],
+        }
+        broker, runtime, session, task = await _install_live_email_runtime(
+            monkeypatch, tmp_path, page
+        )
+        reconciliation_delays: list[float] = []
+
+        async def record_reconciliation_delay(seconds: float) -> None:
+            reconciliation_delays.append(seconds)
+            await asyncio.sleep(0)
+
+        broker._sleep = record_reconciliation_delay
+        try:
+            status = await broker.submit_email_verification_code_for_session(session, "739104")
+            assert status.status == "waiting"
+            assert status.post_otp_reason_code == "email_otp_post_submit_timeout"
+            assert status.last_error == "email_otp_post_submit_timeout"
+            assert runtime.cold_verification_requested is False
+            assert broker_module._EMAIL_OTP_POST_SUBMIT_DELAYS_SECONDS == (
+                0.0,
+                0.5,
+                1.0,
+                2.0,
+                3.0,
+                4.0,
+                4.0,
+            )
+            assert reconciliation_delays == [0.5, 1.0, 2.0, 3.0, 4.0, 4.0]
+            assert sum(reconciliation_delays) == 14.5
+            assert '"final_reason_code":"email_otp_post_submit_unknown_state"' in caplog.text
+            assert '"final_reason_code":"email_otp_post_submit_timeout"' in caplog.text
+            await broker._apply_page_detection(
+                runtime,
+                detection=AuthPageDetection(
+                    status="login_required",
+                    current_url="https://passport.taobao.com/intermediate",
+                    qr_scanned=False,
+                    phone_confirmation_pending=False,
+                    reason="authenticated_state_not_found",
+                ),
+                screenshot_png=None,
+                qr_expired=False,
+                pages_count=1,
+            )
+            polled = await broker.get_runtime_state(session)
+            assert polled.post_otp_reason_code == "email_otp_post_submit_timeout"
+            await broker._apply_page_detection(
+                runtime,
+                detection=AuthPageDetection(
+                    status="connected",
+                    current_url="https://work.1688.com/home",
+                    qr_scanned=False,
+                    phone_confirmation_pending=False,
+                    reason="authenticated_navigation_found",
+                ),
+                screenshot_png=None,
+                qr_expired=False,
+                pages_count=1,
+            )
+            delayed_authenticated = await broker.get_runtime_state(session)
+            assert delayed_authenticated.post_otp_reason_code == (
+                "email_otp_post_submit_warm_authenticated"
+            )
+            assert runtime.cold_verification_requested is True
+            for secret in (
+                "739104",
+                "buyer@example.com",
+                "top-secret",
+                "private-page-html",
+                "account=private",
+                str(runtime.profile_dir),
+            ):
+                assert secret not in caplog.text
+        finally:
+            await _stop_fake_runtime(task)
+
+    asyncio.run(run())
+
+
+def test_email_otp_post_submit_timeout_persists_safe_last_error(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        profile_root = tmp_path / "browser_profiles_commercial"
+        monkeypatch.setenv("PUBLIC_1688_AUTH_BASE_URL", "https://auth.example.com/auth/1688")
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
+        engine, Session = await _make_db(tmp_path, monkeypatch, "post_otp_timeout.db")
+        async with Session() as db_session:
+            created = await create_user_1688_auth_session(42, session=db_session)
+            await db_session.commit()
+        consumed = await consume_user_1688_auth_session_token(created.raw_token)
+        assert consumed.session is not None
+        actions: list[str] = []
+        page = FakeAuthPage(body_text=_EMAIL_CHALLENGE_BODY)
+
+        def submit() -> None:
+            page.body_text = "intermediate shell"
+            page.selector_locators.clear()
+
+        page.selector_locators = {
+            broker_module._EMAIL_OTP_INPUT_SELECTOR: [_otp_input(actions)],
+            broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [
+                FakeActionLocator(
+                    actions,
+                    action="confirm_clicked",
+                    text="\u786e\u5b9a",
+                    on_click=submit,
+                )
+            ],
+        }
+        FakeAuthContext(page)
+        blocker = asyncio.Event()
+        task = asyncio.create_task(blocker.wait())
+        broker = User1688AuthBrowserBroker(sleep=lambda _seconds: asyncio.sleep(0))
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=consumed.session.id,
+            telegram_user_id=42,
+            profile_dir=(profile_root / "client_42").resolve(strict=False),
+            expires_at=(
+                consumed.session.expires_at.replace(tzinfo=timezone.utc)
+                if consumed.session.expires_at.tzinfo is None
+                else consumed.session.expires_at
+            ),
+            status="email_verification_required",
+            task=task,
+            page=page,
+            qr_scanned=True,
+            qr_scanned_seen=True,
+        )
+        broker._runtimes[consumed.session.id] = runtime
+        monkeypatch.setattr(broker_module, "_profile_process_ids", lambda _user_id: asyncio.sleep(0, result=()))
+        try:
+            status = await broker.submit_email_verification_code_for_session(
+                consumed.session,
+                "739104",
+            )
+            assert status.post_otp_reason_code == "email_otp_post_submit_timeout"
+            async with Session() as db_session:
+                record = await db_session.get(User1688AuthSession, consumed.session.id)
+            assert record is not None
+            assert record.status == User1688AuthSessionStatus.WAITING_FOR_LOGIN.value
+            assert record.completed_at is None
+            assert record.last_error == "email_otp_post_submit_timeout"
+        finally:
+            await _stop_fake_runtime(task)
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "failure_kind",
+    ["expired", "superseded", "runtime_mismatch", "profile_mismatch"],
+)
+def test_email_otp_post_submit_revalidates_session_runtime_and_profile_each_iteration(
+    monkeypatch,
+    tmp_path: Path,
+    failure_kind: str,
+) -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        page = FakeAuthPage(body_text=_EMAIL_CHALLENGE_BODY)
+
+        def submit() -> None:
+            page.body_text = "intermediate shell"
+            page.selector_locators.clear()
+
+        page.selector_locators = {
+            broker_module._EMAIL_OTP_INPUT_SELECTOR: [_otp_input(actions)],
+            broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [
+                FakeActionLocator(
+                    actions,
+                    action="confirm_clicked",
+                    text="\u786e\u5b9a",
+                    on_click=submit,
+                )
+            ],
+        }
+        now = datetime(2026, 7, 22, 10, 0, tzinfo=timezone.utc)
+        clock_value = {"now": now}
+        broker, runtime, session, task = await _install_live_email_runtime(
+            monkeypatch,
+            tmp_path,
+            page,
+            clock=lambda: clock_value["now"],
+        )
+        invalidated = False
+
+        async def invalidate(seconds: float) -> None:
+            nonlocal invalidated
+            if seconds > 0 and not invalidated:
+                invalidated = True
+                if failure_kind == "expired":
+                    clock_value["now"] = runtime.expires_at + timedelta(seconds=1)
+                elif failure_kind == "runtime_mismatch":
+                    broker._runtimes[session.id] = broker_module._AuthBrowserRuntime(
+                        auth_session_id=session.id,
+                        telegram_user_id=session.telegram_user_id,
+                        profile_dir=runtime.profile_dir,
+                        expires_at=runtime.expires_at,
+                    )
+                elif failure_kind == "profile_mismatch":
+                    runtime.profile_dir = tmp_path / "browser_profiles_commercial" / "client_99"
+            await asyncio.sleep(0)
+
+        async def guarded(subject, transition, *_args, **_kwargs):
+            if failure_kind == "superseded" and invalidated:
+                return None
+            if transition is None:
+                return subject
+            return SimpleNamespace(applied=True, session=session)
+
+        broker._sleep = invalidate
+        monkeypatch.setattr(broker, "_guarded_transition", guarded)
+        try:
+            status = await broker.submit_email_verification_code_for_session(session, "739104")
+            expected = (
+                "email_otp_post_submit_session_not_current"
+                if failure_kind in {"expired", "superseded"}
+                else "email_otp_post_submit_runtime_mismatch"
+            )
+            assert status.status == "stale_runtime"
+            assert status.post_otp_reason_code == expected
+            assert runtime.cold_verification_requested is False
+        finally:
+            broker._runtimes[session.id] = runtime
+            await _stop_fake_runtime(task)
+
+    asyncio.run(run())
+
+
+def test_email_otp_public_status_distinguishes_checking_challenge_completed_and_not_confirmed() -> None:
+    states = {
+        "checking": AuthBrowserStatusView(
+            1,
+            "waiting",
+            False,
+            post_otp_reason_code="email_otp_post_submit_waiting",
+        ),
+        "challenge": AuthBrowserStatusView(
+            1,
+            "security_verification_required",
+            False,
+            post_otp_reason_code="email_otp_post_submit_captcha",
+        ),
+        "completed": AuthBrowserStatusView(1, "connected", False),
+        "not_confirmed": AuthBrowserStatusView(
+            1,
+            "waiting",
+            False,
+            post_otp_reason_code="email_otp_post_submit_timeout",
+        ),
+    }
+    payloads = {name: auth_1688_route._status_payload(state) for name, state in states.items()}
+
+    assert "still being checked" in payloads["checking"]["message"]
+    assert "CAPTCHA" in payloads["challenge"]["message"]
+    assert payloads["completed"]["status"] == "connected"
+    assert "not confirmed" in payloads["not_confirmed"]["message"]
+    for payload in payloads.values():
+        encoded = json.dumps(payload)
+        assert "739104" not in encoded
+        assert "buyer@example.com" not in encoded
+        assert "cookie" not in encoded.casefold()
 
 
 def test_email_otp_submit_cancellation_clears_input_and_preserves_runtime(
