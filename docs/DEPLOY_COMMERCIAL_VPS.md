@@ -99,13 +99,24 @@ source .venv/bin/activate
 python -B run_auth_server.py
 ```
 
-For the temporary direct-IP test only, bind Uvicorn publicly instead:
+For the temporary direct-IP test only, start the API with the
+version-controlled commercial VPS launcher:
 
 ```bash
-cd /opt/techno1688/Research-products-commercial
-source .venv/bin/activate
-python -B -m uvicorn app.api.main:app --host 0.0.0.0 --port 8000
+runuser -u bot1688 -- /opt/techno1688/Research-products-commercial/scripts/commercial/run_api_vps.sh
 ```
+
+The launcher resolves the project and virtualenv from its own path, defaults
+`DISPLAY` to the commercial Xvfb display `:99`, verifies the display with
+`xdpyinfo`, and then replaces itself with exactly one Uvicorn worker on
+`0.0.0.0:8000`. It emits only categorical X11 startup diagnostics. If the
+display is missing or unreachable, it exits before API startup with
+`final_safe_reason=auth_browser_display_unavailable`.
+
+Do not start the production auth API with a raw `python -m uvicorn` command or
+rely on an operator to export `DISPLAY` manually. Stop the launcher-owned API
+with `SIGTERM`; because the launcher uses `exec`, the signal reaches Uvicorn
+directly.
 
 Open TCP port 8000 only for the direct-IP test and restrict it at the VPS firewall where possible. For production, use the HTTPS domain and reverse proxy; do not expose raw VNC or browser-debugging ports.
 

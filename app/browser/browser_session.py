@@ -297,6 +297,8 @@ async def open_persistent_1688_context_for_profile(
 
 
 def browser_error_message(kind: str) -> str:
+    if kind == "auth_browser_display_unavailable":
+        return "The authentication browser display is unavailable. Please retry after the service is restored."
     if kind in {"missing_playwright", "missing_browser"}:
         return (
             "Не удалось открыть браузер. Проверьте Playwright/Chromium installation. "
@@ -313,6 +315,11 @@ def browser_error_message(kind: str) -> str:
             "логин или есть проблема с сетью."
         )
     return "Не удалось открыть браузер 1688. Проверьте, что Chromium доступен и профиль не занят."
+
+
+def browser_error_kind(exc: Exception) -> str:
+    """Return one safe categorical browser failure reason."""
+    return _browser_error_kind(exc)
 
 
 def _context_is_alive(context: BrowserContext) -> bool:
@@ -681,6 +688,13 @@ def _browser_error_kind(exc: Exception) -> str:
         return "missing_playwright"
     if "executable doesn't exist" in message or "playwright install" in message:
         return "missing_browser"
+    if (
+        "missing x server or $display" in message
+        or "cannot open display" in message
+        or "failed to open display" in message
+        or "no x server" in message
+    ):
+        return "auth_browser_display_unavailable"
     if (
         "processsingleton" in message
         or "user data directory" in message

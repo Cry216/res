@@ -14,6 +14,7 @@ from urllib.parse import urljoin, urlparse
 
 from app.browser.browser_session import (
     BrowserContextShutdownResult,
+    browser_error_kind,
     open_persistent_1688_context_for_profile,
 )
 from app.db.models import User1688AuthSessionStatus
@@ -2127,12 +2128,20 @@ class User1688AuthBrowserBroker:
                 await self._fail(runtime, "auth_browser_cancelled")
             raise
         except Exception as exc:
-            logger.exception(
-                "user_1688_auth_browser_failed auth_session_id=%s telegram_user_id=%s",
-                runtime.auth_session_id,
-                runtime.telegram_user_id,
-            )
-            await self._fail(runtime, f"{exc.__class__.__name__}: {exc}")
+            safe_reason = _safe_auth_browser_launch_failure_reason(exc)
+            if safe_reason is not None:
+                logger.error(
+                    "user_1688_auth_browser_launch_failed final_safe_reason=%s",
+                    safe_reason,
+                )
+                await self._fail(runtime, safe_reason)
+            else:
+                logger.exception(
+                    "user_1688_auth_browser_failed auth_session_id=%s telegram_user_id=%s",
+                    runtime.auth_session_id,
+                    runtime.telegram_user_id,
+                )
+                await self._fail(runtime, f"{exc.__class__.__name__}: {exc}")
         finally:
             if cleanup_allowed:
                 try:
@@ -3912,6 +3921,11 @@ def _validated_profile_dir(session: User1688AuthSessionView) -> Path:
     if actual != expected:
         raise ValueError("auth session profile does not match the configured per-user profile")
     return actual
+
+
+def _safe_auth_browser_launch_failure_reason(exc: Exception) -> str | None:
+    reason = browser_error_kind(exc)
+    return reason if reason == "auth_browser_display_unavailable" else None
 
 
 def _status_from_db_session(session: User1688AuthSessionView) -> AuthBrowserPublicStatus:

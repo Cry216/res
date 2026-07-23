@@ -397,6 +397,21 @@ def test_launch_options_can_target_brave_existing_profile(monkeypatch, tmp_path:
     assert options["user_data_dir"] == str(user_data_dir)
     assert "--profile-directory=Default" in options["args"]
     assert "channel" not in options
+    assert options["headless"] is False
+
+
+def test_missing_x_display_error_maps_to_safe_reason_without_raw_details() -> None:
+    raw_error = RuntimeError(
+        "BrowserType.launch_persistent_context: Target page, context or browser "
+        "has been closed\nMissing X server or $DISPLAY\n"
+        "--user-data-dir=/private/profile token=do-not-log"
+    )
+
+    assert browser_session.browser_error_kind(raw_error) == "auth_browser_display_unavailable"
+    assert browser_session.browser_error_message("auth_browser_display_unavailable") == (
+        "The authentication browser display is unavailable. "
+        "Please retry after the service is restored."
+    )
 
 
 def test_existing_locked_user_data_dir_falls_back_to_managed_profile(monkeypatch, tmp_path: Path) -> None:

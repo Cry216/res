@@ -6420,6 +6420,89 @@ def test_browser_runtime_failure_persists_useful_last_error(monkeypatch, tmp_pat
     asyncio.run(run())
 
 
+def test_browser_display_failure_persists_only_safe_reason(
+    monkeypatch,
+    tmp_path: Path,
+    caplog,
+) -> None:
+    async def run() -> None:
+        profile_root = tmp_path / "browser_profiles_commercial"
+        monkeypatch.setenv("PUBLIC_1688_AUTH_BASE_URL", "https://auth.example.com/auth/1688")
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
+        engine, Session = await _make_db(tmp_path, monkeypatch, "broker_display_failed.db")
+        async with Session() as db_session:
+            created = await create_user_1688_auth_session(42, session=db_session)
+            await db_session.commit()
+        consumed = await consume_user_1688_auth_session_token(created.raw_token)
+        assert consumed.session is not None
+
+        sensitive_detail = (
+            "Missing X server or $DISPLAY "
+            "--user-data-dir=/private/client_42 token=do-not-log"
+        )
+
+        @asynccontextmanager
+        async def failing_context(_profile_dir: Path, *, strict_close_result=None):
+            raise RuntimeError(sensitive_detail)
+            yield  # pragma: no cover
+
+        async def fake_cleanup(_user_id: int):
+            return SimpleNamespace(final_busy=False)
+
+        monkeypatch.setattr(broker_module, "open_persistent_1688_context_for_profile", failing_context)
+        monkeypatch.setattr(broker_module, "_cleanup_profile", fake_cleanup)
+        broker = User1688AuthBrowserBroker()
+
+        with caplog.at_level(logging.ERROR):
+            await broker.start(consumed.session)
+            await broker.wait_until_complete(consumed.session.id)
+        status = await broker.get_runtime_state(consumed.session)
+
+        assert status.status == "failed"
+        assert status.last_error == "auth_browser_display_unavailable"
+        async with Session() as db_session:
+            auth_record = await db_session.get(User1688AuthSession, consumed.session.id)
+        assert auth_record is not None
+        assert auth_record.status == User1688AuthSessionStatus.FAILED.value
+        assert auth_record.last_error == "auth_browser_display_unavailable"
+        assert "final_safe_reason=auth_browser_display_unavailable" in caplog.text
+        assert sensitive_detail not in caplog.text
+        assert "/private/client_42" not in caplog.text
+        assert "do-not-log" not in caplog.text
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_display_failure_public_message_is_safe_and_specific() -> None:
+    status = AuthBrowserStatusView(
+        71,
+        "failed",
+        False,
+        runtime_active=False,
+        last_error="auth_browser_display_unavailable",
+    )
+
+    payload = auth_1688_route._status_payload(status)
+    html = auth_1688_route._auth_browser_page(
+        raw_token="safe-token",
+        masked_profile="client_****0071",
+        initial_status="failed",
+        screenshot_available=False,
+        initial_error_code="auth_browser_display_unavailable",
+    )
+
+    expected = (
+        "The authentication browser display is unavailable. "
+        "Please retry after the service is restored."
+    )
+    assert payload["message"] == expected
+    assert "last_error" not in payload
+    assert expected in html
+    assert ":99" not in html
+    assert "/tmp/.X11-unix" not in html
+
+
 def test_stale_runtime_failure_cannot_overwrite_revoked_session(monkeypatch, tmp_path: Path) -> None:
     async def run() -> None:
         profile_root = tmp_path / "browser_profiles_commercial"

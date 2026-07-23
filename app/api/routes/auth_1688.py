@@ -323,6 +323,7 @@ async def open_1688_auth_link(raw_token: str) -> HTMLResponse:
                 broker_status.email_code_request_cooldown_seconds
             ),
             post_otp_reason_code=broker_status.post_otp_reason_code,
+            initial_error_code=broker_status.last_error,
         ),
         media_type=_HTML_MEDIA_TYPE,
         headers={"Cache-Control": "no-store"},
@@ -564,6 +565,7 @@ def _auth_browser_page(
     masked_email: str | None = None,
     email_code_request_cooldown_seconds: int = 0,
     post_otp_reason_code: str | None = None,
+    initial_error_code: str | None = None,
 ) -> str:
     encoded_token = quote(str(raw_token), safe="")
     status_path = f"/auth/1688/{encoded_token}/status"
@@ -589,7 +591,12 @@ def _auth_browser_page(
     )
     initial_post_otp_reason_json = json.dumps(str(post_otp_reason_code or ""))
     initial_message_json = json.dumps(
-        _public_status_message(initial_status, post_otp_reason_code) or ""
+        _public_status_message(
+            initial_status,
+            post_otp_reason_code,
+            initial_error_code,
+        )
+        or ""
     )
     initial_challenge = initial_status in {
         "phone_binding_required",
@@ -735,6 +742,7 @@ async def _check_login_state(session):
 
 def _status_payload(status) -> dict[str, object]:
     post_otp_reason_code = getattr(status, "post_otp_reason_code", None)
+    failure_reason = getattr(status, "last_error", None)
     payload = {
         "status": status.status,
         "screenshot_available": bool(status.screenshot_available),
@@ -746,7 +754,11 @@ def _status_payload(status) -> dict[str, object]:
             0,
             int(getattr(status, "email_code_request_cooldown_seconds", 0) or 0),
         ),
-        "message": _public_status_message(status.status, post_otp_reason_code),
+        "message": _public_status_message(
+            status.status,
+            post_otp_reason_code,
+            failure_reason,
+        ),
     }
     if post_otp_reason_code:
         payload["post_otp_reason_code"] = post_otp_reason_code
@@ -765,6 +777,7 @@ def _public_masked_email(value: object) -> str | None:
 def _public_status_message(
     status: object,
     post_otp_reason_code: object = None,
+    failure_reason: object = None,
 ) -> str | None:
     value = str(status or "")
     post_otp_messages = {
@@ -830,6 +843,11 @@ def _public_status_message(
     if value == "security_verification_required":
         return _SECURITY_VERIFICATION_MESSAGE
     if value == "failed":
+        if str(failure_reason or "") == "auth_browser_display_unavailable":
+            return (
+                "The authentication browser display is unavailable. "
+                "Please retry after the service is restored."
+            )
         return "The auth browser failed. Use Restart auth browser or create a new login link."
     if value == "stale_runtime":
         return "The login browser is unavailable. Use Restart auth browser."
@@ -838,6 +856,10 @@ def _public_status_message(
 
 def _operation_error_message(code: str) -> str:
     messages = {
+        "auth_browser_display_unavailable": (
+            "The authentication browser display is unavailable. "
+            "Please retry after the service is restored."
+        ),
         "auth_browser_failed": "The auth browser failed. Restart it or create a new login link.",
         "auth_session_connected": "This auth session is already connected.",
         "auth_session_not_restartable": _EXPIRED_LINK_MESSAGE,
