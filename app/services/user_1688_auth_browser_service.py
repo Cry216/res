@@ -243,43 +243,96 @@ _PHONE_BINDING_CONTROL_SELECTOR = (
 _PHONE_BINDING_SAME_CONTAINER_PROBE = r"""
 (control, heading) => {
     const phone_binding_same_container = true;
-    const container = element => element && element.closest([
-        'form', '[role="dialog"]', '[aria-modal="true"]',
-        '[class*="bind" i]', '[id*="bind" i]',
-        '[class*="phone" i]', '[id*="phone" i]',
-        '[class*="mobile" i]', '[id*="mobile" i]',
-        '[class*="security" i]', '[id*="security" i]',
-        '[class*="verify" i]', '[id*="verify" i]',
-        'section'
-    ].join(','));
-    const controlContainer = container(control);
-    const headingContainer = container(heading);
-    const ancestors = element => {
-        const values = [];
-        let current = element && element.parentElement;
-        while (current && current !== document.body && current !== document.documentElement && values.length < 6) {
-            values.push(current);
-            current = current.parentElement;
+    const normalized = value => String(value || '').normalize('NFKC').replace(/\s+/g, '');
+    const exactLabel = value => normalized(value) === '\u7ed1\u5b9a\u624b\u673a';
+    const valuesForControl = element => [
+        element && (element.innerText || element.textContent),
+        element && element.value,
+        element && element.getAttribute('aria-label'),
+        element && element.getAttribute('title'),
+    ];
+    const rootAndDescendants = (root, selector) => {
+        if (!root) {
+            return [];
+        }
+        const values = Array.from(root.querySelectorAll(selector));
+        if (root.matches && root.matches(selector)) {
+            values.unshift(root);
         }
         return values;
     };
-    const controlAncestors = ancestors(control);
-    const headingAncestors = ancestors(heading);
-    const closeCommonAncestor = controlAncestors.some(
-        (candidate, controlDepth) => {
-            const headingDepth = headingAncestors.indexOf(candidate);
-            return headingDepth >= 0 && controlDepth + headingDepth <= 6;
-        }
+    let candidateRoot = heading;
+    while (candidateRoot && !candidateRoot.contains(control)) {
+        candidateRoot = candidateRoot.parentElement;
+    }
+    const rootTag = candidateRoot && String(candidateRoot.tagName || '').toLowerCase();
+    const rootRole = candidateRoot && String(candidateRoot.getAttribute('role') || '').toLowerCase();
+    const rootIsDocument = (
+        candidateRoot === document.body ||
+        candidateRoot === document.documentElement ||
+        rootTag === 'body' ||
+        rootTag === 'html'
+    );
+    const rootCategory = !candidateRoot
+        ? 'none'
+        : rootIsDocument
+        ? 'document_root'
+        : rootTag === 'form'
+        ? 'form'
+        : rootTag === 'section'
+        ? 'section'
+        : rootRole === 'dialog' || candidateRoot.getAttribute('aria-modal') === 'true'
+        ? 'dialog'
+        : 'generic_container';
+    let rootDepth = 0;
+    let depthNode = candidateRoot;
+    while (depthNode && depthNode.parentElement) {
+        rootDepth += 1;
+        depthNode = depthNode.parentElement;
+    }
+    const exactHeadings = rootAndDescendants(
+        candidateRoot,
+        'h1, h2, h3, h4, h5, h6, [role="heading" i]'
+    ).filter(element => exactLabel(element.innerText || element.textContent));
+    const exactControls = rootAndDescendants(
+        candidateRoot,
+        'button, input[type="submit" i], input[type="button" i], a, [role="button" i]'
+    ).filter(element => valuesForControl(element).some(exactLabel));
+    const headingForm = heading && heading.closest('form');
+    const controlForm = control && control.closest('form');
+    const sameForm = Boolean(headingForm && controlForm && headingForm === controlForm);
+    const formConflict = Boolean(
+        (headingForm || controlForm) &&
+        (!headingForm || !controlForm || headingForm !== controlForm)
+    );
+    const nodeSetsOverlap = Boolean(
+        candidateRoot &&
+        candidateRoot.contains(heading) &&
+        candidateRoot.contains(control)
     );
     return {
         same_container: Boolean(
             phone_binding_same_container &&
-            (
-                (controlContainer && headingContainer && controlContainer === headingContainer) ||
-                (!controlContainer && !headingContainer && control.parentElement === heading?.parentElement) ||
-                closeCommonAncestor
-            )
+            !rootIsDocument &&
+            nodeSetsOverlap &&
+            exactHeadings.length === 1 &&
+            exactControls.length === 1 &&
+            !formConflict
         ),
+        candidate_root_tag: rootTag || 'none',
+        candidate_root_dom_depth: rootDepth,
+        nearest_common_ancestor_category: rootCategory,
+        same_form: sameForm,
+        form_conflict: formConflict,
+        node_sets_overlap: nodeSetsOverlap,
+        canonical_heading_count: exactHeadings.length,
+        canonical_control_count: exactControls.length,
+        heading_tag: heading && String(heading.tagName || '').toLowerCase() || 'none',
+        heading_role: heading && String(heading.getAttribute('role') || '').toLowerCase() || 'none',
+        heading_type: heading && String(heading.getAttribute('type') || '').toLowerCase() || 'none',
+        control_tag: control && String(control.tagName || '').toLowerCase() || 'none',
+        control_role: control && String(control.getAttribute('role') || '').toLowerCase() || 'none',
+        control_type: control && String(control.getAttribute('type') || '').toLowerCase() || 'none',
     };
 }
 """
@@ -350,6 +403,7 @@ _EMAIL_OTP_POST_SUBMIT_REASON_CODES = frozenset(
         "email_otp_post_submit_warm_authenticated",
         "email_otp_post_submit_phone_confirmation",
         "email_otp_post_submit_phone_binding_required",
+        "email_otp_post_submit_phone_binding_ambiguous",
         "email_otp_post_submit_captcha",
         "email_otp_post_submit_slider",
         "email_otp_post_submit_unusual_login",
@@ -534,9 +588,13 @@ class _EmailCodeRequestState:
 @dataclass(frozen=True, slots=True)
 class _PhoneBindingSurfaceEvidence:
     surface_type: Literal["page", "frame"]
+    surface_identity_category: str
     url_category: str
     heading_count: int
     control_count: int
+    heading_tag: str
+    heading_role: str
+    heading_type: str
     heading_visible: bool
     heading_bounding_box_exists: bool
     control_tag: str
@@ -546,8 +604,24 @@ class _PhoneBindingSurfaceEvidence:
     control_enabled: bool
     control_bounding_box_exists: bool
     same_container: bool
+    candidate_root_tag: str
+    candidate_root_dom_depth: int
+    nearest_common_ancestor_category: str
+    same_form: bool
+    form_conflict: bool
+    node_sets_overlap: bool
+    canonical_heading_count: int
+    canonical_control_count: int
     account_header_hint_category: str
     detected: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _CanonicalPhoneBindingSurfaceSet:
+    surfaces: tuple[tuple[Literal["page", "frame"], Any, str], ...]
+    raw_surface_count: int
+    deduplicated_surface_count: int
+    canonicalization_category: str
 
 
 class User1688AuthBrowserBroker:
@@ -2821,6 +2895,60 @@ def _live_auth_page_surfaces(page: Any) -> tuple[tuple[Literal["page", "frame"],
     return tuple(surfaces)
 
 
+def _same_playwright_surface(left: Any, right: Any) -> bool:
+    if left is right:
+        return True
+    left_impl = getattr(left, "_impl_obj", None)
+    right_impl = getattr(right, "_impl_obj", None)
+    return left_impl is not None and left_impl is right_impl
+
+
+def _canonical_phone_binding_surfaces(page: Any) -> _CanonicalPhoneBindingSurfaceSet:
+    raw_surfaces = _live_auth_page_surfaces(page)
+    page_url_category = _post_otp_url_category(getattr(page, "url", ""))
+    trusted_url_categories = {
+        "alibaba_account_security",
+        "taobao_security",
+    }
+    try:
+        main_frame = getattr(page, "main_frame", None)
+    except Exception:
+        main_frame = None
+
+    canonical: list[tuple[Literal["page", "frame"], Any, str]] = []
+    deduplicated_count = 0
+    for surface_type, surface in raw_surfaces:
+        if (
+            surface_type == "frame"
+            and main_frame is not None
+            and _same_playwright_surface(surface, main_frame)
+            and page_url_category in trusted_url_categories
+            and _post_otp_url_category(getattr(surface, "url", ""))
+            == page_url_category
+        ):
+            # Playwright Page.locator() delegates to Page.main_frame.locator().
+            # Retain the Page as the one logical main-document surface. Exact
+            # heading/control multiplicity is still checked inside that document.
+            deduplicated_count += 1
+            continue
+        canonical.append(
+            (
+                surface_type,
+                surface,
+                "page_main_document" if surface_type == "page" else "child_frame",
+            )
+        )
+
+    return _CanonicalPhoneBindingSurfaceSet(
+        surfaces=tuple(canonical),
+        raw_surface_count=len(raw_surfaces),
+        deduplicated_surface_count=deduplicated_count,
+        canonicalization_category=(
+            "page_main_frame_same_document" if deduplicated_count else "none"
+        ),
+    )
+
+
 async def _resolve_email_otp_surface_target(
     primary_page: Any,
     *,
@@ -3780,11 +3908,13 @@ def _status_from_db_session(session: User1688AuthSessionView) -> AuthBrowserPubl
     if status == User1688AuthSessionStatus.FAILED.value:
         return "failed"
     if status == User1688AuthSessionStatus.WAITING_FOR_LOGIN.value:
-        if (
-            _safe_post_otp_reason_code(getattr(session, "last_error", None))
-            == "email_otp_post_submit_phone_binding_required"
-        ):
+        post_otp_reason = _safe_post_otp_reason_code(
+            getattr(session, "last_error", None)
+        )
+        if post_otp_reason == "email_otp_post_submit_phone_binding_required":
             return "phone_binding_required"
+        if post_otp_reason == "email_otp_post_submit_phone_binding_ambiguous":
+            return "security_verification_required"
         return "waiting"
     return "waiting"
 
@@ -3902,6 +4032,8 @@ def _post_otp_warm_evidence_category(reason: Any) -> str:
 def _post_otp_status_for_reason(reason_code: str) -> AuthBrowserPublicStatus:
     if reason_code == "email_otp_post_submit_phone_binding_required":
         return "phone_binding_required"
+    if reason_code == "email_otp_post_submit_phone_binding_ambiguous":
+        return "security_verification_required"
     if reason_code == "email_otp_post_submit_phone_confirmation":
         return "waiting_for_phone_confirm"
     if reason_code == "email_otp_post_submit_login_page":
@@ -3928,6 +4060,7 @@ async def _phone_binding_surface_evidence(
     surface_type: Literal["page", "frame"],
     surface: Any,
     *,
+    surface_identity_category: str,
     compact_body: str,
 ) -> _PhoneBindingSurfaceEvidence:
     heading_candidates, _, _ = await _locator_candidates_including_hidden(
@@ -3986,7 +4119,7 @@ async def _phone_binding_surface_evidence(
         if not input_type
         else "other"
     )
-    same_container = False
+    structural_evidence: dict[str, Any] = {}
     heading_handle = await _locator_element_handle(heading) if heading is not None else None
     try:
         if control is not None and heading_handle is not None:
@@ -3998,12 +4131,57 @@ async def _phone_binding_surface_evidence(
                         heading_handle,
                     )
                     if isinstance(result, dict):
-                        same_container = bool(result.get("same_container"))
+                        structural_evidence = result
                 except Exception:
-                    same_container = False
+                    structural_evidence = {}
     finally:
         await _dispose_locator_handle(heading_handle)
 
+    same_container = bool(structural_evidence.get("same_container"))
+    candidate_root_tag = str(
+        structural_evidence.get("candidate_root_tag") or "none"
+    ).casefold()
+    candidate_root_dom_depth = max(
+        0,
+        int(structural_evidence.get("candidate_root_dom_depth") or 0),
+    )
+    nearest_common_ancestor_category = str(
+        structural_evidence.get("nearest_common_ancestor_category") or "none"
+    )
+    same_form = bool(structural_evidence.get("same_form"))
+    form_conflict = bool(structural_evidence.get("form_conflict"))
+    node_sets_overlap = bool(structural_evidence.get("node_sets_overlap"))
+    canonical_heading_count = max(
+        0,
+        int(
+            structural_evidence.get("canonical_heading_count")
+            if structural_evidence
+            else len(exact_headings)
+        ),
+    )
+    canonical_control_count = max(
+        0,
+        int(
+            structural_evidence.get("canonical_control_count")
+            if structural_evidence
+            else len(exact_controls)
+        ),
+    )
+    heading_tag = (
+        str(structural_evidence.get("heading_tag") or "none").casefold()
+        if heading is not None
+        else "none"
+    )
+    heading_role = (
+        str(structural_evidence.get("heading_role") or "none").casefold()
+        if heading is not None
+        else "none"
+    )
+    heading_type = (
+        str(structural_evidence.get("heading_type") or "none").casefold()
+        if heading is not None
+        else "none"
+    )
     url_category = _post_otp_url_category(getattr(surface, "url", ""))
     trusted_account_security_page = url_category in {
         "alibaba_account_security",
@@ -4027,9 +4205,13 @@ async def _phone_binding_surface_evidence(
     )
     return _PhoneBindingSurfaceEvidence(
         surface_type=surface_type,
+        surface_identity_category=surface_identity_category,
         url_category=url_category,
         heading_count=len(exact_headings),
         control_count=len(exact_controls),
+        heading_tag=heading_tag,
+        heading_role=heading_role,
+        heading_type=heading_type,
         heading_visible=heading_visible,
         heading_bounding_box_exists=heading_bounding_box_exists,
         control_tag=control_tag,
@@ -4039,6 +4221,14 @@ async def _phone_binding_surface_evidence(
         control_enabled=control_enabled,
         control_bounding_box_exists=control_bounding_box_exists,
         same_container=same_container,
+        candidate_root_tag=candidate_root_tag,
+        candidate_root_dom_depth=candidate_root_dom_depth,
+        nearest_common_ancestor_category=nearest_common_ancestor_category,
+        same_form=same_form,
+        form_conflict=form_conflict,
+        node_sets_overlap=node_sets_overlap,
+        canonical_heading_count=canonical_heading_count,
+        canonical_control_count=canonical_control_count,
         account_header_hint_category=account_header_hint_category,
         detected=detected,
     )
@@ -4046,11 +4236,28 @@ async def _phone_binding_surface_evidence(
 
 def _phone_binding_diagnostics(
     evidence_items: list[_PhoneBindingSurfaceEvidence],
+    *,
+    raw_surface_count: int,
+    canonical_surface_count: int,
+    deduplicated_surface_count: int,
+    canonicalization_categories: set[str],
 ) -> dict[str, Any]:
     detected_count = sum(1 for evidence in evidence_items if evidence.detected)
     diagnostics: dict[str, Any] = {
         "phone_binding_candidate_surface_count": len(evidence_items),
         "phone_binding_detected_surface_count": detected_count,
+        "phone_binding_raw_surface_count": max(0, int(raw_surface_count)),
+        "phone_binding_canonical_surface_count": max(
+            0, int(canonical_surface_count)
+        ),
+        "phone_binding_deduplicated_surface_count": max(
+            0, int(deduplicated_surface_count)
+        ),
+        "phone_binding_surface_canonicalization": (
+            "page_main_frame_same_document"
+            if "page_main_frame_same_document" in canonicalization_categories
+            else "none"
+        ),
     }
     if len(evidence_items) != 1:
         diagnostics["phone_binding_surface_type"] = (
@@ -4061,8 +4268,14 @@ def _phone_binding_diagnostics(
     diagnostics.update(
         {
             "phone_binding_surface_type": evidence.surface_type,
+            "phone_binding_surface_identity_category": (
+                evidence.surface_identity_category
+            ),
             "phone_binding_heading_count": evidence.heading_count,
             "phone_binding_control_count": evidence.control_count,
+            "phone_binding_heading_tag": evidence.heading_tag,
+            "phone_binding_heading_role": evidence.heading_role,
+            "phone_binding_heading_type": evidence.heading_type,
             "phone_binding_heading_visible": evidence.heading_visible,
             "phone_binding_heading_bounding_box_exists": (
                 evidence.heading_bounding_box_exists
@@ -4076,6 +4289,22 @@ def _phone_binding_diagnostics(
                 evidence.control_bounding_box_exists
             ),
             "phone_binding_same_container": evidence.same_container,
+            "phone_binding_candidate_root_tag": evidence.candidate_root_tag,
+            "phone_binding_candidate_root_dom_depth": (
+                evidence.candidate_root_dom_depth
+            ),
+            "phone_binding_nearest_common_ancestor_category": (
+                evidence.nearest_common_ancestor_category
+            ),
+            "phone_binding_same_form": evidence.same_form,
+            "phone_binding_form_conflict": evidence.form_conflict,
+            "phone_binding_node_sets_overlap": evidence.node_sets_overlap,
+            "phone_binding_canonical_heading_count": (
+                evidence.canonical_heading_count
+            ),
+            "phone_binding_canonical_control_count": (
+                evidence.canonical_control_count
+            ),
             "phone_binding_account_header_hint_category": (
                 evidence.account_header_hint_category
             ),
@@ -4091,16 +4320,37 @@ async def _classify_email_otp_post_submit_state(
 ) -> tuple[str, str | None, dict[str, Any]]:
     phone_binding_evidence: list[_PhoneBindingSurfaceEvidence] = []
     recognized_challenges: list[tuple[str, str]] = []
+    phone_binding_raw_surface_count = 0
+    phone_binding_canonical_surface_count = 0
+    phone_binding_deduplicated_surface_count = 0
+    phone_binding_canonicalization_categories: set[str] = set()
     for page in _live_auth_context_pages(primary_page):
-        for surface_type, surface in _live_auth_page_surfaces(page):
+        canonical_surfaces = _canonical_phone_binding_surfaces(page)
+        phone_binding_raw_surface_count += canonical_surfaces.raw_surface_count
+        phone_binding_canonical_surface_count += len(canonical_surfaces.surfaces)
+        phone_binding_deduplicated_surface_count += (
+            canonical_surfaces.deduplicated_surface_count
+        )
+        phone_binding_canonicalization_categories.add(
+            canonical_surfaces.canonicalization_category
+        )
+        for (
+            surface_type,
+            surface,
+            surface_identity_category,
+        ) in canonical_surfaces.surfaces:
             compact_body = re.sub(r"\s+", "", await _safe_body_text(surface)).casefold()
             phone_evidence = await _phone_binding_surface_evidence(
                 surface_type,
                 surface,
+                surface_identity_category=surface_identity_category,
                 compact_body=compact_body,
             )
             if phone_evidence.heading_count or phone_evidence.control_count:
                 phone_binding_evidence.append(phone_evidence)
+
+        for surface_type, surface in _live_auth_page_surfaces(page):
+            compact_body = re.sub(r"\s+", "", await _safe_body_text(surface)).casefold()
             captcha_evidence = await _captcha_evidence(surface)
             if any("slider_" in marker for marker in captcha_evidence):
                 recognized_challenges.append(("slider", "email_otp_post_submit_slider"))
@@ -4126,7 +4376,13 @@ async def _classify_email_otp_post_submit_state(
                     ("phone_confirmation", "email_otp_post_submit_phone_confirmation")
                 )
 
-    phone_diagnostics = _phone_binding_diagnostics(phone_binding_evidence)
+    phone_diagnostics = _phone_binding_diagnostics(
+        phone_binding_evidence,
+        raw_surface_count=phone_binding_raw_surface_count,
+        canonical_surface_count=phone_binding_canonical_surface_count,
+        deduplicated_surface_count=phone_binding_deduplicated_surface_count,
+        canonicalization_categories=phone_binding_canonicalization_categories,
+    )
     detected_phone_surfaces = tuple(
         evidence for evidence in phone_binding_evidence if evidence.detected
     )
@@ -4143,7 +4399,7 @@ async def _classify_email_otp_post_submit_state(
             )
         return (
             "phone_binding_ambiguous",
-            "email_otp_post_submit_unknown_state",
+            "email_otp_post_submit_phone_binding_ambiguous",
             phone_diagnostics,
         )
     if recognized_challenges:
@@ -4178,10 +4434,11 @@ async def _retained_phone_binding_reason_override(
     primary_page: Any,
     inspection: _AuthPageInspection,
 ) -> str | None:
-    if (
-        runtime.post_otp_reason_code
-        != "email_otp_post_submit_phone_binding_required"
-    ):
+    retained_reason = runtime.post_otp_reason_code
+    if retained_reason not in {
+        "email_otp_post_submit_phone_binding_required",
+        "email_otp_post_submit_phone_binding_ambiguous",
+    }:
         return None
     _, recognized_reason, _ = await _classify_email_otp_post_submit_state(
         primary_page,
@@ -4197,7 +4454,7 @@ async def _retained_phone_binding_reason_override(
         "authenticated_navigation_hint_only",
         "authenticated_state_not_found",
     }:
-        return "email_otp_post_submit_phone_binding_required"
+        return retained_reason
     return None
 
 

@@ -37,6 +37,11 @@ _PHONE_BINDING_REQUIRED_MESSAGE = (
     "Alibaba requires you to bind a mobile phone before login can finish. "
     "Complete this manually in the open browser, then click Check login now."
 )
+_PHONE_BINDING_AMBIGUOUS_MESSAGE = (
+    "Alibaba requires manual security verification, but the phone-binding page "
+    "structure could not be identified safely. Continue only in the open browser; "
+    "no automatic action was taken."
+)
 _EMAIL_OTP_ACTION_HEADER = "x-1688-auth-action"
 _EMAIL_OTP_ACTION_HEADER_VALUE = "email-otp"
 _EMAIL_OTP_PATTERN = re.compile(r"[0-9]{6}")
@@ -774,6 +779,9 @@ def _public_status_message(
         ),
         "email_otp_post_submit_phone_binding_required": (
             _PHONE_BINDING_REQUIRED_MESSAGE
+        ),
+        "email_otp_post_submit_phone_binding_ambiguous": (
+            _PHONE_BINDING_AMBIGUOUS_MESSAGE
         ),
         "email_otp_post_submit_captcha": (
             "Additional Taobao CAPTCHA verification is required in the same browser session."
