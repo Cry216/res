@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from os import getenv
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qsl, urljoin, urlparse
 
 from app.browser.browser_session import (
     BrowserContextShutdownResult,
@@ -79,6 +79,16 @@ _CONNECTED_TEXT_MARKERS = (
     "\u9000\u51fa\u767b\u5f55",
     "\u6d88\u606f\u4e2d\u5fc3",
     "\u4e70\u5bb6\u4e2d\u5fc3",
+)
+_BUYER_WORKSPACE_TITLE_MARKER = "\u4e70\u5bb6\u5de5\u4f5c\u53f0"
+_BUYER_WORKSPACE_ADDITIONAL_MARKERS = (
+    ("authenticated_account_control", "\u9000\u51fa\u767b\u5f55"),
+    ("authenticated_top_navigation", "\u6211\u76841688"),
+    ("buyer_order_dashboard", "\u6211\u7684\u8ba2\u5355"),
+    ("buyer_order_dashboard", "\u8ba2\u5355\u7ba1\u7406"),
+    ("buyer_order_dashboard", "\u5df2\u4e70\u5230\u7684\u8d27\u54c1"),
+    ("buyer_navigation", "\u4e70\u5bb6\u4e2d\u5fc3"),
+    ("buyer_navigation", "\u6d88\u606f\u4e2d\u5fc3"),
 )
 _CHAT_TEXT_MARKERS = (
     "\u65fa\u65fa",
@@ -441,6 +451,17 @@ _SIX_DIGIT_VALUE_PATTERN = re.compile(r"(?<!\d)\d{6}(?!\d)")
 _SECRET_ASSIGNMENT_PATTERN = re.compile(
     r"(?i)\b(token|otp|code|cookie|session|auth)\b\s*[:=]\s*[^\s,;]+"
 )
+_HTTP_URL_PATTERN = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+_SENSITIVE_URL_KEY_PARTS = (
+    "token",
+    "ticket",
+    "code",
+    "auth",
+    "session",
+    "secret",
+    "havana",
+    "htoken",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -456,6 +477,12 @@ class AuthPageDetection:
     challenge_evidence: tuple[str, ...] = ()
     page_title: str | None = None
     masked_email: str | None = None
+    positive_evidence: tuple[str, ...] = ()
+    url_host_category: str = "unknown"
+    url_path_category: str = "unknown"
+    url_query_present: bool = False
+    url_security_token_redacted: bool = False
+    title_category: str = "none"
 
 
 @dataclass(frozen=True, slots=True)
@@ -562,8 +589,11 @@ class _AuthPageInspection:
 @dataclass(frozen=True, slots=True)
 class _AuthSurfaceClassification:
     surface_type: Literal["page", "frame"]
-    current_url: str
-    page_title: str | None
+    host_category: str
+    path_category: str
+    title_category: str
+    query_present: bool
+    security_token_redacted: bool
     classification: AuthBrowserPublicStatus
     decision: str
     matched_markers: tuple[str, ...] = ()
@@ -2359,9 +2389,16 @@ class User1688AuthBrowserBroker:
             _log_auth_event(
                 "warm_authentication_evidence_accepted",
                 runtime=runtime,
-                current_url=detection.current_url,
+                host_category=detection.url_host_category,
+                path_category=detection.url_path_category,
+                title_category=detection.title_category,
+                query_present=detection.url_query_present,
+                security_token_redacted=detection.url_security_token_redacted,
                 reason=detection.reason,
-                strong_positive_markers=(detection.reason,),
+                selected_evidence_strategy=detection.reason,
+                strong_positive_markers=(
+                    detection.positive_evidence or (detection.reason,)
+                ),
                 negative_markers=(),
                 cold_verification_requested=True,
             )
@@ -2374,8 +2411,13 @@ class User1688AuthBrowserBroker:
             _log_auth_event(
                 "warm_authentication_evidence_rejected",
                 runtime=runtime,
-                current_url=detection.current_url,
+                host_category=detection.url_host_category,
+                path_category=detection.url_path_category,
+                title_category=detection.title_category,
+                query_present=detection.url_query_present,
+                security_token_redacted=detection.url_security_token_redacted,
                 reason=detection.reason,
+                selected_evidence_strategy=detection.reason,
                 security_challenge_detected=detection.security_challenge_detected,
                 email_challenge_detected=detection.email_challenge_detected,
                 challenge_evidence=detection.challenge_evidence,
@@ -2562,17 +2604,22 @@ async def inspect_1688_auth_page(
     *,
     auth_flow_started: bool = False,
     qr_scanned_seen: bool = False,
+    surface_type: Literal["page", "frame"] = "page",
 ) -> AuthPageDetection:
     raw_current_url = str(getattr(page, "url", "") or "")
     parsed = urlparse(raw_current_url)
     current_url = _sanitize_auth_url(raw_current_url)
+    url_metadata = _safe_auth_url_metadata(raw_current_url)
+    scheme = (parsed.scheme or "").casefold()
     host = (parsed.hostname or "").casefold()
     path = (parsed.path or "").casefold()
     body_text = await _safe_body_text(page)
     compact_body = re.sub(r"\s+", "", body_text).casefold()
     page_title = await _safe_page_title(page)
     compact_title = re.sub(r"\s+", "", page_title or "").casefold()
+    title_category = _safe_title_category(page_title)
     security_dom_evidence, email_dom_evidence = await _challenge_dom_evidence(page)
+    captcha_evidence = await _captcha_evidence(page)
     security_text_evidence = tuple(
         f"text_{key}"
         for key, marker in _SECURITY_CHALLENGE_TEXT_MARKERS
@@ -2607,6 +2654,44 @@ async def inspect_1688_auth_page(
         security_url_evidence = (*security_url_evidence, "url_login_unusual")
     if host in {"passport.taobao.com", "aq.taobao.com", "sec.taobao.com"}:
         security_url_evidence = (*security_url_evidence, "url_security_host")
+    account_selection_evidence = tuple(
+        "text_account_selection"
+        for marker in _POST_OTP_ACCOUNT_SELECTION_MARKERS
+        if marker in compact_body
+    )[:1]
+    consent_evidence = tuple(
+        "text_consent"
+        for marker in _POST_OTP_CONSENT_MARKERS
+        if marker in compact_body
+    )[:1]
+    sms_challenge_evidence = tuple(
+        "text_sms_verification"
+        for marker in _POST_OTP_SMS_CHALLENGE_MARKERS
+        if marker in compact_body
+    )[:1]
+    phone_binding_detected = False
+    phone_binding_evidence: tuple[str, ...] = ()
+    if _PHONE_BINDING_LABEL in compact_body:
+        binding_surface = await _phone_binding_surface_evidence(
+            surface_type,
+            page,
+            surface_identity_category=(
+                "page_main_document"
+                if surface_type == "page"
+                else "descendant_frame"
+            ),
+            compact_body=compact_body,
+        )
+        page_root_rejections = _phone_binding_page_root_rejection_categories(
+            [binding_surface],
+            canonical_surface_count=1,
+            competing_challenge_categories=(),
+        )
+        phone_binding_detected = bool(
+            binding_surface.detected or not page_root_rejections
+        )
+        if phone_binding_detected:
+            phone_binding_evidence = ("structural_phone_binding",)
     email_text_keys = set(email_text_evidence)
     email_text_detected = (
         "text_email_verification" in email_text_keys
@@ -2625,12 +2710,19 @@ async def inspect_1688_auth_page(
         if email_challenge_detected
         else None
     )
-    security_challenge_detected = bool(
+    competing_security_challenge_detected = bool(
         strong_unusual_login_url
         or email_challenge_detected
+        or captcha_evidence
+        or account_selection_evidence
+        or consent_evidence
+        or sms_challenge_evidence
         or security_text_evidence
         or security_title_evidence
         or (security_url_evidence and (security_dom_evidence or email_dom_evidence))
+    )
+    security_challenge_detected = bool(
+        phone_binding_detected or competing_security_challenge_detected
     )
     challenge_evidence = tuple(
         dict.fromkeys(
@@ -2642,6 +2734,11 @@ async def inspect_1688_auth_page(
                 *security_url_evidence,
                 *security_dom_evidence,
                 *email_dom_evidence,
+                *captcha_evidence,
+                *account_selection_evidence,
+                *consent_evidence,
+                *sms_challenge_evidence,
+                *phone_binding_evidence,
             )
         )
     )
@@ -2660,27 +2757,58 @@ async def inspect_1688_auth_page(
     )
     qr_expired = any(marker in compact_body for marker in _QR_EXPIRED_MARKERS)
 
-    if security_challenge_detected:
+    def detection(
+        status: AuthBrowserPublicStatus,
+        *,
+        qr_scanned_value: bool = False,
+        phone_confirmation_pending_value: bool = False,
+        reason: str,
+        qr_state_text_value: str | None = None,
+        positive_evidence: tuple[str, ...] = (),
+        security_challenge_detected_value: bool = False,
+        email_challenge_detected_value: bool = False,
+        challenge_evidence_value: tuple[str, ...] = (),
+        masked_email_value: str | None = None,
+    ) -> AuthPageDetection:
         return AuthPageDetection(
-            status=(
-                "email_verification_required"
-                if email_challenge_detected
-                else "security_verification_required"
-            ),
+            status=status,
             current_url=current_url,
-            qr_scanned=bool(qr_scanned_seen or qr_scanned),
-            phone_confirmation_pending=False,
-            reason=(
-                "email_verification_required"
-                if email_challenge_detected
-                else "security_verification_required"
-            ),
-            qr_state_text=qr_state_text,
-            security_challenge_detected=True,
-            email_challenge_detected=email_challenge_detected,
-            challenge_evidence=challenge_evidence,
+            qr_scanned=qr_scanned_value,
+            phone_confirmation_pending=phone_confirmation_pending_value,
+            reason=reason,
+            qr_state_text=qr_state_text_value,
+            security_challenge_detected=security_challenge_detected_value,
+            email_challenge_detected=email_challenge_detected_value,
+            challenge_evidence=challenge_evidence_value,
             page_title=page_title,
-            masked_email=masked_email,
+            masked_email=masked_email_value,
+            positive_evidence=positive_evidence,
+            url_host_category=url_metadata["host_category"],
+            url_path_category=url_metadata["path_category"],
+            url_query_present=url_metadata["query_present"],
+            url_security_token_redacted=url_metadata["security_token_redacted"],
+            title_category=title_category,
+        )
+
+    if security_challenge_detected:
+        challenge_status: AuthBrowserPublicStatus = (
+            "email_verification_required"
+            if email_challenge_detected
+            else "phone_binding_required"
+            if phone_binding_detected and not competing_security_challenge_detected
+            else "security_verification_required"
+        )
+        return detection(
+            status=(
+                challenge_status
+            ),
+            qr_scanned_value=bool(qr_scanned_seen or qr_scanned),
+            reason=challenge_status,
+            qr_state_text_value=qr_state_text,
+            security_challenge_detected_value=True,
+            email_challenge_detected_value=email_challenge_detected,
+            challenge_evidence_value=challenge_evidence,
+            masked_email_value=masked_email,
         )
 
     cookies = await _safe_cookies(page)
@@ -2701,53 +2829,98 @@ async def inspect_1688_auth_page(
         or "ocms-fusion-components-1688" in path
     )
     is_1688_page = host == "1688.com" or host.endswith(".1688.com")
+    workspace_heading_or_title_evidence = tuple(
+        marker
+        for marker, matched in (
+            ("buyer_workspace_title", _is_buyer_workspace_title(page_title)),
+            (
+                "buyer_workspace_heading",
+                _BUYER_WORKSPACE_TITLE_MARKER in compact_body,
+            ),
+        )
+        if matched
+    )
+    workspace_additional_evidence = tuple(
+        dict.fromkeys(
+            category
+            for category, marker in _BUYER_WORKSPACE_ADDITIONAL_MARKERS
+            if marker in compact_body
+        )
+    )
+    buyer_workspace_evidence = (
+        *workspace_heading_or_title_evidence,
+        *workspace_additional_evidence,
+    )
+    strict_buyer_workspace_authenticated = bool(
+        scheme == "https"
+        and host == "work.1688.com"
+        and workspace_heading_or_title_evidence
+        and workspace_additional_evidence
+    )
 
     if qr_expired:
-        return AuthPageDetection(
+        return detection(
             "waiting_for_scan",
-            current_url,
-            False,
-            False,
-            "qr_expired",
-            qr_state_text,
+            reason="qr_expired",
+            qr_state_text_value=qr_state_text,
         )
     if qr_scanned:
-        return AuthPageDetection(
+        return detection(
             "waiting_for_phone_confirm",
-            current_url,
-            True,
-            phone_confirmation_pending,
-            "qr_scanned_waiting_phone_confirmation",
-            qr_state_text,
+            qr_scanned_value=True,
+            phone_confirmation_pending_value=phone_confirmation_pending,
+            reason="qr_scanned_waiting_phone_confirmation",
+            qr_state_text_value=qr_state_text,
         )
     if login_required_ui_visible:
-        return AuthPageDetection(
-            "login_required", current_url, qr_scanned, False, "login_required_ui_visible"
+        return detection(
+            "login_required",
+            qr_scanned_value=qr_scanned,
+            reason="login_required_ui_visible",
         )
     if login_ui_visible or is_login_host:
-        return AuthPageDetection("waiting_for_scan", current_url, False, False, "login_form_visible")
+        return detection("waiting_for_scan", reason="login_form_visible")
+    if strict_buyer_workspace_authenticated:
+        return detection(
+            "connected",
+            qr_scanned_value=qr_scanned,
+            reason="work_1688_buyer_workspace_authenticated",
+            positive_evidence=buyer_workspace_evidence,
+        )
     if is_1688_page:
         if looks_like_chat:
-            return AuthPageDetection(
-                "connected", current_url, qr_scanned, False, "authenticated_page_found"
+            return detection(
+                "connected",
+                qr_scanned_value=qr_scanned,
+                reason="authenticated_page_found",
+                positive_evidence=("authenticated_chat_surface",),
             )
-        if has_logout_text or (host == "work.1688.com" and has_account_center_text):
-            return AuthPageDetection(
-                "connected", current_url, qr_scanned, False, "authenticated_navigation_found"
+        if has_logout_text:
+            return detection(
+                "connected",
+                qr_scanned_value=qr_scanned,
+                reason="authenticated_navigation_found",
+                positive_evidence=("authenticated_logout_control",),
             )
     if has_auth_success_text:
-        return AuthPageDetection(
-            "login_required", current_url, qr_scanned, False, "auth_success_hint_only"
+        return detection(
+            "login_required",
+            qr_scanned_value=qr_scanned,
+            reason="auth_success_hint_only",
         )
     if has_connected_cookie_hint:
-        return AuthPageDetection(
-            "login_required", current_url, qr_scanned, False, "authenticated_cookie_hint_only"
+        return detection(
+            "login_required",
+            qr_scanned_value=qr_scanned,
+            reason="authenticated_cookie_hint_only",
         )
     if has_account_center_text:
-        return AuthPageDetection(
-            "login_required", current_url, qr_scanned, False, "authenticated_navigation_hint_only"
+        return detection(
+            "login_required",
+            qr_scanned_value=qr_scanned,
+            reason="authenticated_navigation_hint_only",
         )
-    return AuthPageDetection("login_required", current_url, False, False, "authenticated_state_not_found")
+    return detection("login_required", reason="authenticated_state_not_found")
 
 
 async def detect_1688_qr_expired(page: Any) -> bool:
@@ -2815,7 +2988,8 @@ async def _inspect_auth_context_pages_once(
     best_negative: tuple[Any, AuthPageDetection] | None = None
     best_negative_priority = 0
     priorities = {
-        "email_verification_required": 7,
+        "email_verification_required": 8,
+        "phone_binding_required": 7,
         "security_verification_required": 6,
         "connected": 5,
         "waiting_for_phone_confirm": 4,
@@ -2823,7 +2997,8 @@ async def _inspect_auth_context_pages_once(
         "login_required": 2,
     }
     negative_priorities = {
-        "email_verification_required": 7,
+        "email_verification_required": 8,
+        "phone_binding_required": 7,
         "security_verification_required": 6,
         "qr_expired": 4,
         "qr_scanned_waiting_phone_confirmation": 3,
@@ -2839,23 +3014,36 @@ async def _inspect_auth_context_pages_once(
                 surface,
                 auth_flow_started=auth_flow_started,
                 qr_scanned_seen=qr_scanned_seen,
+                surface_type=surface_type,
             )
             surface_classifications.append(
                 _AuthSurfaceClassification(
                     surface_type=surface_type,
-                    current_url=detection.current_url,
-                    page_title=detection.page_title,
+                    host_category=detection.url_host_category,
+                    path_category=detection.url_path_category,
+                    title_category=detection.title_category,
+                    query_present=detection.url_query_present,
+                    security_token_redacted=detection.url_security_token_redacted,
                     classification=detection.status,
                     decision=detection.reason,
-                    matched_markers=detection.challenge_evidence,
+                    matched_markers=(
+                        detection.challenge_evidence
+                        if detection.security_challenge_detected
+                        else detection.positive_evidence
+                    ),
                 )
             )
             if (
                 surface_type == "frame"
                 and detection.status not in _SECURITY_CHALLENGE_STATUSES
+                and detection.reason != "work_1688_buyer_workspace_authenticated"
             ):
                 continue
-            negative_priority = negative_priorities.get(detection.reason, 0)
+            negative_priority = (
+                negative_priorities.get(detection.reason, 0)
+                if _auth_negative_surface_is_relevant(detection)
+                else 0
+            )
             if negative_priority > best_negative_priority:
                 best_negative = (page, detection)
                 best_negative_priority = negative_priority
@@ -4830,11 +5018,29 @@ async def _log_auth_inspection(
     **fields: Any,
 ) -> None:
     detection = inspection.detection
+    url_metadata = _safe_auth_url_metadata(detection.current_url)
+    page_title = detection.page_title or await _safe_page_title(inspection.page)
     _log_auth_event(
         event,
         runtime=runtime,
-        current_url=detection.current_url,
-        page_title=detection.page_title or await _safe_page_title(inspection.page),
+        host_category=(
+            detection.url_host_category
+            if detection.url_host_category != "unknown"
+            else url_metadata["host_category"]
+        ),
+        path_category=(
+            detection.url_path_category
+            if detection.url_path_category != "unknown"
+            else url_metadata["path_category"]
+        ),
+        title_category=(
+            detection.title_category
+            if detection.title_category != "none"
+            else _safe_title_category(page_title)
+        ),
+        query_present=detection.url_query_present,
+        security_token_redacted=detection.url_security_token_redacted,
+        selected_evidence_strategy=detection.reason,
         detected_auth_state=detection.status,
         detected_qr_state=detection.qr_state_text,
         phone_confirmation_markers_found=(
@@ -4843,7 +5049,9 @@ async def _log_auth_inspection(
             else ()
         ),
         strong_positive_markers=(
-            (detection.reason,) if detection.status == "connected" else ()
+            detection.positive_evidence or (detection.reason,)
+            if detection.status == "connected"
+            else ()
         ),
         negative_markers=(
             () if detection.status == "connected" else (detection.reason,)
@@ -4863,8 +5071,11 @@ async def _log_auth_inspection(
         surface_classifications=tuple(
             {
                 "surface_type": surface.surface_type,
-                "current_url": surface.current_url,
-                "page_title": surface.page_title,
+                "host_category": surface.host_category,
+                "path_category": surface.path_category,
+                "title_category": surface.title_category,
+                "query_present": surface.query_present,
+                "security_token_redacted": surface.security_token_redacted,
                 "classification": surface.classification,
                 "decision": surface.decision,
                 "matched_markers": surface.matched_markers,
@@ -5031,10 +5242,135 @@ def _extract_visible_masked_email(value: Any) -> str | None:
 
 def _mask_sensitive_text(value: Any) -> str:
     text = str(value or "")
+    text = _HTTP_URL_PATTERN.sub(
+        lambda match: _inline_safe_url_label(match.group(0)),
+        text,
+    )
     text = _MASKED_EMAIL_PATTERN.sub("[email-redacted]", text)
     text = _EMAIL_VALUE_PATTERN.sub("[email-redacted]", text)
     text = _SIX_DIGIT_VALUE_PATTERN.sub("[otp-redacted]", text)
     return _SECRET_ASSIGNMENT_PATTERN.sub(lambda match: f"{match.group(1)}=[redacted]", text)
+
+
+def _safe_auth_url_metadata(value: Any) -> dict[str, Any]:
+    parsed = urlparse(str(value or "").strip())
+    host = (parsed.hostname or "").casefold()
+    path = (parsed.path or "").casefold()
+    if not host:
+        host_category = "about_blank" if parsed.scheme == "about" else "blank_or_relative"
+    elif host == "work.1688.com":
+        host_category = "work_1688"
+    elif host == "login.1688.com":
+        host_category = "login_1688"
+    elif host == "air.1688.com":
+        host_category = "air_1688"
+    elif "1688plus" in host or host.startswith(("plus.", "vip.")):
+        host_category = "1688_plus"
+    elif "mindx" in host:
+        host_category = "mindx"
+    elif host == "1688.com" or host.endswith(".1688.com"):
+        host_category = "other_1688"
+    elif host == "login.taobao.com":
+        host_category = "login_taobao"
+    elif host in {"passport.taobao.com", "aq.taobao.com", "sec.taobao.com"}:
+        host_category = "taobao_security"
+    elif host == "taobao.com" or host.endswith(".taobao.com"):
+        host_category = "other_taobao"
+    elif host in {
+        "account.alibaba.com",
+        "accounts.alibaba.com",
+        "passport.alibaba.com",
+        "login.alibaba.com",
+    }:
+        host_category = "alibaba_security"
+    elif any(marker in host for marker in ("analytics", "mmstat", "log.", "track.")):
+        host_category = "analytics"
+    else:
+        host_category = "external_or_unknown"
+
+    if host_category == "work_1688":
+        path_category = "buyer_workspace"
+    elif host_category in {"login_1688", "login_taobao"}:
+        path_category = (
+            "unusual_login"
+            if path.rstrip("/") == "/member/login_unusual.htm"
+            else "login"
+        )
+    elif host_category == "air_1688":
+        path_category = "authenticated_chat"
+    elif host_category in {"taobao_security", "alibaba_security"}:
+        path_category = "security_verification"
+    elif host_category == "about_blank":
+        path_category = "blank"
+    elif host_category in {"1688_plus", "mindx", "analytics"}:
+        path_category = "helper_or_secondary"
+    elif not path or path == "/":
+        path_category = "root"
+    else:
+        path_category = "other"
+
+    query_keys = {
+        key.casefold()
+        for key, _ in parse_qsl(parsed.query, keep_blank_values=True)
+    }
+    security_token_redacted = bool(
+        parsed.fragment
+        or any(
+            sensitive_part in key
+            for key in query_keys
+            for sensitive_part in _SENSITIVE_URL_KEY_PARTS
+        )
+    )
+    return {
+        "host_category": host_category,
+        "path_category": path_category,
+        "query_present": bool(parsed.query),
+        "security_token_redacted": security_token_redacted,
+    }
+
+
+def _inline_safe_url_label(value: Any) -> str:
+    metadata = _safe_auth_url_metadata(value)
+    return (
+        "[url-redacted:"
+        f"{metadata['host_category']}:{metadata['path_category']}:"
+        f"query={'yes' if metadata['query_present'] else 'no'}]"
+    )
+
+
+def _safe_title_category(value: Any) -> str:
+    text = str(value or "").strip()
+    compact = re.sub(r"\s+", "", text).casefold()
+    if not compact:
+        return "none"
+    if compact == "loading_url_redacted":
+        return "loading_url"
+    if compact == "url_title_redacted":
+        return "url_title"
+    if _is_buyer_workspace_title(text):
+        return "buyer_workspace"
+    category = _post_otp_title_category(text)
+    if category != "other":
+        return category
+    return "1688_generic" if "1688" in compact else "other"
+
+
+def _is_buyer_workspace_title(value: Any) -> bool:
+    normalized = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    normalized = re.sub(r"[\s\-_\u2013\u2014|:\uff1a]+", "", normalized)
+    return normalized == f"1688{_BUYER_WORKSPACE_TITLE_MARKER}"
+
+
+def _auth_negative_surface_is_relevant(detection: AuthPageDetection) -> bool:
+    if detection.status in _SECURITY_CHALLENGE_STATUSES:
+        return True
+    return detection.url_host_category in {
+        "work_1688",
+        "login_1688",
+        "login_taobao",
+        "taobao_security",
+        "alibaba_security",
+    }
 
 
 def _sanitize_auth_url(value: Any) -> str:
@@ -5103,6 +5439,22 @@ def _safe_log_value(key: str, value: Any) -> Any:
     if isinstance(value, dict):
         return {str(item_key): _safe_log_value(str(item_key), item) for item_key, item in value.items()}
     if isinstance(value, str):
+        if (
+            safe_key in {"url", "current_url", "page_url", "surface_url", "href"}
+            or (
+                safe_key.endswith("_url")
+                and not safe_key.endswith("_url_category")
+            )
+        ):
+            return _safe_auth_url_metadata(value)
+        if (
+            safe_key in {"title", "page_title", "surface_title"}
+            or (
+                safe_key.endswith("_title")
+                and not safe_key.endswith("_title_category")
+            )
+        ):
+            return _safe_title_category(value)
         return (
             _sanitize_auth_url(value)
             if key.casefold().endswith(("url", "urls"))
@@ -5116,10 +5468,17 @@ async def _safe_page_title(page: Any) -> str | None:
     if not callable(title_method):
         return None
     try:
+        raw_title = str(await title_method() or "")
+        if _HTTP_URL_PATTERN.search(raw_title):
+            return (
+                "loading_url_redacted"
+                if raw_title.lstrip().casefold().startswith("loading")
+                else "url_title_redacted"
+            )
         title = re.sub(
             r"\s+",
             " ",
-            _mask_sensitive_text(await title_method() or ""),
+            _mask_sensitive_text(raw_title),
         ).strip()
     except Exception:
         return None

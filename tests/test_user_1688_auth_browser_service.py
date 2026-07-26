@@ -418,6 +418,28 @@ class FakeAuthContext:
         return self.pages[0]
 
 
+def _buyer_workspace_page(
+    *,
+    body_text: str | None = None,
+    title_text: str = "1688-\u4e70\u5bb6\u5de5\u4f5c\u53f0",
+    url: str = "https://work.1688.com/home",
+    cookies=None,
+    frames=(),
+) -> FakeAuthPage:
+    page = FakeAuthPage(
+        body_text=body_text
+        or (
+            "\u4e70\u5bb6\u5de5\u4f5c\u53f0 "
+            "\u6211\u76841688 \u6211\u7684\u8ba2\u5355"
+        ),
+        title_text=title_text,
+        cookies=cookies,
+        frames=frames,
+    )
+    page.url = url
+    return page
+
+
 def _finish_strict_shutdown(
     result,
     *,
@@ -662,7 +684,7 @@ def test_auth_browser_challenge_completion_uses_exact_profile_and_marks_connecte
         assert consumed.session is not None
 
         page = FakeAuthPage()
-        cold_page = FakeAuthPage(body_text="\u4e70\u5bb6\u4e2d\u5fc3")
+        cold_page = _buyer_workspace_page()
         contexts = iter((FakeAuthContext(page), FakeAuthContext(cold_page)))
         opened_profiles: list[Path] = []
         contexts_closed = 0
@@ -1309,7 +1331,7 @@ def test_email_otp_submit_completes_existing_warm_shutdown_cold_verification_flo
             broker_module._EMAIL_OTP_INPUT_SELECTOR: [otp_input],
             broker_module._EMAIL_CODE_CONFIRM_SELECTOR: [confirm],
         }
-        cold_page = FakeAuthPage(body_text="\u9000\u51fa\u767b\u5f55 \u4e70\u5bb6\u4e2d\u5fc3")
+        cold_page = _buyer_workspace_page()
         contexts = iter((FakeAuthContext(page), FakeAuthContext(cold_page)))
         opened_profiles: list[Path] = []
         contexts_closed = 0
@@ -4396,7 +4418,7 @@ def test_strict_shutdown_failure_prevents_connected_transition(
         assert consumed.session is not None
 
         warm_page = FakeAuthPage()
-        cold_page = FakeAuthPage(body_text="\u4e70\u5bb6\u4e2d\u5fc3")
+        cold_page = _buyer_workspace_page()
         contexts = iter((FakeAuthContext(warm_page), FakeAuthContext(cold_page)))
         opened = 0
         contexts_yielded = 0
@@ -4661,7 +4683,13 @@ def test_cancellation_during_cold_start_releases_contexts_profile_and_lease(
                 cold_started.set()
                 await never_finish.wait()
 
-        cold_page = BlockingColdPage(body_text="\u4e70\u5bb6\u4e2d\u5fc3")
+        cold_page = BlockingColdPage(
+            body_text=(
+                "\u4e70\u5bb6\u5de5\u4f5c\u53f0 "
+                "\u6211\u76841688 \u6211\u7684\u8ba2\u5355"
+            ),
+            title_text="1688-\u4e70\u5bb6\u5de5\u4f5c\u53f0",
+        )
         contexts = iter((FakeAuthContext(warm_page), FakeAuthContext(cold_page)))
         closed_contexts = 0
         cleanup_calls = 0
@@ -4754,7 +4782,7 @@ def test_invalidated_session_cannot_complete_cold_connected(
         assert consumed.session is not None
 
         warm_page = FakeAuthPage()
-        cold_page = FakeAuthPage(body_text="\u4e70\u5bb6\u4e2d\u5fc3")
+        cold_page = _buyer_workspace_page()
         contexts = iter((FakeAuthContext(warm_page), FakeAuthContext(cold_page)))
         opened = 0
         newer_session_id: int | None = None
@@ -4850,9 +4878,8 @@ def test_auth_browser_polling_detects_connected_second_page(monkeypatch, tmp_pat
         assert consumed.session is not None
 
         login_page = FakeAuthPage(body_text="public tab")
-        connected_page = FakeAuthPage(body_text="\u4e70\u5bb6\u4e2d\u5fc3")
-        connected_page.url = "https://work.1688.com/home"
-        cold_page = FakeAuthPage(body_text="\u4e70\u5bb6\u4e2d\u5fc3")
+        connected_page = _buyer_workspace_page()
+        cold_page = _buyer_workspace_page()
         contexts = iter(
             (FakeAuthContext(login_page, connected_page), FakeAuthContext(cold_page))
         )
@@ -4994,10 +5021,10 @@ def test_login_required_ui_overrides_cookies_and_positive_text(marker: str) -> N
 @pytest.mark.parametrize(
     ("negative_text", "negative_url", "expected_status", "expected_reason"),
     [
-        ("\u626b\u7801\u767b\u5f55", "https://www.1688.com/", "waiting_for_scan", "login_form_visible"),
-        ("\u626b\u63cf\u6210\u529f", "https://www.1688.com/", "waiting_for_phone_confirm", "qr_scanned_waiting_phone_confirmation"),
-        ("\u8bf7\u5728\u624b\u673a\u4e0a\u786e\u8ba4\u767b\u5f55", "https://www.1688.com/", "waiting_for_phone_confirm", "qr_scanned_waiting_phone_confirmation"),
-        ("\u4e8c\u7ef4\u7801\u5df2\u5931\u6548", "https://www.1688.com/", "waiting_for_scan", "qr_expired"),
+        ("\u626b\u7801\u767b\u5f55", "https://login.1688.com/", "waiting_for_scan", "login_form_visible"),
+        ("\u626b\u63cf\u6210\u529f", "https://login.1688.com/", "waiting_for_phone_confirm", "qr_scanned_waiting_phone_confirmation"),
+        ("\u8bf7\u5728\u624b\u673a\u4e0a\u786e\u8ba4\u767b\u5f55", "https://login.1688.com/", "waiting_for_phone_confirm", "qr_scanned_waiting_phone_confirmation"),
+        ("\u4e8c\u7ef4\u7801\u5df2\u5931\u6548", "https://login.1688.com/", "waiting_for_scan", "qr_expired"),
         ("\u65fa\u65fa \u8054\u7cfb\u4eba \u53d1\u9001", "https://login.1688.com/", "waiting_for_scan", "login_form_visible"),
     ],
     ids=["qr-ui", "scanned", "phone-confirmation", "expired-qr", "login-url"],
@@ -5050,7 +5077,11 @@ def test_authenticated_chat_page_without_negative_ui_is_connected() -> None:
     ("body_text", "url"),
     [
         ("\u9000\u51fa\u767b\u5f55", "https://www.1688.com/"),
-        ("\u4e70\u5bb6\u4e2d\u5fc3 \u6d88\u606f\u4e2d\u5fc3", "https://work.1688.com/home"),
+        (
+            "\u4e70\u5bb6\u5de5\u4f5c\u53f0 \u6211\u76841688 "
+            "\u6211\u7684\u8ba2\u5355",
+            "https://work.1688.com/home",
+        ),
     ],
     ids=["logout", "account-center"],
 )
@@ -5059,13 +5090,212 @@ def test_authenticated_account_ui_without_negative_ui_is_connected(
     url: str,
 ) -> None:
     async def run() -> None:
-        page = FakeAuthPage(body_text=body_text)
+        page = FakeAuthPage(
+            body_text=body_text,
+            title_text=(
+                "1688-\u4e70\u5bb6\u5de5\u4f5c\u53f0"
+                if url == "https://work.1688.com/home"
+                else "1688"
+            ),
+        )
         page.url = url
 
         detection = await inspect_1688_auth_page(page)
 
         assert detection.status == "connected"
-        assert detection.reason == "authenticated_navigation_found"
+        assert detection.reason == (
+            "work_1688_buyer_workspace_authenticated"
+            if url == "https://work.1688.com/home"
+            else "authenticated_navigation_found"
+        )
+
+    asyncio.run(run())
+
+
+def test_work_1688_buyer_workspace_requires_multiple_independent_markers() -> None:
+    async def run() -> None:
+        workspace = _buyer_workspace_page(
+            cookies=[{"name": "tracknick", "value": "hint-only"}]
+        )
+
+        detection = await inspect_1688_auth_page(workspace)
+
+        assert detection.status == "connected"
+        assert detection.reason == "work_1688_buyer_workspace_authenticated"
+        assert detection.url_host_category == "work_1688"
+        assert detection.title_category == "buyer_workspace"
+        assert "buyer_workspace_title" in detection.positive_evidence
+        assert "authenticated_top_navigation" in detection.positive_evidence
+        assert "buyer_order_dashboard" in detection.positive_evidence
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("body_text", "title_text", "cookies", "expected_reason"),
+    [
+        ("", "1688", None, "authenticated_state_not_found"),
+        ("", "1688", [{"name": "tracknick", "value": "hint-only"}], "authenticated_cookie_hint_only"),
+        ("", "1688-\u4e70\u5bb6\u5de5\u4f5c\u53f0", None, "authenticated_state_not_found"),
+    ],
+    ids=["url-alone", "cookie-alone", "title-alone"],
+)
+def test_work_1688_workspace_weak_evidence_is_rejected(
+    body_text: str,
+    title_text: str,
+    cookies,
+    expected_reason: str,
+) -> None:
+    async def run() -> None:
+        page = FakeAuthPage(
+            body_text=body_text,
+            title_text=title_text,
+            cookies=cookies,
+        )
+        page.url = "https://work.1688.com/home"
+
+        detection = await inspect_1688_auth_page(page)
+
+        assert detection.status == "login_required"
+        assert detection.reason == expected_reason
+
+    asyncio.run(run())
+
+
+def test_work_1688_workspace_rejects_non_https_host_evidence() -> None:
+    async def run() -> None:
+        page = _buyer_workspace_page(url="http://work.1688.com/home")
+
+        detection = await inspect_1688_auth_page(page)
+
+        assert detection.status == "login_required"
+        assert detection.reason == "authenticated_state_not_found"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("challenge_text", "expected_marker"),
+    [
+        ("\u8bf7\u62d6\u52a8\u6ed1\u5757", "text_slider_captcha"),
+        ("\u77ed\u4fe1\u9a8c\u8bc1\u7801", "text_sms_verification"),
+    ],
+    ids=["captcha", "sms"],
+)
+def test_work_1688_buyer_workspace_yields_to_active_challenge(
+    challenge_text: str,
+    expected_marker: str,
+) -> None:
+    async def run() -> None:
+        page = _buyer_workspace_page(
+            body_text=(
+                "\u4e70\u5bb6\u5de5\u4f5c\u53f0 \u6211\u76841688 "
+                f"\u6211\u7684\u8ba2\u5355 {challenge_text}"
+            )
+        )
+
+        detection = await inspect_1688_auth_page(page)
+
+        assert detection.status == "security_verification_required"
+        assert detection.security_challenge_detected is True
+        assert expected_marker in detection.challenge_evidence
+
+    asyncio.run(run())
+
+
+def test_buyer_workspace_outranks_unrelated_1688_plus_secondary_page() -> None:
+    async def run() -> None:
+        workspace = _buyer_workspace_page()
+        secondary = FakeAuthPage(body_text="1688PLUS \u7acb\u5373\u767b\u5f55")
+        secondary.url = "https://vip.1688.com/plus"
+        FakeAuthContext(secondary, workspace)
+
+        inspection = await broker_module._inspect_auth_context_pages(
+            secondary,
+            auth_flow_started=True,
+        )
+
+        assert inspection.page is workspace
+        assert inspection.detection.status == "connected"
+        assert (
+            inspection.detection.reason
+            == "work_1688_buyer_workspace_authenticated"
+        )
+        assert any(
+            surface.host_category == "1688_plus"
+            for surface in inspection.surface_classifications
+        )
+
+    asyncio.run(run())
+
+
+def test_buyer_workspace_outranks_blank_and_helper_frames() -> None:
+    async def run() -> None:
+        workspace = _buyer_workspace_page(
+            frames=(
+                FakeAuthFrame(url="about:blank"),
+                FakeAuthFrame(url="https://analytics.example.invalid/helper"),
+            )
+        )
+        FakeAuthContext(workspace)
+
+        inspection = await broker_module._inspect_auth_context_pages(
+            workspace,
+            auth_flow_started=True,
+        )
+
+        assert inspection.page is workspace
+        assert inspection.detection.status == "connected"
+        assert inspection.pages_count == 1
+        assert [surface.surface_type for surface in inspection.surface_classifications] == [
+            "page",
+            "frame",
+            "frame",
+        ]
+
+    asyncio.run(run())
+
+
+def test_relevant_auth_page_challenge_outranks_buyer_workspace() -> None:
+    async def run() -> None:
+        workspace = _buyer_workspace_page()
+        challenge = FakeAuthPage(body_text="\u4eba\u673a\u9a8c\u8bc1")
+        challenge.url = "https://login.taobao.com/security/challenge"
+        FakeAuthContext(workspace, challenge)
+
+        inspection = await broker_module._inspect_auth_context_pages(
+            workspace,
+            auth_flow_started=True,
+        )
+
+        assert inspection.page is challenge
+        assert inspection.detection.status == "security_verification_required"
+        assert inspection.detection.security_challenge_detected is True
+
+    asyncio.run(run())
+
+
+def test_phone_binding_page_outranks_buyer_workspace() -> None:
+    async def run() -> None:
+        actions: list[str] = []
+        workspace = _buyer_workspace_page()
+        phone_binding = FakeAuthPage(
+            body_text="\u7ed1\u5b9a\u624b\u673a",
+            selector_locators=_phone_binding_locators(actions),
+        )
+        phone_binding.url = "https://passport.taobao.com/security/bind-mobile"
+        FakeAuthContext(workspace, phone_binding)
+
+        inspection = await broker_module._inspect_auth_context_pages(
+            workspace,
+            auth_flow_started=True,
+        )
+
+        assert inspection.page is phone_binding
+        assert inspection.detection.status == "phone_binding_required"
+        assert inspection.detection.security_challenge_detected is True
+        assert "structural_phone_binding" in inspection.detection.challenge_evidence
+        assert actions == []
 
     asyncio.run(run())
 
@@ -5251,10 +5481,99 @@ def test_delayed_email_challenge_in_nested_frame_is_detected_and_logged_safely(
         diagnostic_logs = "\n".join(record.getMessage() for record in caplog.records)
         assert "buyer@example.com" not in diagnostic_logs
         assert "654321" not in diagnostic_logs
-        assert "[email-redacted]" in diagnostic_logs
-        assert "[otp-redacted]" in diagnostic_logs
+        assert '"host_category":"login_taobao"' in diagnostic_logs
+        assert '"path_category":"login"' in diagnostic_logs
+        assert '"current_url"' not in diagnostic_logs
+        assert '"page_title"' not in diagnostic_logs
         assert '"classification":"email_verification_required"' in diagnostic_logs
         assert '"matched_markers"' in diagnostic_logs
+
+    asyncio.run(run())
+
+
+def test_auth_logs_categorize_urls_titles_and_remove_all_query_values(
+    caplog,
+) -> None:
+    async def run() -> None:
+        caplog.set_level("INFO", logger=broker_module._auth_event_logger.name)
+        sensitive_values = (
+            "secret-htoken-value",
+            "secret-havana-value",
+            "unknown-private-value",
+            "account-private-identifier",
+            "fragment-private-value",
+        )
+        raw_url = (
+            "https://work.1688.com/home/account-private-identifier"
+            "?htoken=secret-htoken-value"
+            "&havana_iv_token=secret-havana-value"
+            "&arbitrary=unknown-private-value"
+            "#fragment-private-value"
+        )
+        page = _buyer_workspace_page(
+            title_text=f"Loading {raw_url}",
+            url=raw_url,
+        )
+        FakeAuthContext(page)
+        inspection = await broker_module._inspect_auth_context_pages(
+            page,
+            auth_flow_started=True,
+        )
+        runtime = broker_module._AuthBrowserRuntime(
+            79,
+            42,
+            Path("unused"),
+            datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+        await broker_module._log_auth_inspection(
+            runtime,
+            "buyer_workspace_sensitive_log_regression",
+            inspection,
+        )
+        broker_module._log_auth_event(
+            "unknown_query_redaction_regression",
+            current_url=(
+                "https://work.1688.com/home"
+                "?arbitrary_unknown=another-private-value"
+            ),
+        )
+
+        diagnostic_logs = "\n".join(record.getMessage() for record in caplog.records)
+        for sensitive_value in (*sensitive_values, "another-private-value"):
+            assert sensitive_value not in diagnostic_logs
+        assert "htoken" not in diagnostic_logs
+        assert "havana_iv_token" not in diagnostic_logs
+        assert '"host_category":"work_1688"' in diagnostic_logs
+        assert '"path_category":"buyer_workspace"' in diagnostic_logs
+        assert '"query_present":true' in diagnostic_logs
+        assert '"security_token_redacted":true' in diagnostic_logs
+        assert '"title_category":"loading_url"' in diagnostic_logs
+        assert (
+            '"selected_evidence_strategy":'
+            '"work_1688_buyer_workspace_authenticated"'
+        ) in diagnostic_logs
+        assert '"current_url":{"host_category":"work_1688"' in diagnostic_logs
+        assert '"security_token_redacted":false' in diagnostic_logs
+        assert "https://" not in diagnostic_logs
+
+    asyncio.run(run())
+
+
+def test_loading_url_page_title_is_categorical_before_diagnostics() -> None:
+    async def run() -> None:
+        page = FakeAuthPage(
+            title_text=(
+                "Loading https://work.1688.com/home"
+                "?unknown=must-not-survive#fragment"
+            )
+        )
+
+        title = await broker_module._safe_page_title(page)
+
+        assert title == "loading_url_redacted"
+        assert broker_module._safe_title_category(title) == "loading_url"
+        assert "must-not-survive" not in title
 
     asyncio.run(run())
 
@@ -5471,8 +5790,12 @@ def test_check_login_preserves_email_challenge_runtime_and_masks_secrets(
             assert "buyer@example.com" not in diagnostic_logs
             assert "654321" not in diagnostic_logs
             assert "top-secret-token" not in diagnostic_logs
-            assert "[email-redacted]" in diagnostic_logs
-            assert "[otp-redacted]" in diagnostic_logs
+            assert '"host_category":"login_taobao"' in diagnostic_logs
+            assert '"path_category":"login"' in diagnostic_logs
+            assert '"query_present":true' in diagnostic_logs
+            assert '"security_token_redacted":true' in diagnostic_logs
+            assert '"current_url"' not in diagnostic_logs
+            assert '"page_title"' not in diagnostic_logs
             assert '"email_challenge_detected":true' in diagnostic_logs
             assert '"security_challenge_evidence"' in diagnostic_logs
         finally:
@@ -5610,6 +5933,39 @@ def test_runtime_qr_scan_is_sticky_when_qr_later_expires() -> None:
     asyncio.run(run())
 
 
+def test_strong_workspace_evidence_upgrades_stale_phone_confirm_state() -> None:
+    async def run() -> None:
+        broker = User1688AuthBrowserBroker()
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=399,
+            telegram_user_id=42,
+            profile_dir=Path("unused"),
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            status="waiting_for_phone_confirm",
+            qr_scanned=True,
+            qr_scanned_seen=True,
+            phone_confirmation_pending=True,
+            login_detection_reason="qr_scanned_waiting_phone_confirmation",
+        )
+        detection = await inspect_1688_auth_page(_buyer_workspace_page())
+
+        authenticated_candidate = await broker._apply_page_detection(
+            runtime,
+            detection=detection,
+            screenshot_png=b"workspace",
+            qr_expired=False,
+            pages_count=1,
+        )
+
+        assert authenticated_candidate is True
+        assert runtime.status == "waiting"
+        assert runtime.cold_verification_requested is True
+        assert runtime.phone_confirmation_pending is False
+        assert runtime.login_detection_reason == "cold_verification_pending"
+
+    asyncio.run(run())
+
+
 def test_manual_post_confirm_check_without_connected_markers_stays_pending(
     monkeypatch,
     caplog,
@@ -5681,7 +6037,9 @@ def test_manual_post_confirm_check_without_connected_markers_stays_pending(
         assert '"event":"manual_check_requested"' in diagnostic_logs
         assert '"event":"manual_check_warm_inspection"' in diagnostic_logs
         assert '"event":"cold_verification_skipped"' in diagnostic_logs
-        assert '"page_title":"Taobao QR Login"' in diagnostic_logs
+        assert '"title_category":"login"' in diagnostic_logs
+        assert '"page_title"' not in diagnostic_logs
+        assert '"current_url"' not in diagnostic_logs
         assert '"negative_markers":["qr_expired"]' in diagnostic_logs
 
     asyncio.run(run())
@@ -5730,7 +6088,7 @@ def test_status_and_check_login_reconcile_scan_success_to_connected(
         )
         connected_page.url = "https://login.taobao.com/"
         context = FakeAuthContext(login_page, connected_page)
-        cold_page = FakeAuthPage(body_text="\u9000\u51fa\u767b\u5f55 \u4e70\u5bb6\u4e2d\u5fc3")
+        cold_page = _buyer_workspace_page()
         contexts = iter((context, FakeAuthContext(cold_page)))
 
         @asynccontextmanager
@@ -5811,7 +6169,11 @@ def test_status_and_check_login_reconcile_scan_success_to_connected(
 
             login_page.body_text = "public tab"
             login_page.url = "about:blank"
-            connected_page.body_text = "\u9000\u51fa\u767b\u5f55 \u4e70\u5bb6\u4e2d\u5fc3"
+            connected_page.body_text = (
+                "\u4e70\u5bb6\u5de5\u4f5c\u53f0 "
+                "\u6211\u76841688 \u6211\u7684\u8ba2\u5355"
+            )
+            connected_page.title_text = "1688-\u4e70\u5bb6\u5de5\u4f5c\u53f0"
             connected_page.url = "https://work.1688.com/home"
             connected_response = await auth_1688_route.check_1688_login("safe-token")
             connected_payload = json.loads(connected_response.body)
@@ -6059,7 +6421,11 @@ def test_auth_browser_html_has_separate_qr_refresh_and_full_screenshot_link() ->
     assert "/auth/1688/safe-token/refresh-qr" in html
     assert "/auth/1688/safe-token/restart" in html
     assert "/auth/1688/safe-token/check-login" in html
+    assert '>Check login now</button>' in html
+    assert "I confirmed login on my phone / Check login now" in html
     assert "I completed phone binding / Check login now" in html
+    assert "Check verification status" in html
+    assert "checkLoginButton.textContent=checkLoginLabel(currentState.status)" in html
     assert "Restart auth browser" in html
     assert "Request verification code" in html
     assert "Enter 6-digit code" in html
@@ -6115,6 +6481,36 @@ def test_auth_browser_html_has_separate_qr_refresh_and_full_screenshot_link() ->
         screenshot_available=False,
         masked_email="buyer@example.com",
     )
+
+
+@pytest.mark.parametrize(
+    ("status", "expected_label"),
+    [
+        (
+            "waiting_for_phone_confirm",
+            "I confirmed login on my phone / Check login now",
+        ),
+        (
+            "phone_binding_required",
+            "I completed phone binding / Check login now",
+        ),
+        ("security_verification_required", "Check verification status"),
+        ("waiting_for_scan", "Check login now"),
+    ],
+)
+def test_check_login_button_uses_state_specific_public_wording(
+    status: str,
+    expected_label: str,
+) -> None:
+    html = auth_1688_route._auth_browser_page(
+        raw_token="safe-token",
+        masked_profile="client_****0017",
+        initial_status=status,
+        screenshot_available=False,
+    )
+
+    assert auth_1688_route._check_login_button_label(status) == expected_label
+    assert f'>{expected_label}</button>' in html
 
 
 def test_status_with_missing_runtime_starts_browser_again(monkeypatch) -> None:
@@ -6635,11 +7031,9 @@ def test_expired_session_cannot_complete_cold_verification(
         consumed = await consume_user_1688_auth_session_token(created.raw_token, now=base_time)
         assert consumed.session is not None
 
-        page = FakeAuthPage(
-            body_text="\u4e70\u5bb6\u4e2d\u5fc3",
+        page = _buyer_workspace_page(
             cookies=[{"name": "tracknick", "value": "buyer42"}],
         )
-        page.url = "https://work.1688.com/home"
 
         @asynccontextmanager
         async def fake_context(_profile_dir: Path, *, strict_close_result=None):
