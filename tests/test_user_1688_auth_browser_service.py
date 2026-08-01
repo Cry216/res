@@ -153,6 +153,9 @@ class FakeActionLocator:
     async def inner_text(self, **_kwargs) -> str:
         return self.text
 
+    async def count(self) -> int:
+        return 1
+
     async def get_attribute(self, name: str, **_kwargs):
         if name == "value":
             return self.text if self.value is None else self.value
@@ -313,6 +316,11 @@ class FakeAuthFrame:
         visible_selectors=(),
         selector_locators=None,
         detached: bool = False,
+        ready_state: str = "complete",
+        body_child_count: int = 1,
+        document_height: int = 900,
+        header_present: bool = False,
+        main_content_present: bool = False,
     ) -> None:
         self.url = url
         self.body_text = body_text
@@ -320,6 +328,11 @@ class FakeAuthFrame:
         self.visible_selectors = set(visible_selectors)
         self.selector_locators = dict(selector_locators or {})
         self.detached = detached
+        self.ready_state = ready_state
+        self.body_child_count = body_child_count
+        self.document_height = document_height
+        self.header_present = header_present
+        self.main_content_present = main_content_present
 
     def locator(self, selector: str):
         if selector == "body":
@@ -332,6 +345,18 @@ class FakeAuthFrame:
 
     def is_detached(self) -> bool:
         return self.detached
+
+    async def evaluate(self, expression: str):
+        if "auth_workspace_render_probe" not in expression:
+            return None
+        return {
+            "ready_state": self.ready_state,
+            "body_present": True,
+            "body_child_count": self.body_child_count,
+            "document_height": self.document_height,
+            "header_present": self.header_present,
+            "main_content_present": self.main_content_present,
+        }
 
 
 class FakeQrButton:
@@ -371,6 +396,11 @@ class FakeAuthPage:
         visible_selectors=(),
         selector_locators=None,
         frames=(),
+        ready_state: str = "complete",
+        body_child_count: int = 1,
+        document_height: int = 900,
+        header_present: bool = False,
+        main_content_present: bool = False,
     ) -> None:
         self.url = "about:blank"
         self.body_text = body_text
@@ -380,6 +410,11 @@ class FakeAuthPage:
         self.frames = list(frames)
         self.context = FakeCookieContext(cookies)
         self.actions: list[str] = []
+        self.ready_state = ready_state
+        self.body_child_count = body_child_count
+        self.document_height = document_height
+        self.header_present = header_present
+        self.main_content_present = main_content_present
 
     async def goto(self, url: str, **_kwargs) -> None:
         self.url = url
@@ -394,6 +429,18 @@ class FakeAuthPage:
 
     async def title(self) -> str:
         return self.title_text
+
+    async def evaluate(self, expression: str):
+        if "auth_workspace_render_probe" not in expression:
+            return None
+        return {
+            "ready_state": self.ready_state,
+            "body_present": True,
+            "body_child_count": self.body_child_count,
+            "document_height": self.document_height,
+            "header_present": self.header_present,
+            "main_content_present": self.main_content_present,
+        }
 
     def locator(self, selector: str):
         if selector == "body":
@@ -637,11 +684,17 @@ async def _stop_fake_runtime(task: asyncio.Task) -> None:
     await asyncio.gather(task, return_exceptions=True)
 
 
-def _email_otp_request(*, code: str | None = None, csrf: bool = True, origin: str | None = None) -> Request:
+def _email_otp_request(
+    *,
+    code: str | None = None,
+    csrf: bool = True,
+    origin: str | None = None,
+    action: str = "email-otp",
+) -> Request:
     body = b"" if code is None else json.dumps({"code": code}).encode("utf-8")
     headers = [(b"host", b"auth.example.com"), (b"content-type", b"application/json")]
     if csrf:
-        headers.append((b"x-1688-auth-action", b"email-otp"))
+        headers.append((b"x-1688-auth-action", action.encode("ascii")))
         headers.append((b"sec-fetch-site", b"same-origin"))
     if origin is not None:
         headers.append((b"origin", origin.encode("ascii")))
@@ -5162,6 +5215,242 @@ def test_work_1688_workspace_weak_evidence_is_rejected(
     asyncio.run(run())
 
 
+def test_workspace_stabilization_waits_for_ready_state_and_strong_markers() -> None:
+    async def run() -> None:
+        page = FakeAuthPage(
+            body_text="1688 header",
+            title_text="1688-\u4e70\u5bb6\u5de5\u4f5c\u53f0",
+            cookies=[{"name": "tracknick", "value": "hint-only"}],
+            ready_state="loading",
+            body_child_count=2,
+            header_present=True,
+        )
+        page.url = "https://work.1688.com/home"
+        FakeAuthContext(page)
+        sleeps: list[float] = []
+
+        async def stabilize(seconds: float) -> None:
+            sleeps.append(seconds)
+            if len(sleeps) == 2:
+                page.ready_state = "complete"
+                page.main_content_present = True
+                page.body_child_count = 20
+                page.body_text = (
+                    "\u4e70\u5bb6\u5de5\u4f5c\u53f0 "
+                    "\u6211\u76841688 \u6211\u7684\u8ba2\u5355"
+                )
+
+        inspection = await broker_module._inspect_auth_context_pages(
+            page,
+            auth_flow_started=True,
+            sleep=stabilize,
+        )
+
+        assert inspection.detection.status == "connected"
+        assert (
+            inspection.detection.reason
+            == "work_1688_buyer_workspace_authenticated"
+        )
+        assert sleeps == [2.0, 2.0]
+        assert max(
+            surface.inspection_attempt
+            for surface in inspection.surface_classifications
+        ) == 3
+        final_surface = inspection.surface_classifications[-1]
+        assert final_surface.rendering.document_ready_state == "complete"
+        assert final_surface.rendering.visible_content_region == "main_content_present"
+        assert final_surface.rendering.authenticated_navigation_marker_count == 1
+        assert final_surface.rendering.order_dashboard_marker_count == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    (
+        "body_text",
+        "body_child_count",
+        "header_present",
+        "expected_region",
+        "expected_text_bucket",
+    ),
+    [
+        ("1688 header", 2, True, "header_only", "very_low"),
+        ("", 0, False, "blank", "empty"),
+    ],
+    ids=["header-only", "blank-body"],
+)
+def test_workspace_stabilization_times_out_to_explicit_pending_state(
+    body_text: str,
+    body_child_count: int,
+    header_present: bool,
+    expected_region: str,
+    expected_text_bucket: str,
+) -> None:
+    async def run() -> None:
+        page = FakeAuthPage(
+            body_text=body_text,
+            title_text="1688-\u4e70\u5bb6\u5de5\u4f5c\u53f0",
+            cookies=[{"name": "tracknick", "value": "hint-only"}],
+            ready_state="complete",
+            body_child_count=body_child_count,
+            header_present=header_present,
+        )
+        page.url = "https://work.1688.com/home"
+        FakeAuthContext(page)
+        sleeps: list[float] = []
+
+        async def no_change(seconds: float) -> None:
+            sleeps.append(seconds)
+
+        inspection = await broker_module._inspect_auth_context_pages(
+            page,
+            auth_flow_started=True,
+            sleep=no_change,
+        )
+
+        assert inspection.detection.status == "workspace_verification_pending"
+        assert (
+            inspection.detection.reason
+            == "work_1688_workspace_incomplete_or_unconfirmed"
+        )
+        assert sleeps == [2.0] * 6
+        assert max(
+            surface.inspection_attempt
+            for surface in inspection.surface_classifications
+        ) == 7
+        final_surface = inspection.surface_classifications[-1]
+        assert final_surface.elapsed_time_bucket == "10_to_15_seconds"
+        assert final_surface.rendering.document_ready_state == "complete"
+        assert final_surface.rendering.visible_content_region == expected_region
+        assert (
+            final_surface.rendering.visible_body_text_length_bucket
+            == expected_text_bucket
+        )
+        assert (
+            final_surface.rendering.buyer_workspace_title_heading_marker_count
+            == 1
+        )
+        assert final_surface.rendering.authenticated_account_avatar_marker_count == 0
+        assert final_surface.rendering.authenticated_navigation_marker_count == 0
+        assert final_surface.rendering.order_dashboard_marker_count == 0
+
+    asyncio.run(run())
+
+
+def test_workspace_stabilization_revalidates_before_and_after_each_wait() -> None:
+    async def run() -> None:
+        page = FakeAuthPage(
+            body_text="1688 header",
+            title_text="1688-\u4e70\u5bb6\u5de5\u4f5c\u53f0",
+            cookies=[{"name": "tracknick", "value": "hint-only"}],
+            header_present=True,
+        )
+        page.url = "https://work.1688.com/home"
+        FakeAuthContext(page)
+        sleeps: list[float] = []
+        revalidations = 0
+
+        async def revalidate() -> bool:
+            nonlocal revalidations
+            revalidations += 1
+            return revalidations < 3
+
+        async def bounded_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+
+        with pytest.raises(broker_module._AuthWorkspaceStabilizationStopped):
+            await broker_module._inspect_auth_context_pages(
+                page,
+                auth_flow_started=True,
+                sleep=bounded_sleep,
+                revalidate_stabilization=revalidate,
+            )
+
+        assert revalidations == 3
+        assert sleeps == [2.0]
+
+    asyncio.run(run())
+
+
+def test_workspace_stabilization_reacquires_replaced_descendant_frame() -> None:
+    async def run() -> None:
+        page = FakeAuthPage(
+            body_text="1688 header",
+            title_text="1688-\u4e70\u5bb6\u5de5\u4f5c\u53f0",
+            cookies=[{"name": "tracknick", "value": "hint-only"}],
+            frames=(FakeAuthFrame(),),
+            header_present=True,
+        )
+        page.url = "https://work.1688.com/home"
+        FakeAuthContext(page)
+
+        async def replace_frame(_seconds: float) -> None:
+            replacement = FakeAuthFrame(
+                url="https://work.1688.com/home",
+                body_text=(
+                    "\u4e70\u5bb6\u5de5\u4f5c\u53f0 "
+                    "\u6211\u76841688 \u6211\u7684\u8ba2\u5355"
+                ),
+                body_child_count=20,
+                main_content_present=True,
+            )
+            page.frames = [replacement]
+
+        inspection = await broker_module._inspect_auth_context_pages(
+            page,
+            auth_flow_started=True,
+            sleep=replace_frame,
+        )
+
+        assert inspection.detection.status == "connected"
+        assert (
+            inspection.detection.reason
+            == "work_1688_buyer_workspace_authenticated"
+        )
+        assert any(
+            surface.surface_type == "frame"
+            and surface.inspection_attempt == 2
+            and surface.page_or_frame_replacement_observed
+            for surface in inspection.surface_classifications
+        )
+
+    asyncio.run(run())
+
+
+def test_workspace_stabilization_stops_when_captcha_appears() -> None:
+    async def run() -> None:
+        page = FakeAuthPage(
+            body_text="1688 header",
+            title_text="1688-\u4e70\u5bb6\u5de5\u4f5c\u53f0",
+            cookies=[{"name": "tracknick", "value": "hint-only"}],
+            header_present=True,
+        )
+        page.url = "https://work.1688.com/home"
+        FakeAuthContext(page)
+        sleeps: list[float] = []
+
+        async def show_captcha(seconds: float) -> None:
+            sleeps.append(seconds)
+            page.body_text = "\u8bf7\u62d6\u52a8\u6ed1\u5757"
+
+        inspection = await broker_module._inspect_auth_context_pages(
+            page,
+            auth_flow_started=True,
+            sleep=show_captcha,
+        )
+
+        assert inspection.detection.status == "security_verification_required"
+        assert sleeps == [2.0]
+        assert "text_slider_captcha" in inspection.detection.challenge_evidence
+        assert (
+            inspection.surface_classifications[-1]
+            .rendering.login_challenge_marker_categories
+            == ("slider",)
+        )
+
+    asyncio.run(run())
+
+
 def test_work_1688_workspace_rejects_non_https_host_evidence() -> None:
     async def run() -> None:
         page = _buyer_workspace_page(url="http://work.1688.com/home")
@@ -5224,6 +5513,38 @@ def test_buyer_workspace_outranks_unrelated_1688_plus_secondary_page() -> None:
         assert any(
             surface.host_category == "1688_plus"
             for surface in inspection.surface_classifications
+        )
+
+    asyncio.run(run())
+
+
+def test_incomplete_workspace_outranks_unrelated_mindx_helper_page() -> None:
+    async def run() -> None:
+        helper = FakeAuthPage(
+            body_text="1688 helper",
+            cookies=[{"name": "tracknick", "value": "hint-only"}],
+        )
+        helper.url = "https://mindx.1688.com/helper"
+        workspace = FakeAuthPage(
+            body_text="1688 header",
+            title_text="1688-\u4e70\u5bb6\u5de5\u4f5c\u53f0",
+            cookies=[{"name": "tracknick", "value": "hint-only"}],
+            header_present=True,
+        )
+        workspace.url = "https://work.1688.com/home"
+        FakeAuthContext(helper, workspace)
+
+        inspection = await broker_module._inspect_auth_context_pages(
+            helper,
+            auth_flow_started=True,
+            sleep=lambda _seconds: asyncio.sleep(0),
+        )
+
+        assert inspection.page is workspace
+        assert inspection.detection.status == "workspace_verification_pending"
+        assert (
+            inspection.detection.reason
+            == "work_1688_workspace_incomplete_or_unconfirmed"
         )
 
     asyncio.run(run())
@@ -5473,10 +5794,19 @@ def test_delayed_email_challenge_in_nested_frame_is_detected_and_logged_safely(
         assert inspection.pages_count == 1
         assert inspection.detection.status == "email_verification_required"
         assert inspection.detection.email_challenge_detected is True
-        assert [surface.surface_type for surface in inspection.surface_classifications] == [
-            "page",
-            "frame",
-            "frame",
+        assert [
+            (
+                surface.inspection_attempt,
+                surface.surface_type,
+            )
+            for surface in inspection.surface_classifications
+        ] == [
+            (1, "page"),
+            (1, "frame"),
+            (1, "frame"),
+            (2, "page"),
+            (2, "frame"),
+            (2, "frame"),
         ]
         diagnostic_logs = "\n".join(record.getMessage() for record in caplog.records)
         assert "buyer@example.com" not in diagnostic_logs
@@ -6045,6 +6375,177 @@ def test_manual_post_confirm_check_without_connected_markers_stays_pending(
     asyncio.run(run())
 
 
+def test_manual_check_reuses_stabilization_and_keeps_incomplete_workspace_open(
+    monkeypatch,
+    caplog,
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        caplog.set_level("INFO", logger=broker_module._auth_event_logger.name)
+        profile_root = tmp_path / "browser_profiles_commercial"
+        profile_dir = (profile_root / "client_42").resolve(strict=False)
+        profile_dir.mkdir(parents=True)
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
+        broker = User1688AuthBrowserBroker(
+            sleep=lambda _seconds: asyncio.sleep(0)
+        )
+        page = FakeAuthPage(
+            body_text="1688 header buyer@example.com account-id-123",
+            title_text="1688-\u4e70\u5bb6\u5de5\u4f5c\u53f0",
+            cookies=[{"name": "tracknick", "value": "private-cookie"}],
+            ready_state="complete",
+            body_child_count=2,
+            header_present=True,
+        )
+        page.url = (
+            "https://work.1688.com/home"
+            "?token=private-token&account=private-account"
+        )
+        keep_active = asyncio.Event()
+        task = asyncio.create_task(keep_active.wait())
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=404,
+            telegram_user_id=42,
+            profile_dir=profile_dir,
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            status="login_required",
+            page=page,
+            task=task,
+            qr_scanned=True,
+            qr_scanned_seen=True,
+        )
+        broker._runtimes[runtime.auth_session_id] = runtime
+
+        async def current(subject, transition, *_args, **_kwargs):
+            assert transition is None
+            return subject
+
+        async def no_processes(_user_id: int):
+            return ()
+
+        monkeypatch.setattr(broker, "_guarded_transition", current)
+        monkeypatch.setattr(broker_module, "_profile_process_ids", no_processes)
+        session = SimpleNamespace(
+            id=runtime.auth_session_id,
+            telegram_user_id=42,
+            public_id="private-session-identifier",
+            profile_dir=str(profile_dir),
+            status=User1688AuthSessionStatus.WAITING_FOR_LOGIN.value,
+            last_error=None,
+            is_expired=False,
+        )
+        try:
+            status = await broker.check_workspace_for_session(session)
+        finally:
+            keep_active.set()
+            await task
+
+        assert status.status == "workspace_verification_pending"
+        assert (
+            status.login_detection_reason
+            == "work_1688_workspace_incomplete_or_unconfirmed"
+        )
+        assert runtime.cold_verification_requested is False
+        assert runtime.page is page
+        assert not any(action.startswith("goto:") for action in page.actions)
+        assert "qr_click" not in page.actions
+        diagnostic_logs = "\n".join(
+            record.getMessage()
+            for record in caplog.records
+            if record.name == broker_module._auth_event_logger.name
+        )
+        assert '"inspection_attempt":7' in diagnostic_logs
+        assert '"document_ready_state":"complete"' in diagnostic_logs
+        assert '"visible_content_region":"header_only"' in diagnostic_logs
+        assert (
+            '"selected_final_reason":'
+            '"work_1688_workspace_incomplete_or_unconfirmed"'
+        ) in diagnostic_logs
+        for forbidden in (
+            "private-token",
+            "private-account",
+            "private-cookie",
+            "buyer@example.com",
+            "account-id-123",
+            "private-session-identifier",
+            "https://work.1688.com",
+        ):
+            assert forbidden not in diagnostic_logs
+
+    asyncio.run(run())
+
+
+def test_workspace_reinspection_stops_when_session_becomes_stale_during_wait(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        profile_root = tmp_path / "browser_profiles_commercial"
+        profile_dir = (profile_root / "client_42").resolve(strict=False)
+        profile_dir.mkdir(parents=True)
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
+        sleeps: list[float] = []
+
+        async def bounded_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+
+        broker = User1688AuthBrowserBroker(sleep=bounded_sleep)
+        page = FakeAuthPage(
+            body_text="1688 header",
+            title_text="1688-\u4e70\u5bb6\u5de5\u4f5c\u53f0",
+            cookies=[{"name": "tracknick", "value": "hint-only"}],
+            header_present=True,
+        )
+        page.url = "https://work.1688.com/home"
+        FakeAuthContext(page)
+        keep_active = asyncio.Event()
+        task = asyncio.create_task(keep_active.wait())
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=408,
+            telegram_user_id=42,
+            profile_dir=profile_dir,
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            status="workspace_verification_pending",
+            page=page,
+            task=task,
+        )
+        broker._runtimes[runtime.auth_session_id] = runtime
+        revalidations = 0
+
+        async def current(subject, transition, *_args, **_kwargs):
+            nonlocal revalidations
+            assert transition is None
+            revalidations += 1
+            return subject if revalidations < 5 else None
+
+        async def no_processes(_user_id: int):
+            return ()
+
+        monkeypatch.setattr(broker, "_guarded_transition", current)
+        monkeypatch.setattr(broker_module, "_profile_process_ids", no_processes)
+        session = SimpleNamespace(
+            id=runtime.auth_session_id,
+            telegram_user_id=42,
+            profile_dir=str(profile_dir),
+            status=User1688AuthSessionStatus.WAITING_FOR_LOGIN.value,
+            last_error=None,
+            is_expired=False,
+        )
+        try:
+            status = await broker.check_workspace_for_session(session)
+        finally:
+            keep_active.set()
+            await task
+
+        assert status.status == "stale_runtime"
+        assert status.last_error == "auth_session_no_longer_active"
+        assert sleeps == [2.0]
+        assert runtime.cold_verification_requested is False
+        assert not any(action.startswith("goto:") for action in page.actions)
+
+    asyncio.run(run())
+
+
 def test_expired_qr_overrides_positive_success_text() -> None:
     async def run() -> None:
         page = FakeAuthPage(
@@ -6311,6 +6812,465 @@ def test_refresh_missing_control_uses_safe_navigation_fallback(monkeypatch) -> N
     asyncio.run(run())
 
 
+def test_explicit_fresh_qr_reuses_current_exact_profile_runtime(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        profile_root = tmp_path / "browser_profiles_commercial"
+        profile_dir = (profile_root / "client_42").resolve(strict=False)
+        profile_dir.mkdir(parents=True)
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
+        broker = User1688AuthBrowserBroker(
+            sleep=lambda _seconds: asyncio.sleep(0)
+        )
+        page = FakeAuthPage(
+            body_text="1688 header",
+            title_text="1688-\u4e70\u5bb6\u5de5\u4f5c\u53f0",
+            cookies=[{"name": "tracknick", "value": "hint-only"}],
+            header_present=True,
+        )
+        page.url = "https://work.1688.com/home"
+        keep_active = asyncio.Event()
+        task = asyncio.create_task(keep_active.wait())
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=405,
+            telegram_user_id=42,
+            profile_dir=profile_dir,
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            status="workspace_verification_pending",
+            page=page,
+            task=task,
+            qr_scanned=True,
+            qr_scanned_seen=True,
+            phone_confirmation_pending=True,
+        )
+        broker._runtimes[runtime.auth_session_id] = runtime
+
+        async def current(subject, transition, *_args, **_kwargs):
+            assert transition is None
+            return subject
+
+        monkeypatch.setattr(broker, "_guarded_transition", current)
+        session = SimpleNamespace(
+            id=runtime.auth_session_id,
+            telegram_user_id=42,
+            profile_dir=str(profile_dir),
+            status=User1688AuthSessionStatus.WAITING_FOR_LOGIN.value,
+            last_error=None,
+            is_expired=False,
+        )
+        try:
+            status = await broker.start_fresh_qr_login_for_session(session)
+        finally:
+            keep_active.set()
+            await task
+
+        assert status.status == "waiting_for_scan"
+        assert status.runtime_active is True
+        assert status.qr_scanned is False
+        assert runtime.qr_scanned_seen is False
+        assert runtime.phone_confirmation_pending is False
+        assert broker._runtimes == {runtime.auth_session_id: runtime}
+        assert runtime.task is task
+        assert (
+            "goto:https://login.1688.com/member/signin.htm" in page.actions
+        )
+        assert "qr_click" in page.actions
+
+    asyncio.run(run())
+
+
+def test_explicit_fresh_qr_rejects_parallel_and_rapid_repeat_requests(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        profile_root = tmp_path / "browser_profiles_commercial"
+        profile_dir = (profile_root / "client_42").resolve(strict=False)
+        profile_dir.mkdir(parents=True)
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
+        broker = User1688AuthBrowserBroker(
+            sleep=lambda _seconds: asyncio.sleep(0)
+        )
+        page = FakeAuthPage(
+            body_text="1688 header",
+            title_text="1688-\u4e70\u5bb6\u5de5\u4f5c\u53f0",
+            cookies=[{"name": "tracknick", "value": "hint-only"}],
+            header_present=True,
+        )
+        page.url = "https://work.1688.com/home"
+        FakeAuthContext(page)
+        keep_active = asyncio.Event()
+        task = asyncio.create_task(keep_active.wait())
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=409,
+            telegram_user_id=42,
+            profile_dir=profile_dir,
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            status="workspace_verification_pending",
+            page=page,
+            task=task,
+        )
+        broker._runtimes[runtime.auth_session_id] = runtime
+        navigation_started = asyncio.Event()
+        release_navigation = asyncio.Event()
+
+        async def current(subject, transition, *_args, **_kwargs):
+            assert transition is None
+            return subject
+
+        async def blocked_navigation(received_page, url: str) -> None:
+            assert received_page is page
+            assert url == "https://login.1688.com/member/signin.htm"
+            navigation_started.set()
+            await release_navigation.wait()
+            page.url = url
+            page.title_text = "1688 login"
+            page.body_text = "\u626b\u7801\u767b\u5f55"
+
+        monkeypatch.setattr(broker, "_guarded_transition", current)
+        monkeypatch.setattr(
+            broker_module,
+            "_navigate_to_fresh_qr_login",
+            blocked_navigation,
+        )
+        session = SimpleNamespace(
+            id=runtime.auth_session_id,
+            telegram_user_id=42,
+            profile_dir=str(profile_dir),
+            status=User1688AuthSessionStatus.WAITING_FOR_LOGIN.value,
+            last_error=None,
+            is_expired=False,
+        )
+        first = asyncio.create_task(
+            broker.start_fresh_qr_login_for_session(session)
+        )
+        await navigation_started.wait()
+        try:
+            with pytest.raises(AuthBrowserQrRefreshError) as parallel:
+                await broker.start_fresh_qr_login_for_session(session)
+            assert parallel.value.code == "fresh_qr_navigation_in_progress"
+        finally:
+            release_navigation.set()
+        await first
+
+        with pytest.raises(AuthBrowserQrRefreshError) as rapid_repeat:
+            await broker.start_fresh_qr_login_for_session(session)
+        assert rapid_repeat.value.code == "fresh_qr_rate_limited"
+        assert runtime.fresh_qr_navigation_in_progress is False
+        keep_active.set()
+        await task
+
+    asyncio.run(run())
+
+
+def test_explicit_fresh_qr_navigation_failure_is_safe_and_keeps_runtime(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        profile_root = tmp_path / "browser_profiles_commercial"
+        profile_dir = (profile_root / "client_42").resolve(strict=False)
+        profile_dir.mkdir(parents=True)
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
+        broker = User1688AuthBrowserBroker()
+        page = FakeAuthPage(
+            body_text="1688 header",
+            title_text="1688-\u4e70\u5bb6\u5de5\u4f5c\u53f0",
+            cookies=[{"name": "tracknick", "value": "hint-only"}],
+            header_present=True,
+        )
+        page.url = "https://work.1688.com/home"
+        FakeAuthContext(page)
+
+        async def failed_goto(_url: str, **_kwargs) -> None:
+            raise RuntimeError("private navigation detail")
+
+        page.goto = failed_goto
+        keep_active = asyncio.Event()
+        task = asyncio.create_task(keep_active.wait())
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=410,
+            telegram_user_id=42,
+            profile_dir=profile_dir,
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            status="workspace_verification_pending",
+            page=page,
+            task=task,
+            qr_scanned=True,
+            qr_scanned_seen=True,
+            phone_confirmation_pending=True,
+        )
+        broker._runtimes[runtime.auth_session_id] = runtime
+
+        async def current(subject, transition, *_args, **_kwargs):
+            assert transition is None
+            return subject
+
+        monkeypatch.setattr(broker, "_guarded_transition", current)
+        session = SimpleNamespace(
+            id=runtime.auth_session_id,
+            telegram_user_id=42,
+            profile_dir=str(profile_dir),
+            status=User1688AuthSessionStatus.WAITING_FOR_LOGIN.value,
+            last_error=None,
+            is_expired=False,
+        )
+        try:
+            with pytest.raises(AuthBrowserQrRefreshError) as failed:
+                await broker.start_fresh_qr_login_for_session(session)
+        finally:
+            keep_active.set()
+            await task
+
+        assert failed.value.code == "fresh_qr_navigation_failed"
+        assert failed.value.recoverable is True
+        assert runtime.fresh_qr_navigation_in_progress is False
+        assert runtime.qr_scanned_seen is True
+        assert runtime.phone_confirmation_pending is True
+        assert broker._runtimes == {runtime.auth_session_id: runtime}
+
+    asyncio.run(run())
+
+
+def test_explicit_fresh_qr_never_starts_a_missing_runtime(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        profile_root = tmp_path / "browser_profiles_commercial"
+        profile_dir = (profile_root / "client_42").resolve(strict=False)
+        profile_dir.mkdir(parents=True)
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
+        broker = User1688AuthBrowserBroker()
+        session = SimpleNamespace(
+            id=406,
+            telegram_user_id=42,
+            profile_dir=str(profile_dir),
+            status=User1688AuthSessionStatus.WAITING_FOR_LOGIN.value,
+            last_error=None,
+            is_expired=False,
+        )
+
+        with pytest.raises(AuthBrowserQrRefreshError) as exc_info:
+            await broker.start_fresh_qr_login_for_session(session)
+
+        assert exc_info.value.code == "fresh_qr_runtime_not_active"
+        assert broker._runtimes == {}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "login_url",
+    [
+        "http://login.1688.com/member/signin.htm",
+        "https://example.invalid/login",
+        "https://login.1688.com/member/signin.htm?token=secret",
+        "https://login.1688.com/member/signin.htm#fragment",
+        "https://login.1688.com:444/member/signin.htm",
+        "https://login.1688.com/not-the-approved-entry",
+        "https://user@login.1688.com/member/signin.htm",
+    ],
+)
+def test_explicit_fresh_qr_accepts_only_approved_login_entry(
+    monkeypatch,
+    login_url: str,
+) -> None:
+    monkeypatch.setenv("SUPPLIER_1688_AUTH_LOGIN_URL", login_url)
+
+    with pytest.raises(ValueError):
+        broker_module._approved_fresh_qr_login_url()
+
+
+def test_explicit_fresh_qr_allows_only_known_query_free_https_entries(
+    monkeypatch,
+) -> None:
+    for login_url in (
+        "https://login.1688.com/member/signin.htm",
+        "https://login.taobao.com/member/login.jhtml",
+    ):
+        monkeypatch.setenv("SUPPLIER_1688_AUTH_LOGIN_URL", login_url)
+        assert broker_module._approved_fresh_qr_login_url() == login_url
+
+
+def test_explicit_fresh_qr_route_calls_only_existing_runtime_action(
+    monkeypatch,
+) -> None:
+    async def run() -> None:
+        session = SimpleNamespace(id=17)
+
+        async def require_session(raw_token: str):
+            assert raw_token == "safe-token"
+            return session
+
+        class FakeBroker:
+            def __init__(self) -> None:
+                self.calls = []
+
+            async def start_fresh_qr_login_for_session(self, received_session):
+                self.calls.append(received_session)
+                return AuthBrowserStatusView(
+                    17,
+                    "waiting_for_scan",
+                    True,
+                    runtime_active=True,
+                )
+
+        broker = FakeBroker()
+        monkeypatch.setattr(
+            auth_1688_route,
+            "_require_accessible_auth_session",
+            require_session,
+        )
+        monkeypatch.setattr(
+            auth_1688_route,
+            "user_1688_auth_browser_broker",
+            broker,
+        )
+
+        response = await auth_1688_route.start_fresh_1688_qr_login(
+            "safe-token",
+            _email_otp_request(
+                action="fresh-qr",
+                origin="https://auth.example.com",
+            ),
+        )
+
+        assert response.status_code == 200
+        assert json.loads(response.body) == {
+            "ok": True,
+            "fresh_qr_started": True,
+            "status": "waiting_for_scan",
+            "screenshot_available": True,
+            "qr_expired": False,
+            "qr_scanned": False,
+            "phone_confirmation_pending": False,
+            "masked_email": None,
+            "email_code_request_cooldown_seconds": 0,
+            "message": None,
+        }
+        assert broker.calls == [session]
+
+    asyncio.run(run())
+
+
+def test_explicit_fresh_qr_route_is_post_only_and_requires_same_origin_action(
+    monkeypatch,
+) -> None:
+    async def run() -> None:
+        session = SimpleNamespace(id=17)
+        broker_calls: list[object] = []
+
+        async def require_session(_raw_token: str):
+            return session
+
+        class FakeBroker:
+            async def start_fresh_qr_login_for_session(self, received_session):
+                broker_calls.append(received_session)
+                return AuthBrowserStatusView(
+                    17,
+                    "waiting_for_scan",
+                    True,
+                    runtime_active=True,
+                )
+
+        monkeypatch.setattr(
+            auth_1688_route,
+            "_require_accessible_auth_session",
+            require_session,
+        )
+        monkeypatch.setattr(
+            auth_1688_route,
+            "user_1688_auth_browser_broker",
+            FakeBroker(),
+        )
+
+        route = next(
+            route
+            for route in auth_1688_route.router.routes
+            if getattr(route, "path", "")
+            == "/auth/1688/{raw_token}/start-fresh-qr"
+        )
+        assert route.methods == {"POST"}
+
+        with pytest.raises(Exception) as missing_csrf:
+            await auth_1688_route.start_fresh_1688_qr_login(
+                "safe-token",
+                _email_otp_request(csrf=False, action="fresh-qr"),
+            )
+        assert getattr(missing_csrf.value, "status_code", None) == 403
+
+        with pytest.raises(Exception) as wrong_action:
+            await auth_1688_route.start_fresh_1688_qr_login(
+                "safe-token",
+                _email_otp_request(action="email-otp"),
+            )
+        assert getattr(wrong_action.value, "status_code", None) == 403
+
+        with pytest.raises(Exception) as cross_origin:
+            await auth_1688_route.start_fresh_1688_qr_login(
+                "safe-token",
+                _email_otp_request(
+                    action="fresh-qr",
+                    origin="https://evil.example",
+                ),
+            )
+        assert getattr(cross_origin.value, "status_code", None) == 403
+        assert broker_calls == []
+
+    asyncio.run(run())
+
+
+def test_check_workspace_route_uses_read_only_broker_action(monkeypatch) -> None:
+    async def run() -> None:
+        session = SimpleNamespace(id=17)
+
+        async def require_session(raw_token: str):
+            assert raw_token == "safe-token"
+            return session
+
+        class FakeBroker:
+            def __init__(self) -> None:
+                self.calls = []
+
+            async def check_workspace_for_session(self, received_session):
+                self.calls.append(received_session)
+                return AuthBrowserStatusView(
+                    17,
+                    "workspace_verification_pending",
+                    True,
+                    runtime_active=True,
+                )
+
+        broker = FakeBroker()
+        monkeypatch.setattr(
+            auth_1688_route,
+            "_require_accessible_auth_session",
+            require_session,
+        )
+        monkeypatch.setattr(
+            auth_1688_route,
+            "user_1688_auth_browser_broker",
+            broker,
+        )
+
+        response = await auth_1688_route.check_1688_workspace("safe-token")
+
+        payload = json.loads(response.body)
+        assert response.status_code == 200
+        assert payload["status"] == "workspace_verification_pending"
+        assert payload["message"] == (
+            "1688 opened the Buyer Workspace, but login could not yet be "
+            "confirmed because the page did not finish loading or the "
+            "authenticated controls were unavailable."
+        )
+        assert broker.calls == [session]
+
+    asyncio.run(run())
+
+
 def test_auth_status_and_refresh_routes_expose_qr_state_and_call_broker(monkeypatch) -> None:
     async def run() -> None:
         session = SimpleNamespace(id=17, status="waiting_for_login", is_expired=False)
@@ -6419,12 +7379,16 @@ def test_auth_browser_html_has_separate_qr_refresh_and_full_screenshot_link() ->
     assert "Open full screenshot" in html
     assert "/auth/1688/safe-token/screenshot" in html
     assert "/auth/1688/safe-token/refresh-qr" in html
+    assert "/auth/1688/safe-token/start-fresh-qr" in html
     assert "/auth/1688/safe-token/restart" in html
     assert "/auth/1688/safe-token/check-login" in html
+    assert "/auth/1688/safe-token/check-workspace" in html
     assert '>Check login now</button>' in html
     assert "I confirmed login on my phone / Check login now" in html
     assert "I completed phone binding / Check login now" in html
     assert "Check verification status" in html
+    assert "Check workspace again" in html
+    assert "Start fresh QR login" in html
     assert "checkLoginButton.textContent=checkLoginLabel(currentState.status)" in html
     assert "Restart auth browser" in html
     assert "Request verification code" in html
@@ -6433,7 +7397,11 @@ def test_auth_browser_html_has_separate_qr_refresh_and_full_screenshot_link() ->
     assert "/auth/1688/safe-token/email-verification/request-code" in html
     assert "/auth/1688/safe-token/email-verification/submit-code" in html
     assert "X-1688-Auth-Action" in html
+    assert "'fresh-qr'" in html
     assert "method:'POST'" in html
+    assert "let actionError=''" in html
+    assert "else if(actionError)" in html
+    assert "data.status!==previousStatus){actionError='';}" in html
     assert (
         "if(!response.ok){if(data.status){render(data);}"
         "otpActionError=errorDetail(data);messageNode.textContent=otpActionError;"
@@ -6453,6 +7421,24 @@ def test_auth_browser_html_has_separate_qr_refresh_and_full_screenshot_link() ->
     assert "current_url" not in html
     assert "login_detection_reason" not in html
     assert "last_error" not in html
+
+    pending_html = auth_1688_route._auth_browser_page(
+        raw_token="safe-token",
+        masked_profile="client_****0017",
+        initial_status="workspace_verification_pending",
+        screenshot_available=True,
+    )
+    assert (
+        "1688 opened the Buyer Workspace, but login could not yet be confirmed "
+        "because the page did not finish loading or the authenticated controls "
+        "were unavailable."
+    ) in pending_html
+    assert '>Check workspace again</button>' in pending_html
+    assert 'id="start-fresh-qr" type="button" style=""' in pending_html
+    assert (
+        'id="refresh-qr" type="button" style="display:none"'
+        in pending_html
+    )
 
     email_html = auth_1688_route._auth_browser_page(
         raw_token="safe-token",
@@ -6495,6 +7481,7 @@ def test_auth_browser_html_has_separate_qr_refresh_and_full_screenshot_link() ->
             "I completed phone binding / Check login now",
         ),
         ("security_verification_required", "Check verification status"),
+        ("workspace_verification_pending", "Check workspace again"),
         ("waiting_for_scan", "Check login now"),
     ],
 )
@@ -6661,6 +7648,36 @@ def test_manual_check_missing_runtime_without_browser_starts_runtime(monkeypatch
         assert status.status == "browser_starting"
         assert status.runtime_active is True
         assert start_calls == [session]
+
+    asyncio.run(run())
+
+
+def test_workspace_reinspection_missing_runtime_never_starts_browser(
+    monkeypatch,
+) -> None:
+    async def run() -> None:
+        broker = User1688AuthBrowserBroker()
+
+        async def no_processes(_user_id: int):
+            return ()
+
+        async def forbidden_start(_session):
+            raise AssertionError("workspace reinspection must not start a runtime")
+
+        monkeypatch.setattr(broker_module, "_profile_process_ids", no_processes)
+        monkeypatch.setattr(broker, "start", forbidden_start)
+        session = SimpleNamespace(
+            id=47,
+            telegram_user_id=42,
+            status=User1688AuthSessionStatus.WAITING_FOR_LOGIN.value,
+            last_error=None,
+        )
+
+        status = await broker.check_workspace_for_session(session)
+
+        assert status.status == "waiting"
+        assert status.runtime_active is False
+        assert broker._runtimes == {}
 
     asyncio.run(run())
 

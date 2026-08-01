@@ -44,6 +44,7 @@ _PHONE_BINDING_AMBIGUOUS_MESSAGE = (
 )
 _EMAIL_OTP_ACTION_HEADER = "x-1688-auth-action"
 _EMAIL_OTP_ACTION_HEADER_VALUE = "email-otp"
+_FRESH_QR_ACTION_HEADER_VALUE = "fresh-qr"
 _EMAIL_OTP_PATTERN = re.compile(r"[0-9]{6}")
 
 AUTH_1688_SUCCESS_TITLE = "Подключение 1688"
@@ -101,6 +102,18 @@ async def check_1688_login(raw_token: str) -> JSONResponse:
         if str(session.status) != "expired":
             await mark_auth_session_expired(session.id)
         raise _expired_auth_token_error()
+    return JSONResponse(
+        {"ok": True, **_status_payload(status)},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.post("/auth/1688/{raw_token}/check-workspace")
+async def check_1688_workspace(raw_token: str) -> JSONResponse:
+    session = await _require_accessible_auth_session(raw_token)
+    status = await user_1688_auth_browser_broker.check_workspace_for_session(
+        session
+    )
     return JSONResponse(
         {"ok": True, **_status_payload(status)},
         headers={"Cache-Control": "no-store"},
@@ -253,6 +266,37 @@ async def refresh_1688_qr(raw_token: str) -> JSONResponse:
     )
 
 
+@router.post("/auth/1688/{raw_token}/start-fresh-qr")
+async def start_fresh_1688_qr_login(
+    raw_token: str,
+    request: Request,
+) -> JSONResponse:
+    _require_auth_action_request(request, _FRESH_QR_ACTION_HEADER_VALUE)
+    session = await _require_accessible_auth_session(raw_token)
+    try:
+        status = (
+            await user_1688_auth_browser_broker.start_fresh_qr_login_for_session(
+                session
+            )
+        )
+    except AuthBrowserQrRefreshError as exc:
+        return JSONResponse(
+            {
+                "ok": False,
+                "error": exc.code,
+                "status": exc.status,
+                "recoverable": exc.recoverable,
+                "message": _operation_error_message(exc.code),
+            },
+            status_code=409,
+            headers={"Cache-Control": "no-store"},
+        )
+    return JSONResponse(
+        {"ok": True, "fresh_qr_started": True, **_status_payload(status)},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @router.post("/auth/1688/{raw_token}/restart")
 async def restart_1688_auth_browser(raw_token: str) -> JSONResponse:
     session = await _require_accessible_auth_session(raw_token)
@@ -381,7 +425,11 @@ def _expired_auth_token_error() -> HTTPException:
 
 
 def _require_email_otp_action_request(request: Request) -> None:
-    if request.headers.get(_EMAIL_OTP_ACTION_HEADER, "") != _EMAIL_OTP_ACTION_HEADER_VALUE:
+    _require_auth_action_request(request, _EMAIL_OTP_ACTION_HEADER_VALUE)
+
+
+def _require_auth_action_request(request: Request, expected_action: str) -> None:
+    if request.headers.get(_EMAIL_OTP_ACTION_HEADER, "") != expected_action:
         raise HTTPException(
             status_code=403,
             detail={"code": "csrf_check_failed", "message": "This action request is not allowed."},
@@ -571,8 +619,10 @@ def _auth_browser_page(
     status_path = f"/auth/1688/{encoded_token}/status"
     screenshot_path = f"/auth/1688/{encoded_token}/screenshot"
     refresh_qr_path = f"/auth/1688/{encoded_token}/refresh-qr"
+    fresh_qr_path = f"/auth/1688/{encoded_token}/start-fresh-qr"
     restart_path = f"/auth/1688/{encoded_token}/restart"
     check_login_path = f"/auth/1688/{encoded_token}/check-login"
+    check_workspace_path = f"/auth/1688/{encoded_token}/check-workspace"
     request_email_code_path = (
         f"/auth/1688/{encoded_token}/email-verification/request-code"
     )
@@ -607,6 +657,14 @@ def _auth_browser_page(
     image_style = "" if screenshot_available and not initial_challenge else "display:none"
     image_src = screenshot_path if screenshot_available else ""
     restart_style = "" if initial_status in {"failed", "stale_runtime"} else "display:none"
+    fresh_qr_style = (
+        "" if initial_status == "workspace_verification_pending" else "display:none"
+    )
+    refresh_qr_style = (
+        "display:none"
+        if initial_challenge or initial_status == "workspace_verification_pending"
+        else ""
+    )
     screenshot_link_style = "display:none" if initial_challenge else ""
     email_style = "" if initial_status == "email_verification_required" else "display:none"
     return (
@@ -649,8 +707,9 @@ def _auth_browser_page(
         "      </section>\n"
         '      <div class="actions">\n'
         '        <button class="secondary" id="refresh-status" type="button">Refresh status</button>\n'
-        '        <button id="refresh-qr" type="button">Refresh 1688 QR</button>\n'
+        f'        <button id="refresh-qr" type="button" style="{refresh_qr_style}">Refresh 1688 QR</button>\n'
         f'        <button class="secondary" id="check-login" type="button">{check_login_label}</button>\n'
+        f'        <button id="start-fresh-qr" type="button" style="{fresh_qr_style}">Start fresh QR login</button>\n'
         f'        <button class="secondary" id="restart-browser" type="button" style="{restart_style}">Restart auth browser</button>\n'
         f'        <a class="full-link" id="full-screenshot" href="{escape(screenshot_path)}" target="_blank" rel="noopener" style="{screenshot_link_style}">Open full screenshot</a>\n'
         "      </div>\n"
@@ -662,8 +721,10 @@ def _auth_browser_page(
         f"      const statusUrl = {json.dumps(status_path)};\n"
         f"      const screenshotUrl = {json.dumps(screenshot_path)};\n"
         f"      const refreshQrUrl = {json.dumps(refresh_qr_path)};\n"
+        f"      const freshQrUrl = {json.dumps(fresh_qr_path)};\n"
         f"      const restartUrl = {json.dumps(restart_path)};\n"
         f"      const checkLoginUrl = {json.dumps(check_login_path)};\n"
+        f"      const checkWorkspaceUrl = {json.dumps(check_workspace_path)};\n"
         f"      const requestEmailCodeUrl = {json.dumps(request_email_code_path)};\n"
         f"      const submitEmailCodeUrl = {json.dumps(submit_email_code_path)};\n"
         "      const statusNode = document.getElementById('auth-status');\n"
@@ -671,6 +732,7 @@ def _auth_browser_page(
         "      const shot = document.getElementById('auth-shot');\n"
         "      const fullScreenshotLink = document.getElementById('full-screenshot');\n"
         "      const refreshQrButton = document.getElementById('refresh-qr');\n"
+        "      const freshQrButton = document.getElementById('start-fresh-qr');\n"
         "      const checkLoginButton = document.getElementById('check-login');\n"
         "      const restartButton = document.getElementById('restart-browser');\n"
         "      const emailPanel = document.getElementById('email-verification');\n"
@@ -680,16 +742,16 @@ def _auth_browser_page(
         "      const otpInput = document.getElementById('email-code');\n"
         "      const cooldownNode = document.getElementById('request-cooldown');\n"
         "      let timer=null;\n"
-        "      let cooldownTimer=null;let cooldownUntil=0;let otpBusy=false;let otpActionError='';\n"
+        "      let cooldownTimer=null;let cooldownUntil=0;let otpBusy=false;let otpActionError='';let actionError='';\n"
         "      function stopPolling(message){if(timer!==null){clearInterval(timer);timer=null;}if(message){messageNode.textContent=message;messageNode.className='warning';}}\n"
         f"      const securityVerificationMessage = {json.dumps(_SECURITY_VERIFICATION_MESSAGE)};\n"
         f"      const emailVerificationMessage = {json.dumps(_EMAIL_VERIFICATION_MESSAGE)};\n"
         f"      const phoneBindingRequiredMessage = {json.dumps(_PHONE_BINDING_REQUIRED_MESSAGE)};\n"
-        "      function checkLoginLabel(status){if(status==='waiting_for_phone_confirm'){return 'I confirmed login on my phone / Check login now';}if(status==='phone_binding_required'){return 'I completed phone binding / Check login now';}if(status==='security_verification_required'){return 'Check verification status';}return 'Check login now';}\n"
+        "      function checkLoginLabel(status){if(status==='workspace_verification_pending'){return 'Check workspace again';}if(status==='waiting_for_phone_confirm'){return 'I confirmed login on my phone / Check login now';}if(status==='phone_binding_required'){return 'I completed phone binding / Check login now';}if(status==='security_verification_required'){return 'Check verification status';}return 'Check login now';}\n"
         "      function updateCooldown(){const remaining=Math.max(0,Math.ceil((cooldownUntil-Date.now())/1000));cooldownNode.textContent=remaining>0?'Request another code in '+remaining+'s':'';requestEmailButton.disabled=otpBusy||remaining>0;if(remaining<=0&&cooldownTimer!==null){clearInterval(cooldownTimer);cooldownTimer=null;}}\n"
         "      function startCooldown(seconds){const value=Math.max(0,Number(seconds)||0);if(value<=0){updateCooldown();return;}cooldownUntil=Math.max(cooldownUntil,Date.now()+value*1000);if(cooldownTimer===null){cooldownTimer=setInterval(updateCooldown,250);}updateCooldown();}\n"
         "      function setOtpBusy(value){otpBusy=Boolean(value);submitEmailButton.disabled=otpBusy;otpInput.disabled=otpBusy;updateCooldown();}\n"
-        "      function render(data){currentState={...currentState,...data};const email=currentState.status==='email_verification_required';const phoneBinding=currentState.status==='phone_binding_required';const challenge=email||phoneBinding||currentState.status==='security_verification_required';statusNode.textContent=currentState.status||initialStatus;checkLoginButton.textContent=checkLoginLabel(currentState.status);emailPanel.style.display=email?'block':'none';maskedEmailNode.textContent=currentState.masked_email?'Email: '+currentState.masked_email:'';restartButton.style.display=(currentState.status==='failed'||currentState.status==='stale_runtime')?'inline-block':'none';refreshQrButton.style.display=challenge?'none':'inline-block';fullScreenshotLink.style.display=challenge?'none':'inline';if(currentState.email_code_request_cooldown_seconds){startCooldown(currentState.email_code_request_cooldown_seconds);}if(currentState.screenshot_available&&!challenge){shot.style.display='block';shot.src=screenshotUrl+'?v='+Date.now();}else{shot.style.display='none';shot.removeAttribute('src');}if(currentState.status==='connected'){otpActionError='';emailPanel.style.display='none';messageNode.textContent='Connected. Return to Telegram and run /browser_status_1688.';messageNode.className='success';stopPolling();}else if(email){messageNode.textContent=otpActionError||emailVerificationMessage;messageNode.className='warning';}else if(phoneBinding){messageNode.textContent=otpActionError||currentState.message||phoneBindingRequiredMessage;messageNode.className='warning';}else if(currentState.status==='security_verification_required'){messageNode.textContent=otpActionError||securityVerificationMessage;if(!otpActionError&&currentState.message){messageNode.textContent=currentState.message;}messageNode.className='warning';}else if(currentState.status==='waiting_for_phone_confirm'){messageNode.textContent=otpActionError||'QR scanned. Confirm login on your phone.';if(!otpActionError&&currentState.message){messageNode.textContent=currentState.message;}messageNode.className='warning';}else if(currentState.status==='stale_runtime'){stopPolling(otpActionError||currentState.message||'The login browser is unavailable. Use Restart auth browser.');}else if(currentState.status==='failed'){stopPolling(otpActionError||currentState.message||'The auth browser failed. Use Restart auth browser.');}else if(currentState.message){messageNode.textContent=currentState.message;messageNode.className='warning';}}\n"
+        "      function render(data){const previousStatus=currentState.status;currentState={...currentState,...data};if(actionError&&data.status&&data.status!==previousStatus){actionError='';}const email=currentState.status==='email_verification_required';const phoneBinding=currentState.status==='phone_binding_required';const workspacePending=currentState.status==='workspace_verification_pending';const challenge=email||phoneBinding||currentState.status==='security_verification_required';statusNode.textContent=currentState.status||initialStatus;checkLoginButton.textContent=checkLoginLabel(currentState.status);emailPanel.style.display=email?'block':'none';maskedEmailNode.textContent=currentState.masked_email?'Email: '+currentState.masked_email:'';restartButton.style.display=(currentState.status==='failed'||currentState.status==='stale_runtime')?'inline-block':'none';refreshQrButton.style.display=(challenge||workspacePending)?'none':'inline-block';freshQrButton.style.display=workspacePending?'inline-block':'none';fullScreenshotLink.style.display=challenge?'none':'inline';if(currentState.email_code_request_cooldown_seconds){startCooldown(currentState.email_code_request_cooldown_seconds);}if(currentState.screenshot_available&&!challenge){shot.style.display='block';shot.src=screenshotUrl+'?v='+Date.now();}else{shot.style.display='none';shot.removeAttribute('src');}if(currentState.status==='connected'){otpActionError='';actionError='';emailPanel.style.display='none';messageNode.textContent='Connected. Return to Telegram and run /browser_status_1688.';messageNode.className='success';stopPolling();}else if(actionError){messageNode.textContent=actionError;messageNode.className='warning';}else if(workspacePending){messageNode.textContent=currentState.message||'1688 opened the Buyer Workspace, but login could not yet be confirmed because the page did not finish loading or the authenticated controls were unavailable.';messageNode.className='warning';}else if(email){messageNode.textContent=otpActionError||emailVerificationMessage;messageNode.className='warning';}else if(phoneBinding){messageNode.textContent=otpActionError||currentState.message||phoneBindingRequiredMessage;messageNode.className='warning';}else if(currentState.status==='security_verification_required'){messageNode.textContent=otpActionError||securityVerificationMessage;if(!otpActionError&&currentState.message){messageNode.textContent=currentState.message;}messageNode.className='warning';}else if(currentState.status==='waiting_for_phone_confirm'){messageNode.textContent=otpActionError||'QR scanned. Confirm login on your phone.';if(!otpActionError&&currentState.message){messageNode.textContent=currentState.message;}messageNode.className='warning';}else if(currentState.status==='stale_runtime'){stopPolling(otpActionError||currentState.message||'The login browser is unavailable. Use Restart auth browser.');}else if(currentState.status==='failed'){stopPolling(otpActionError||currentState.message||'The auth browser failed. Use Restart auth browser.');}else if(currentState.message){messageNode.textContent=currentState.message;messageNode.className='warning';}}\n"
         "      function errorDetail(data){const detail=data&&data.detail;if(detail&&typeof detail==='object'){return detail.message||detail.code;}return detail||data.message||data.error||'Request failed';}\n"
         "      async function refreshAuth(){\n"
         "        try {\n"
@@ -697,23 +759,25 @@ def _auth_browser_page(
         "          const data = await response.json();\n"
         "          if(!response.ok){statusNode.textContent='expired';stopPolling(errorDetail(data));return;}\n"
         "          render(data);\n"
-        "        } catch (error) { messageNode.textContent='Status request failed: '+error;messageNode.className='warning'; }\n"
+        "        } catch (_error) { messageNode.textContent=actionError||'Status request failed. Retry once.';messageNode.className='warning'; }\n"
         "      }\n"
-        "      async function postAction(url,button){\n"
+        "      async function postAction(url,button,actionHeader=''){\n"
         "        button.disabled=true;\n"
         "        try {\n"
-        "          const response=await fetch(url,{method:'POST',cache:'no-store'});\n"
+        "          const headers=actionHeader?{'X-1688-Auth-Action':actionHeader}:{};\n"
+        "          const response=await fetch(url,{method:'POST',cache:'no-store',credentials:'same-origin',headers});\n"
         "          const data=await response.json();\n"
-        "          if(!response.ok){messageNode.textContent=errorDetail(data);messageNode.className='warning';if(data.status){render(data);}return;}\n"
-        "          messageNode.textContent=data.restarted?'Auth browser restarted. Waiting for a new screenshot.':(url===checkLoginUrl?'Login state checked.':'1688 QR refreshed.');messageNode.className='success';render(data);if(timer===null&&data.status!=='connected'&&data.status!=='failed'){timer=setInterval(refreshAuth,4000);}\n"
-        "        } catch (error) { messageNode.textContent='Request failed: '+error;messageNode.className='warning'; }\n"
+        "          if(!response.ok){if(data.status){render(data);}actionError=errorDetail(data);messageNode.textContent=actionError;messageNode.className='warning';return;}\n"
+        "          actionError='';messageNode.textContent=data.restarted?'Auth browser restarted. Waiting for a new screenshot.':(data.fresh_qr_started?'Fresh QR login started.':(url===checkWorkspaceUrl?'Workspace checked.':(url===checkLoginUrl?'Login state checked.':'1688 QR refreshed.')));messageNode.className='success';render(data);if(timer===null&&data.status!=='connected'&&data.status!=='failed'){timer=setInterval(refreshAuth,4000);}\n"
+        "        } catch (_error) { actionError='Request failed. Retry once.';messageNode.textContent=actionError;messageNode.className='warning'; }\n"
         "        finally { button.disabled=false; }\n"
         "      }\n"
         "      async function requestEmailCode(){otpActionError='';setOtpBusy(true);try{const response=await fetch(requestEmailCodeUrl,{method:'POST',cache:'no-store',credentials:'same-origin',headers:{'X-1688-Auth-Action':'email-otp'}});const data=await response.json();if(data.retry_after_seconds){startCooldown(data.retry_after_seconds);}if(!response.ok){if(data.status){render(data);}otpActionError=errorDetail(data);messageNode.textContent=otpActionError;messageNode.className='warning';return;}render(data);messageNode.textContent=data.message||'Verification code requested. Check your email.';messageNode.className='success';}catch(_error){otpActionError='Request failed. Retry once.';messageNode.textContent=otpActionError;messageNode.className='warning';}finally{setOtpBusy(false);}}\n"
         "      async function submitEmailCode(){let code=otpInput.value;if(!/^[0-9]{6}$/.test(code)){messageNode.textContent='Enter exactly six digits.';messageNode.className='warning';return;}otpActionError='';setOtpBusy(true);try{const response=await fetch(submitEmailCodeUrl,{method:'POST',cache:'no-store',credentials:'same-origin',headers:{'Content-Type':'application/json','X-1688-Auth-Action':'email-otp'},body:JSON.stringify({code})});const data=await response.json();if(!response.ok){if(data.status){render(data);}otpActionError=errorDetail(data);messageNode.textContent=otpActionError;messageNode.className='warning';return;}render(data);messageNode.textContent=data.message||'Verification submitted. Checking login status.';messageNode.className='success';if(timer===null&&data.status!=='connected'&&data.status!=='failed'){timer=setInterval(refreshAuth,4000);}await refreshAuth();}catch(_error){otpActionError='Submission failed. Retry once.';messageNode.textContent=otpActionError;messageNode.className='warning';}finally{code='';otpInput.value='';setOtpBusy(false);}}\n"
         "      document.getElementById('refresh-status').addEventListener('click', refreshAuth);\n"
         "      refreshQrButton.addEventListener('click',()=>postAction(refreshQrUrl,refreshQrButton));\n"
-        "      checkLoginButton.addEventListener('click',()=>postAction(checkLoginUrl,checkLoginButton));\n"
+        "      checkLoginButton.addEventListener('click',()=>postAction(currentState.status==='workspace_verification_pending'?checkWorkspaceUrl:checkLoginUrl,checkLoginButton));\n"
+        "      freshQrButton.addEventListener('click',()=>postAction(freshQrUrl,freshQrButton,'fresh-qr'));\n"
         "      restartButton.addEventListener('click',()=>postAction(restartUrl,restartButton));\n"
         "      requestEmailButton.addEventListener('click',requestEmailCode);\n"
         "      submitEmailButton.addEventListener('click',submitEmailCode);\n"
@@ -778,6 +842,8 @@ def _public_masked_email(value: object) -> str | None:
 
 def _check_login_button_label(status: object) -> str:
     value = str(status or "")
+    if value == "workspace_verification_pending":
+        return "Check workspace again"
     if value == "waiting_for_phone_confirm":
         return "I confirmed login on my phone / Check login now"
     if value == "phone_binding_required":
@@ -855,6 +921,12 @@ def _public_status_message(
         return _PHONE_BINDING_REQUIRED_MESSAGE
     if value == "security_verification_required":
         return _SECURITY_VERIFICATION_MESSAGE
+    if value == "workspace_verification_pending":
+        return (
+            "1688 opened the Buyer Workspace, but login could not yet be confirmed "
+            "because the page did not finish loading or the authenticated controls "
+            "were unavailable."
+        )
     if value == "failed":
         if str(failure_reason or "") == "auth_browser_display_unavailable":
             return (
@@ -883,6 +955,28 @@ def _operation_error_message(code: str) -> str:
         ),
         "qr_refresh_control_not_found": "The 1688 QR refresh control was not found. Refresh status or restart the auth browser.",
         "qr_refresh_failed": "The 1688 QR refresh failed. Restart the auth browser and retry.",
+        "fresh_qr_runtime_not_active": (
+            "The current login browser is no longer active. Start a new login session."
+        ),
+        "fresh_qr_login_entry_not_approved": (
+            "The configured QR login entry is not approved for safe navigation."
+        ),
+        "auth_session_not_current": _EXPIRED_LINK_MESSAGE,
+        "auth_session_profile_mismatch": (
+            "The current login session does not own the expected browser profile."
+        ),
+        "fresh_qr_navigation_in_progress": (
+            "A fresh QR request is already running. Wait for it to finish."
+        ),
+        "fresh_qr_rate_limited": (
+            "A fresh QR request was just made. Wait briefly before retrying."
+        ),
+        "fresh_qr_navigation_failed": (
+            "The existing login page could not open the approved QR entry. Retry once."
+        ),
+        "fresh_qr_runtime_changed": (
+            "The login runtime changed during navigation. Start a new login session."
+        ),
         "security_verification_in_progress": _SECURITY_VERIFICATION_MESSAGE,
     }
     return messages.get(str(code), "The auth browser request could not be completed.")

@@ -43,6 +43,7 @@ AuthBrowserPublicStatus = Literal[
     "email_verification_required",
     "connected",
     "login_required",
+    "workspace_verification_pending",
     "stale_runtime",
     "failed",
 ]
@@ -50,6 +51,8 @@ AuthBrowserPublicStatus = Literal[
 _POST_CONFIRM_CHECK_ATTEMPTS = 3
 _POST_CONFIRM_CHECK_DELAY_SECONDS = 1.0
 _CHALLENGE_REINSPECTION_DELAYS_SECONDS = (0.25, 0.75)
+_WORKSPACE_STABILIZATION_DELAYS_SECONDS = (2.0, 2.0, 2.0, 2.0, 2.0, 2.0)
+_FRESH_QR_REQUEST_COOLDOWN_SECONDS = 15.0
 _EMAIL_CODE_REQUEST_COOLDOWN_SECONDS = 60
 _EMAIL_CODE_REQUEST_CONFIRM_DELAYS_SECONDS = (0.0, 0.25, 0.75)
 _EMAIL_OTP_SUBMIT_CONFIRM_DELAYS_SECONDS = (0.0, 0.25, 0.75, 1.5)
@@ -465,6 +468,21 @@ _SENSITIVE_URL_KEY_PARTS = (
 
 
 @dataclass(frozen=True, slots=True)
+class _AuthRenderingDiagnostics:
+    document_ready_state: str = "unavailable"
+    body_present: bool = False
+    body_child_count_bucket: str = "zero"
+    visible_body_text_length_bucket: str = "empty"
+    document_height_bucket: str = "unknown"
+    visible_content_region: str = "unknown"
+    buyer_workspace_title_heading_marker_count: int = 0
+    authenticated_account_avatar_marker_count: int = 0
+    authenticated_navigation_marker_count: int = 0
+    order_dashboard_marker_count: int = 0
+    login_challenge_marker_categories: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class AuthPageDetection:
     status: AuthBrowserPublicStatus
     current_url: str
@@ -483,6 +501,9 @@ class AuthPageDetection:
     url_query_present: bool = False
     url_security_token_redacted: bool = False
     title_category: str = "none"
+    rendering: _AuthRenderingDiagnostics = field(
+        default_factory=_AuthRenderingDiagnostics
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -543,6 +564,10 @@ class AuthBrowserEmailOtpError(RuntimeError):
         super().__init__(self.code)
 
 
+class _AuthWorkspaceStabilizationStopped(RuntimeError):
+    pass
+
+
 @dataclass(slots=True)
 class _AuthBrowserRuntime:
     auth_session_id: int
@@ -574,6 +599,8 @@ class _AuthBrowserRuntime:
     email_code_requested_at: datetime | None = None
     suppress_challenge_screenshots: bool = False
     post_otp_reason_code: str | None = None
+    fresh_qr_navigation_in_progress: bool = False
+    fresh_qr_last_requested_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -597,6 +624,13 @@ class _AuthSurfaceClassification:
     classification: AuthBrowserPublicStatus
     decision: str
     matched_markers: tuple[str, ...] = ()
+    inspection_attempt: int = 1
+    elapsed_time_bucket: str = "initial"
+    page_or_frame_replacement_observed: bool = False
+    rendering: _AuthRenderingDiagnostics = field(
+        default_factory=_AuthRenderingDiagnostics
+    )
+    selected_final_reason: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -735,6 +769,9 @@ class User1688AuthBrowserBroker:
     async def check_login_for_session(
         self,
         session: User1688AuthSessionView,
+        *,
+        allow_start_if_missing: bool = True,
+        read_only_reinspection: bool = False,
     ) -> AuthBrowserStatusView:
         async with self._lock:
             self._prune_finished_locked()
@@ -768,7 +805,11 @@ class User1688AuthBrowserBroker:
             status = await self.get_runtime_state(session)
             if status.status in {"connected", "failed", "stale_runtime"}:
                 return status
-            return await self.start(session)
+            return (
+                await self.start(session)
+                if allow_start_if_missing
+                else status
+            )
         if not await self._manual_check_runtime_is_current(session, runtime):
             _log_auth_event(
                 "manual_check_revalidation_failed",
@@ -813,13 +854,23 @@ class User1688AuthBrowserBroker:
                 )
             if not runtime_matches:
                 return await self.get_runtime_state(session)
-            inspection = await _inspect_auth_context_pages(
-                page,
-                auth_flow_started=True,
-                qr_scanned_seen=runtime.qr_scanned_seen,
-                sleep=self._sleep,
-                capture_screenshot=not runtime.suppress_challenge_screenshots,
-            )
+            try:
+                inspection = await self._inspect_runtime_context(
+                    runtime,
+                    page,
+                    auth_flow_started=True,
+                    qr_scanned_seen=runtime.qr_scanned_seen,
+                    capture_screenshot=not runtime.suppress_challenge_screenshots,
+                )
+            except AuthBrowserQrRefreshError as exc:
+                if exc.code != "auth_session_not_current":
+                    raise
+                return replace(
+                    await self.get_runtime_state(session),
+                    status="stale_runtime",
+                    last_error="auth_session_no_longer_active",
+                    login_detection_reason="auth_session_no_longer_active",
+                )
             await _log_auth_inspection(runtime, "manual_check_warm_inspection", inspection)
             if inspection.detection.status == "connected" and inspection.page is not page:
                 await self._set_runtime_page(runtime, inspection.page)
@@ -838,12 +889,34 @@ class User1688AuthBrowserBroker:
             )
             if (
                 not authenticated_candidate
+                and not read_only_reinspection
                 and runtime.qr_scanned_seen
                 and inspection.detection.status not in _SECURITY_CHALLENGE_STATUSES
+                and inspection.detection.status != "workspace_verification_pending"
                 and runtime.status not in _SECURITY_CHALLENGE_STATUSES
             ):
-                await self._verify_post_confirm_login(runtime, inspection.page)
+                try:
+                    await self._verify_post_confirm_login(runtime, inspection.page)
+                except AuthBrowserQrRefreshError as exc:
+                    if exc.code != "auth_session_not_current":
+                        raise
+                    return replace(
+                        await self.get_runtime_state(session),
+                        status="stale_runtime",
+                        last_error="auth_session_no_longer_active",
+                        login_detection_reason="auth_session_no_longer_active",
+                    )
         return await self.get_runtime_state(session)
+
+    async def check_workspace_for_session(
+        self,
+        session: User1688AuthSessionView,
+    ) -> AuthBrowserStatusView:
+        return await self.check_login_for_session(
+            session,
+            allow_start_if_missing=False,
+            read_only_reinspection=True,
+        )
 
     async def _manual_check_runtime_is_current(
         self,
@@ -880,6 +953,84 @@ class User1688AuthBrowserBroker:
                 and not runtime.stopping
             )
 
+    async def _workspace_stabilization_runtime_is_current(
+        self,
+        runtime: _AuthBrowserRuntime,
+        *,
+        allow_cold_verification: bool = False,
+    ) -> bool:
+        async with self._lock:
+            task = runtime.task
+            runtime_matches = (
+                self._runtimes.get(runtime.auth_session_id) is runtime
+                and task is not None
+                and not task.done()
+                and not runtime.stopping
+                and runtime.status not in {"connected", "failed"}
+                and (
+                    allow_cold_verification
+                    or not runtime.cold_verification_requested
+                )
+            )
+        if not runtime_matches:
+            return False
+        if await self._guarded_transition(
+            runtime,
+            None,
+            _as_utc(self._clock()) or _utc_now(),
+            runtime_owned=True,
+        ) is None:
+            return False
+        async with self._lock:
+            task = runtime.task
+            return (
+                self._runtimes.get(runtime.auth_session_id) is runtime
+                and task is not None
+                and not task.done()
+                and not runtime.stopping
+                and runtime.status not in {"connected", "failed"}
+                and (
+                    allow_cold_verification
+                    or not runtime.cold_verification_requested
+                )
+            )
+
+    async def _inspect_runtime_context(
+        self,
+        runtime: _AuthBrowserRuntime,
+        primary_page: Any,
+        *,
+        auth_flow_started: bool,
+        qr_scanned_seen: bool,
+        capture_screenshot: bool = True,
+        email_otp_action: bool = False,
+        allow_cold_verification: bool = False,
+    ) -> _AuthPageInspection:
+        try:
+            return await _inspect_auth_context_pages(
+                primary_page,
+                auth_flow_started=auth_flow_started,
+                qr_scanned_seen=qr_scanned_seen,
+                sleep=self._sleep,
+                capture_screenshot=capture_screenshot,
+                revalidate_stabilization=lambda: (
+                    self._workspace_stabilization_runtime_is_current(
+                        runtime,
+                        allow_cold_verification=allow_cold_verification,
+                    )
+                ),
+            )
+        except _AuthWorkspaceStabilizationStopped as exc:
+            if email_otp_action:
+                raise AuthBrowserEmailOtpError(
+                    "auth_session_not_current",
+                    status=runtime.status,
+                ) from exc
+            raise AuthBrowserQrRefreshError(
+                "auth_session_not_current",
+                status=runtime.status,
+            ) from exc
+
     async def request_email_verification_code_for_session(
         self,
         session: User1688AuthSessionView,
@@ -898,12 +1049,13 @@ class User1688AuthBrowserBroker:
             runtime, page = await self._require_live_email_otp_runtime(session)
             async with runtime.page_lock:
                 await self._revalidate_email_otp_runtime(runtime, page)
-                inspection = await _inspect_auth_context_pages(
+                inspection = await self._inspect_runtime_context(
+                    runtime,
                     page,
                     auth_flow_started=True,
                     qr_scanned_seen=runtime.qr_scanned_seen,
-                    sleep=self._sleep,
                     capture_screenshot=not runtime.suppress_challenge_screenshots,
+                    email_otp_action=True,
                 )
                 diagnostics.update(
                     page_url=inspection.detection.current_url,
@@ -1064,12 +1216,13 @@ class User1688AuthBrowserBroker:
                     page,
                     reason_prefix="email_otp",
                 )
-                inspection = await _inspect_auth_context_pages(
+                inspection = await self._inspect_runtime_context(
+                    runtime,
                     page,
                     auth_flow_started=True,
                     qr_scanned_seen=runtime.qr_scanned_seen,
-                    sleep=self._sleep,
                     capture_screenshot=not runtime.suppress_challenge_screenshots,
+                    email_otp_action=True,
                 )
                 await _log_auth_inspection(
                     runtime,
@@ -1360,12 +1513,13 @@ class User1688AuthBrowserBroker:
             if captcha:
                 return "email_otp_captcha_detected", "captcha_detected"
             rejection_code, rejection_category = await _email_otp_rejection_evidence(page)
-            inspection = await _inspect_auth_context_pages(
+            inspection = await self._inspect_runtime_context(
+                runtime,
                 page,
                 auth_flow_started=True,
                 qr_scanned_seen=runtime.qr_scanned_seen,
-                sleep=self._sleep,
                 capture_screenshot=False,
+                email_otp_action=True,
             )
             await _log_auth_inspection(
                 runtime,
@@ -1692,11 +1846,11 @@ class User1688AuthBrowserBroker:
         probe_page = primary_page
         navigated = False
         for attempt in range(_POST_CONFIRM_CHECK_ATTEMPTS):
-            inspection = await _inspect_auth_context_pages(
+            inspection = await self._inspect_runtime_context(
+                runtime,
                 probe_page,
                 auth_flow_started=True,
                 qr_scanned_seen=True,
-                sleep=self._sleep,
                 capture_screenshot=not runtime.suppress_challenge_screenshots,
             )
             await _log_auth_inspection(
@@ -1823,11 +1977,11 @@ class User1688AuthBrowserBroker:
                         and _runtime_is_active(active_runtime)
                     )
                 if runtime_matches:
-                    inspection = await _inspect_auth_context_pages(
+                    inspection = await self._inspect_runtime_context(
+                        active_runtime,
                         active_page,
                         auth_flow_started=True,
                         qr_scanned_seen=active_runtime.qr_scanned_seen,
-                        sleep=self._sleep,
                         capture_screenshot=not active_runtime.suppress_challenge_screenshots,
                     )
                     await _log_auth_inspection(
@@ -1920,11 +2074,11 @@ class User1688AuthBrowserBroker:
                 if self._runtimes.get(session.id) is not runtime or runtime.page is not page:
                     raise AuthBrowserQrRefreshError("auth_browser_runtime_not_active")
             try:
-                preflight = await _inspect_auth_context_pages(
+                preflight = await self._inspect_runtime_context(
+                    runtime,
                     page,
                     auth_flow_started=True,
                     qr_scanned_seen=runtime.qr_scanned_seen,
-                    sleep=self._sleep,
                     capture_screenshot=not runtime.suppress_challenge_screenshots,
                 )
                 await _log_auth_inspection(runtime, "qr_refresh_preflight_inspection", preflight)
@@ -1946,11 +2100,11 @@ class User1688AuthBrowserBroker:
                 if not clicked:
                     fallback_reason = await _reload_or_navigate_login(page)
                 await self._sleep(1.5)
-                inspection = await _inspect_auth_context_pages(
+                inspection = await self._inspect_runtime_context(
+                    runtime,
                     page,
                     auth_flow_started=True,
                     qr_scanned_seen=runtime.qr_scanned_seen,
-                    sleep=self._sleep,
                     capture_screenshot=not runtime.suppress_challenge_screenshots,
                 )
             except AuthBrowserQrRefreshError:
@@ -1976,6 +2130,219 @@ class User1688AuthBrowserBroker:
 
     async def refresh_qr(self, session: User1688AuthSessionView) -> AuthBrowserStatusView:
         return await self.refresh_qr_for_session(session)
+
+    async def start_fresh_qr_login_for_session(
+        self,
+        session: User1688AuthSessionView,
+    ) -> AuthBrowserStatusView:
+        db_status = str(session.status or "").strip()
+        if (
+            bool(getattr(session, "is_expired", False))
+            or db_status
+            in {
+                User1688AuthSessionStatus.EXPIRED.value,
+                User1688AuthSessionStatus.REVOKED.value,
+            }
+        ):
+            raise AuthBrowserQrRefreshError("auth_session_not_restartable")
+        if db_status == User1688AuthSessionStatus.CONNECTED.value:
+            raise AuthBrowserQrRefreshError("auth_session_connected", status="connected")
+        if db_status == User1688AuthSessionStatus.FAILED.value:
+            raise AuthBrowserQrRefreshError(
+                "auth_browser_failed",
+                status="failed",
+                last_error=session.last_error or "auth_browser_failed",
+                recoverable=True,
+            )
+
+        try:
+            expected_profile = _validated_profile_dir(session)
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise AuthBrowserQrRefreshError(
+                "auth_session_profile_mismatch"
+            ) from exc
+
+        async with self._lock:
+            self._prune_finished_locked()
+            runtime = self._runtimes.get(session.id)
+            if runtime is None or not _runtime_is_active(runtime):
+                raise AuthBrowserQrRefreshError("fresh_qr_runtime_not_active")
+            if (
+                runtime.telegram_user_id != session.telegram_user_id
+                or runtime.profile_dir != expected_profile
+                or runtime.stopping
+            ):
+                raise AuthBrowserQrRefreshError("auth_session_profile_mismatch")
+            if runtime.status in {"connected", "failed"}:
+                raise AuthBrowserQrRefreshError(
+                    "auth_browser_failed"
+                    if runtime.status == "failed"
+                    else "auth_session_connected",
+                    status=runtime.status,
+                    last_error=runtime.error,
+                    recoverable=runtime.status == "failed",
+                )
+            if runtime.cold_verification_requested:
+                raise AuthBrowserQrRefreshError("fresh_qr_runtime_changed")
+            if runtime.status in _SECURITY_CHALLENGE_STATUSES:
+                raise AuthBrowserQrRefreshError(
+                    "security_verification_in_progress",
+                    status=runtime.status,
+                    last_error="security_verification_in_progress",
+                )
+            page = runtime.page
+            if page is None or not _auth_page_is_live(page):
+                raise AuthBrowserQrRefreshError("fresh_qr_runtime_not_active")
+
+        if not await self._manual_check_runtime_is_current(session, runtime):
+            raise AuthBrowserQrRefreshError("auth_session_not_current")
+
+        operation_reserved = False
+        try:
+            async with self._lock:
+                if (
+                    self._runtimes.get(session.id) is not runtime
+                    or runtime.page is not page
+                    or runtime.profile_dir != expected_profile
+                    or runtime.stopping
+                    or runtime.cold_verification_requested
+                    or not _runtime_is_active(runtime)
+                ):
+                    raise AuthBrowserQrRefreshError("fresh_qr_runtime_changed")
+                if runtime.fresh_qr_navigation_in_progress:
+                    raise AuthBrowserQrRefreshError(
+                        "fresh_qr_navigation_in_progress",
+                        status=runtime.status,
+                        recoverable=True,
+                    )
+                now = _as_utc(self._clock()) or _utc_now()
+                last_requested_at = _as_utc(runtime.fresh_qr_last_requested_at)
+                if (
+                    last_requested_at is not None
+                    and (now - last_requested_at).total_seconds()
+                    < _FRESH_QR_REQUEST_COOLDOWN_SECONDS
+                ):
+                    raise AuthBrowserQrRefreshError(
+                        "fresh_qr_rate_limited",
+                        status=runtime.status,
+                        recoverable=True,
+                    )
+                runtime.fresh_qr_navigation_in_progress = True
+                runtime.fresh_qr_last_requested_at = now
+                operation_reserved = True
+
+            async with runtime.page_lock:
+                if not await self._manual_check_runtime_is_current(session, runtime):
+                    raise AuthBrowserQrRefreshError("auth_session_not_current")
+                async with self._lock:
+                    if (
+                        self._runtimes.get(session.id) is not runtime
+                        or runtime.page is not page
+                        or runtime.profile_dir != expected_profile
+                        or runtime.stopping
+                        or runtime.cold_verification_requested
+                        or not _runtime_is_active(runtime)
+                        or not _auth_page_is_live(page)
+                    ):
+                        raise AuthBrowserQrRefreshError("fresh_qr_runtime_changed")
+
+                preflight = await _inspect_auth_context_pages_once(
+                    page,
+                    auth_flow_started=True,
+                    qr_scanned_seen=runtime.qr_scanned_seen,
+                    capture_screenshot=False,
+                )
+                if preflight.detection.status in _SECURITY_CHALLENGE_STATUSES:
+                    await self._apply_page_detection(
+                        runtime,
+                        detection=preflight.detection,
+                        screenshot_png=None,
+                        qr_expired=preflight.qr_expired,
+                        pages_count=preflight.pages_count,
+                    )
+                    raise AuthBrowserQrRefreshError(
+                        "security_verification_in_progress",
+                        status=preflight.detection.status,
+                        last_error="security_verification_in_progress",
+                    )
+
+                _log_auth_event(
+                    "fresh_qr_login_requested",
+                    runtime=runtime,
+                    selected_page_host_category=(
+                        preflight.detection.url_host_category
+                    ),
+                    selected_page_path_category=(
+                        preflight.detection.url_path_category
+                    ),
+                    runtime_reused=True,
+                    new_runtime_created=False,
+                )
+                try:
+                    fresh_qr_login_url = _approved_fresh_qr_login_url()
+                except ValueError as exc:
+                    raise AuthBrowserQrRefreshError(
+                        "fresh_qr_login_entry_not_approved"
+                    ) from exc
+                await _navigate_to_fresh_qr_login(page, fresh_qr_login_url)
+                if not await self._manual_check_runtime_is_current(session, runtime):
+                    raise AuthBrowserQrRefreshError("auth_session_not_current")
+                async with self._lock:
+                    if (
+                        self._runtimes.get(session.id) is not runtime
+                        or runtime.page is not page
+                        or runtime.profile_dir != expected_profile
+                        or runtime.stopping
+                        or runtime.cold_verification_requested
+                        or not _runtime_is_active(runtime)
+                        or not _auth_page_is_live(page)
+                    ):
+                        raise AuthBrowserQrRefreshError("fresh_qr_runtime_changed")
+                await _show_qr_login(page)
+                if not await self._manual_check_runtime_is_current(session, runtime):
+                    raise AuthBrowserQrRefreshError("auth_session_not_current")
+                await self._set_runtime(
+                    runtime,
+                    qr_expired=False,
+                    qr_scanned=False,
+                    qr_scanned_seen=False,
+                    qr_scanned_at=None,
+                    phone_confirmation_pending=False,
+                    phone_confirm_attempted_at=None,
+                    qr_state_text=None,
+                    security_challenge_detected=False,
+                    email_challenge_detected=False,
+                    masked_email=None,
+                )
+                await self._sleep(1.5)
+                inspection = await self._inspect_runtime_context(
+                    runtime,
+                    page,
+                    auth_flow_started=True,
+                    qr_scanned_seen=False,
+                    capture_screenshot=not runtime.suppress_challenge_screenshots,
+                )
+                if not await self._manual_check_runtime_is_current(session, runtime):
+                    raise AuthBrowserQrRefreshError("auth_session_not_current")
+                await _log_auth_inspection(
+                    runtime,
+                    "fresh_qr_login_inspection",
+                    inspection,
+                    runtime_reused=True,
+                    new_runtime_created=False,
+                )
+                await self._apply_page_detection(
+                    runtime,
+                    detection=inspection.detection,
+                    screenshot_png=inspection.screenshot_png,
+                    qr_expired=inspection.qr_expired,
+                    pages_count=inspection.pages_count,
+                )
+                return _runtime_view(runtime)
+        finally:
+            if operation_reserved:
+                async with self._lock:
+                    runtime.fresh_qr_navigation_in_progress = False
 
     async def wait_until_complete(self, auth_session_id: int) -> None:
         async with self._lock:
@@ -2098,11 +2465,11 @@ class User1688AuthBrowserBroker:
                             break
                         now = _as_utc(self._clock()) or _utc_now()
                         async with runtime.page_lock:
-                            inspection = await _inspect_auth_context_pages(
+                            inspection = await self._inspect_runtime_context(
+                                runtime,
                                 page,
                                 auth_flow_started=True,
                                 qr_scanned_seen=runtime.qr_scanned_seen,
-                                sleep=self._sleep,
                                 capture_screenshot=not runtime.suppress_challenge_screenshots,
                             )
                             if (
@@ -2157,6 +2524,15 @@ class User1688AuthBrowserBroker:
             if not runtime.stopping and runtime.status not in {"connected", "failed"}:
                 await self._fail(runtime, "auth_browser_cancelled")
             raise
+        except AuthBrowserQrRefreshError as exc:
+            if exc.code == "auth_session_not_current":
+                _log_auth_event(
+                    "workspace_stabilization_stopped",
+                    runtime=runtime,
+                    reason="auth_session_no_longer_active",
+                )
+                return
+            await self._fail(runtime, exc.last_error or exc.code)
         except Exception as exc:
             safe_reason = _safe_auth_browser_launch_failure_reason(exc)
             if safe_reason is not None:
@@ -2204,12 +2580,13 @@ class User1688AuthBrowserBroker:
                 page = pages[0] if pages else await context.new_page()
                 await _navigate_to_login(page, _auth_verify_url())
                 stage = "inspection"
-                inspection = await _inspect_auth_context_pages(
+                inspection = await self._inspect_runtime_context(
+                    runtime,
                     page,
                     auth_flow_started=True,
                     qr_scanned_seen=runtime.qr_scanned_seen,
-                    sleep=self._sleep,
                     capture_screenshot=not runtime.suppress_challenge_screenshots,
+                    allow_cold_verification=True,
                 )
                 await _log_auth_inspection(
                     runtime,
@@ -2231,6 +2608,17 @@ class User1688AuthBrowserBroker:
                 )
         except asyncio.CancelledError:
             raise
+        except AuthBrowserQrRefreshError as exc:
+            if exc.code != "auth_session_not_current":
+                raise
+            _log_auth_shutdown(runtime, "cold_browser_shutdown", shutdown_result)
+            _log_auth_event(
+                "cold_verification_result",
+                runtime=runtime,
+                outcome="stale_runtime",
+                stage=stage,
+            )
+            return
         except Exception:
             _log_auth_shutdown(runtime, "cold_browser_shutdown", shutdown_result)
             _log_auth_event(
@@ -2756,6 +3144,38 @@ async def inspect_1688_auth_page(
         marker in compact_body for marker in _QR_SCANNED_SUCCESS_MARKERS
     )
     qr_expired = any(marker in compact_body for marker in _QR_EXPIRED_MARKERS)
+    challenge_marker_categories = tuple(
+        dict.fromkeys(
+            (
+                *(
+                    ("login_form",)
+                    if login_ui_visible or login_required_ui_visible or is_login_host
+                    else ()
+                ),
+                *(("qr",) if qr_state_text or "扫码登录" in compact_body else ()),
+                *(
+                    ("slider",)
+                    if any("slider" in marker for marker in captcha_evidence)
+                    else ("captcha",)
+                    if captcha_evidence
+                    else ()
+                ),
+                *(("phone_binding",) if phone_binding_detected else ()),
+                *(("email_verification",) if email_challenge_detected else ()),
+                *(("sms_verification",) if sms_challenge_evidence else ()),
+                *(("unusual_login",) if strong_unusual_login_url else ()),
+                *(("account_selection",) if account_selection_evidence else ()),
+                *(("consent",) if consent_evidence else ()),
+            )
+        )
+    )
+    rendering = await _safe_auth_rendering_diagnostics(
+        page,
+        body_text=body_text,
+        compact_body=compact_body,
+        page_title=page_title,
+        challenge_marker_categories=challenge_marker_categories,
+    )
 
     def detection(
         status: AuthBrowserPublicStatus,
@@ -2788,6 +3208,7 @@ async def inspect_1688_auth_page(
             url_query_present=url_metadata["query_present"],
             url_security_token_redacted=url_metadata["security_token_redacted"],
             title_category=title_category,
+            rendering=rendering,
         )
 
     if security_challenge_detected:
@@ -2944,6 +3365,193 @@ def _matched_qr_state_text(compact_body: str) -> str | None:
     return " | ".join(dict.fromkeys(matches))[:160]
 
 
+async def _safe_auth_rendering_diagnostics(
+    surface: Any,
+    *,
+    body_text: str,
+    compact_body: str,
+    page_title: str | None,
+    challenge_marker_categories: tuple[str, ...],
+) -> _AuthRenderingDiagnostics:
+    metrics: dict[str, Any] = {}
+    evaluate = getattr(surface, "evaluate", None)
+    if callable(evaluate):
+        try:
+            result = await evaluate(
+                """() => {
+                  /* auth_workspace_render_probe: categorical values only */
+                  const body = document.body;
+                  const visible = (node) => {
+                    if (!node) return false;
+                    const rect = node.getBoundingClientRect();
+                    const style = getComputedStyle(node);
+                    return rect.width > 0 && rect.height > 0
+                      && style.display !== "none" && style.visibility !== "hidden";
+                  };
+                  const firstVisible = (selectors) => selectors
+                    .map((selector) => document.querySelector(selector))
+                    .find(visible);
+                  const header = firstVisible([
+                    "header", "[role='banner']", "[class*='header' i]",
+                    "[class*='topbar' i]", "[class*='navbar' i]"
+                  ]);
+                  const main = firstVisible([
+                    "main", "[role='main']", "[class*='workspace' i]",
+                    "[class*='dashboard' i]", "[class*='content' i]"
+                  ]);
+                  const mainContentPresent = Boolean(
+                    main && (
+                      main.children.length > 2
+                      || String(main.innerText || "").trim().length > 80
+                    )
+                  );
+                  return {
+                    ready_state: document.readyState,
+                    body_present: Boolean(body),
+                    body_child_count: body ? body.children.length : 0,
+                    document_height: Math.max(
+                      body ? body.scrollHeight : 0,
+                      document.documentElement ? document.documentElement.scrollHeight : 0
+                    ),
+                    header_present: Boolean(header),
+                    main_content_present: mainContentPresent
+                  };
+                }"""
+            )
+            if isinstance(result, dict):
+                metrics = result
+        except Exception:
+            metrics = {}
+
+    ready_state = str(metrics.get("ready_state") or "").casefold()
+    if ready_state not in {"loading", "interactive", "complete"}:
+        ready_state = "unavailable"
+
+    body_present_value = metrics.get("body_present")
+    if not isinstance(body_present_value, bool):
+        try:
+            body_locator = surface.locator("body")
+            body_present_value = bool(await body_locator.count())
+        except Exception:
+            body_present_value = bool(body_text)
+    body_present = bool(body_present_value)
+    body_child_count = max(0, _safe_int(metrics.get("body_child_count")))
+    visible_text_length = len(str(body_text or "").strip())
+    document_height = max(0, _safe_int(metrics.get("document_height")))
+    header_present = bool(metrics.get("header_present"))
+    main_content_present = bool(metrics.get("main_content_present"))
+    if not body_present or (body_child_count == 0 and visible_text_length == 0):
+        visible_content_region = "blank"
+    elif main_content_present:
+        visible_content_region = "main_content_present"
+    elif header_present:
+        visible_content_region = "header_only"
+    else:
+        visible_content_region = "unknown"
+
+    def marker_count(category: str) -> int:
+        return sum(
+            compact_body.count(marker)
+            for marker_category, marker in _BUYER_WORKSPACE_ADDITIONAL_MARKERS
+            if marker_category == category
+        )
+
+    return _AuthRenderingDiagnostics(
+        document_ready_state=ready_state,
+        body_present=body_present,
+        body_child_count_bucket=_body_child_count_bucket(body_child_count),
+        visible_body_text_length_bucket=_visible_text_length_bucket(
+            visible_text_length
+        ),
+        document_height_bucket=_document_height_bucket(document_height),
+        visible_content_region=visible_content_region,
+        buyer_workspace_title_heading_marker_count=(
+            int(_is_buyer_workspace_title(page_title))
+            + compact_body.count(_BUYER_WORKSPACE_TITLE_MARKER)
+        ),
+        authenticated_account_avatar_marker_count=marker_count(
+            "authenticated_account_control"
+        ),
+        authenticated_navigation_marker_count=(
+            marker_count("authenticated_top_navigation")
+            + marker_count("buyer_navigation")
+        ),
+        order_dashboard_marker_count=marker_count("buyer_order_dashboard"),
+        login_challenge_marker_categories=challenge_marker_categories,
+    )
+
+
+def _safe_int(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _body_child_count_bucket(value: int) -> str:
+    if value <= 0:
+        return "zero"
+    if value <= 10:
+        return "low"
+    if value <= 50:
+        return "medium"
+    return "high"
+
+
+def _visible_text_length_bucket(value: int) -> str:
+    if value <= 0:
+        return "empty"
+    if value <= 80:
+        return "very_low"
+    if value <= 500:
+        return "low"
+    return "normal"
+
+
+def _document_height_bucket(value: int) -> str:
+    if value <= 0:
+        return "unknown"
+    if value < 500:
+        return "short"
+    if value < 1_500:
+        return "medium"
+    return "tall"
+
+
+def _workspace_elapsed_time_bucket(value: float) -> str:
+    if value <= 0:
+        return "initial"
+    if value < 5:
+        return "under_5_seconds"
+    if value < 10:
+        return "5_to_10_seconds"
+    if value <= 15:
+        return "10_to_15_seconds"
+    return "over_15_seconds"
+
+
+def _work_1688_workspace_shell_is_unconfirmed(
+    detection: AuthPageDetection,
+) -> bool:
+    return bool(
+        detection.status == "login_required"
+        and detection.reason
+        in {
+            "authenticated_cookie_hint_only",
+            "authenticated_navigation_hint_only",
+            "auth_success_hint_only",
+            "authenticated_state_not_found",
+        }
+        and urlparse(detection.current_url).scheme.casefold() == "https"
+        and detection.url_host_category == "work_1688"
+        and detection.url_path_category == "buyer_workspace"
+        and (
+            detection.title_category == "buyer_workspace"
+            or detection.rendering.buyer_workspace_title_heading_marker_count > 0
+        )
+    )
+
+
 async def _inspect_auth_context_pages(
     primary_page: Any,
     *,
@@ -2951,28 +3559,110 @@ async def _inspect_auth_context_pages(
     qr_scanned_seen: bool = False,
     sleep: Callable[[float], Awaitable[None]] | None = None,
     capture_screenshot: bool = True,
+    revalidate_stabilization: Callable[[], Awaitable[bool]] | None = None,
 ) -> _AuthPageInspection:
+    delayed_sleep = sleep or asyncio.sleep
+    elapsed_seconds = 0.0
+    attempt = 1
+    previous_surface_ids: tuple[int, ...] | None = None
+    retained_classifications: list[_AuthSurfaceClassification] = []
+
+    def replacement_observed() -> bool:
+        nonlocal previous_surface_ids
+        current_surface_ids = _live_auth_surface_ids(primary_page)
+        changed = (
+            previous_surface_ids is not None
+            and current_surface_ids != previous_surface_ids
+        )
+        previous_surface_ids = current_surface_ids
+        return changed
+
+    async def require_current_stabilization() -> None:
+        if (
+            revalidate_stabilization is not None
+            and not await revalidate_stabilization()
+        ):
+            raise _AuthWorkspaceStabilizationStopped(
+                "auth session or runtime is no longer current"
+            )
+
     inspection = await _inspect_auth_context_pages_once(
         primary_page,
         auth_flow_started=auth_flow_started,
         qr_scanned_seen=qr_scanned_seen,
         capture_screenshot=capture_screenshot,
+        inspection_attempt=attempt,
+        elapsed_time_bucket=_workspace_elapsed_time_bucket(elapsed_seconds),
+        page_or_frame_replacement_observed=replacement_observed(),
     )
-    if inspection.detection.status != "security_verification_required":
-        return inspection
+    retained_classifications.extend(inspection.surface_classifications)
 
-    delayed_sleep = sleep or asyncio.sleep
-    for delay_seconds in _CHALLENGE_REINSPECTION_DELAYS_SECONDS:
-        await delayed_sleep(delay_seconds)
-        inspection = await _inspect_auth_context_pages_once(
-            primary_page,
-            auth_flow_started=auth_flow_started,
-            qr_scanned_seen=qr_scanned_seen,
-            capture_screenshot=capture_screenshot,
+    if inspection.detection.status == "security_verification_required":
+        for delay_seconds in _CHALLENGE_REINSPECTION_DELAYS_SECONDS:
+            await require_current_stabilization()
+            await delayed_sleep(delay_seconds)
+            await require_current_stabilization()
+            elapsed_seconds += delay_seconds
+            attempt += 1
+            inspection = await _inspect_auth_context_pages_once(
+                primary_page,
+                auth_flow_started=auth_flow_started,
+                qr_scanned_seen=qr_scanned_seen,
+                capture_screenshot=capture_screenshot,
+                inspection_attempt=attempt,
+                elapsed_time_bucket=_workspace_elapsed_time_bucket(elapsed_seconds),
+                page_or_frame_replacement_observed=replacement_observed(),
+            )
+            await require_current_stabilization()
+            retained_classifications.extend(inspection.surface_classifications)
+            if inspection.detection.status != "security_verification_required":
+                break
+
+    if _work_1688_workspace_shell_is_unconfirmed(inspection.detection):
+        for delay_seconds in _WORKSPACE_STABILIZATION_DELAYS_SECONDS:
+            await require_current_stabilization()
+            await delayed_sleep(delay_seconds)
+            await require_current_stabilization()
+            elapsed_seconds += delay_seconds
+            attempt += 1
+            inspection = await _inspect_auth_context_pages_once(
+                primary_page,
+                auth_flow_started=auth_flow_started,
+                qr_scanned_seen=qr_scanned_seen,
+                capture_screenshot=capture_screenshot,
+                inspection_attempt=attempt,
+                elapsed_time_bucket=_workspace_elapsed_time_bucket(elapsed_seconds),
+                page_or_frame_replacement_observed=replacement_observed(),
+            )
+            await require_current_stabilization()
+            retained_classifications.extend(inspection.surface_classifications)
+            if (
+                inspection.detection.status == "connected"
+                or inspection.detection.status in _SECURITY_CHALLENGE_STATUSES
+                or not _work_1688_workspace_shell_is_unconfirmed(
+                    inspection.detection
+                )
+            ):
+                break
+
+    if _work_1688_workspace_shell_is_unconfirmed(inspection.detection):
+        inspection = replace(
+            inspection,
+            detection=replace(
+                inspection.detection,
+                status="workspace_verification_pending",
+                reason="work_1688_workspace_incomplete_or_unconfirmed",
+            ),
         )
-        if inspection.detection.status != "security_verification_required":
-            break
-    return inspection
+
+    final_reason = inspection.detection.reason
+    return replace(
+        inspection,
+        surface_classifications=tuple(
+            replace(surface, selected_final_reason=final_reason)
+            for surface in retained_classifications
+        ),
+    )
 
 
 async def _inspect_auth_context_pages_once(
@@ -2981,10 +3671,13 @@ async def _inspect_auth_context_pages_once(
     auth_flow_started: bool,
     qr_scanned_seen: bool,
     capture_screenshot: bool,
+    inspection_attempt: int = 1,
+    elapsed_time_bucket: str = "initial",
+    page_or_frame_replacement_observed: bool = False,
 ) -> _AuthPageInspection:
     best_page = primary_page
     best_detection: AuthPageDetection | None = None
-    best_priority = -1
+    best_priority = (-1, -1)
     best_negative: tuple[Any, AuthPageDetection] | None = None
     best_negative_priority = 0
     priorities = {
@@ -3031,6 +3724,12 @@ async def _inspect_auth_context_pages_once(
                         if detection.security_challenge_detected
                         else detection.positive_evidence
                     ),
+                    inspection_attempt=inspection_attempt,
+                    elapsed_time_bucket=elapsed_time_bucket,
+                    page_or_frame_replacement_observed=(
+                        page_or_frame_replacement_observed
+                    ),
+                    rendering=detection.rendering,
                 )
             )
             if (
@@ -3047,7 +3746,10 @@ async def _inspect_auth_context_pages_once(
             if negative_priority > best_negative_priority:
                 best_negative = (page, detection)
                 best_negative_priority = negative_priority
-            priority = priorities.get(detection.status, 0)
+            priority = (
+                priorities.get(detection.status, 0),
+                1 if _work_1688_workspace_shell_is_unconfirmed(detection) else 0,
+            )
             if priority > best_priority:
                 best_page = page
                 best_detection = detection
@@ -3090,6 +3792,14 @@ def _live_auth_context_pages(primary_page: Any) -> tuple[Any, ...]:
             continue
         pages.append(page)
     return tuple(pages) or (primary_page,)
+
+
+def _live_auth_surface_ids(primary_page: Any) -> tuple[int, ...]:
+    return tuple(
+        id(surface)
+        for page in _live_auth_context_pages(primary_page)
+        for _surface_type, surface in _live_auth_page_surfaces(page)
+    )
 
 
 def _live_auth_page_surfaces(page: Any) -> tuple[tuple[Literal["page", "frame"], Any], ...]:
@@ -5079,6 +5789,44 @@ async def _log_auth_inspection(
                 "classification": surface.classification,
                 "decision": surface.decision,
                 "matched_markers": surface.matched_markers,
+                "inspection_attempt": surface.inspection_attempt,
+                "elapsed_time_bucket": surface.elapsed_time_bucket,
+                "document_ready_state": (
+                    surface.rendering.document_ready_state
+                ),
+                "body_present": surface.rendering.body_present,
+                "body_child_count_bucket": (
+                    surface.rendering.body_child_count_bucket
+                ),
+                "visible_body_text_length_bucket": (
+                    surface.rendering.visible_body_text_length_bucket
+                ),
+                "document_height_bucket": (
+                    surface.rendering.document_height_bucket
+                ),
+                "visible_content_region": (
+                    surface.rendering.visible_content_region
+                ),
+                "buyer_workspace_title_heading_marker_count": (
+                    surface.rendering.buyer_workspace_title_heading_marker_count
+                ),
+                "authenticated_account_avatar_marker_count": (
+                    surface.rendering.authenticated_account_avatar_marker_count
+                ),
+                "authenticated_navigation_marker_count": (
+                    surface.rendering.authenticated_navigation_marker_count
+                ),
+                "order_dashboard_marker_count": (
+                    surface.rendering.order_dashboard_marker_count
+                ),
+                "login_challenge_marker_categories": (
+                    surface.rendering.login_challenge_marker_categories
+                ),
+                "page_or_frame_replacement_observed": (
+                    surface.page_or_frame_replacement_observed
+                ),
+                "selected_final_reason": surface.selected_final_reason,
+                "selected_evidence_strategy": surface.decision,
             }
             for surface in inspection.surface_classifications
         ),
@@ -5155,6 +5903,34 @@ async def _navigate_to_login(page: Any, url: str) -> None:
     except Exception as exc:
         if "timeout" not in exc.__class__.__name__.casefold() and "timeout" not in str(exc).casefold():
             raise
+
+
+def _auth_page_is_live(page: Any) -> bool:
+    if page is None:
+        return False
+    is_closed = getattr(page, "is_closed", None)
+    if callable(is_closed):
+        try:
+            return not bool(is_closed())
+        except Exception:
+            return False
+    return True
+
+
+async def _navigate_to_fresh_qr_login(page: Any, url: str) -> None:
+    if not _auth_page_is_live(page):
+        raise AuthBrowserQrRefreshError("fresh_qr_runtime_not_active")
+    try:
+        await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        raise AuthBrowserQrRefreshError(
+            "fresh_qr_navigation_failed",
+            recoverable=True,
+        ) from exc
+    if not _auth_page_is_live(page):
+        raise AuthBrowserQrRefreshError("fresh_qr_runtime_changed")
 
 
 async def _show_qr_login(page: Any) -> None:
@@ -5520,6 +6296,31 @@ def _auth_login_url() -> str:
         "SUPPLIER_1688_AUTH_LOGIN_URL",
         "https://login.1688.com/member/signin.htm",
     ).strip() or "https://login.1688.com/member/signin.htm"
+
+
+def _approved_fresh_qr_login_url() -> str:
+    login_url = _auth_login_url()
+    parsed = urlparse(login_url)
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("fresh QR login entry is not approved") from exc
+    approved_entries = {
+        ("login.1688.com", "/member/signin.htm"),
+        ("login.taobao.com", "/member/login.jhtml"),
+    }
+    if (
+        parsed.scheme.casefold() != "https"
+        or ((parsed.hostname or "").casefold(), parsed.path)
+        not in approved_entries
+        or port not in {None, 443}
+        or parsed.username is not None
+        or parsed.password is not None
+        or bool(parsed.query)
+        or bool(parsed.fragment)
+    ):
+        raise ValueError("fresh QR login entry is not approved")
+    return login_url
 
 
 def _auth_verify_url() -> str:
