@@ -4550,30 +4550,34 @@ def test_strict_shutdown_failure_prevents_connected_transition(
 
 
 @pytest.mark.parametrize(
-    ("body_text", "cookies", "verify_url", "expected_reason"),
+    ("body_text", "cookies", "verify_url", "expected_status", "expected_reason"),
     [
         (
             "\u9000\u51fa\u767b\u5f55 \u4e70\u5bb6\u4e2d\u5fc3",
             None,
             "https://www.1688.com/",
-            "cold_verification_authenticated_state_not_found",
+            "workspace_verification_pending",
+            "cold_verification_pending",
         ),
         (
             "public account page",
             [{"name": "tracknick", "value": "hint-only"}],
             "https://work.1688.com/home",
-            "cold_verification_login_required",
+            "workspace_verification_pending",
+            "cold_verification_pending",
         ),
         (
             "\u626b\u7801\u767b\u5f55",
             None,
             "https://work.1688.com/home",
+            "login_required",
             "cold_verification_login_required",
         ),
         (
             "\u7acb\u5373\u767b\u5f55 \u9000\u51fa\u767b\u5f55 \u4e70\u5bb6\u4e2d\u5fc3",
             [{"name": "_nk_", "value": "hint-only"}],
             "https://work.1688.com/home",
+            "login_required",
             "cold_verification_login_required",
         ),
     ],
@@ -4585,6 +4589,7 @@ def test_cold_verification_rejection_keeps_db_waiting_and_profile(
     body_text: str,
     cookies,
     verify_url: str,
+    expected_status: str,
     expected_reason: str,
 ) -> None:
     async def run() -> None:
@@ -4643,7 +4648,7 @@ def test_cold_verification_rejection_keeps_db_waiting_and_profile(
 
         expected_profile = profile_dir.resolve(strict=False)
         assert opened_profiles == [expected_profile, expected_profile]
-        assert status.status == "login_required"
+        assert status.status == expected_status
         assert status.login_detection_reason == expected_reason
         async with Session() as db_session:
             auth_record = await db_session.get(User1688AuthSession, consumed.session.id)
@@ -4654,6 +4659,240 @@ def test_cold_verification_rejection_keeps_db_waiting_and_profile(
         assert user_session.auth_status == User1688AuthStatus.WAITING_FOR_LOGIN.value
         assert cookie_marker.read_text(encoding="utf-8") == "keep"
         await engine.dispose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("waits_before_ready", [1, 3])
+def test_cold_cookie_workspace_stabilizes_without_navigation_or_click(
+    monkeypatch,
+    tmp_path: Path,
+    waits_before_ready: int,
+) -> None:
+    async def run() -> None:
+        page = FakeAuthPage(
+            body_text="1688 header",
+            title_text="1688",
+            cookies=[{"name": "tracknick", "value": "hint-only"}],
+            ready_state="interactive",
+            body_child_count=2,
+            header_present=True,
+        )
+        page.url = "https://work.1688.com/home"
+        FakeAuthContext(page)
+        sleeps: list[float] = []
+
+        async def settle(seconds: float) -> None:
+            sleeps.append(seconds)
+            if len(sleeps) == waits_before_ready:
+                page.body_text = (
+                    "\u4e70\u5bb6\u5de5\u4f5c\u53f0 "
+                    "\u6211\u76841688 \u6211\u7684\u8ba2\u5355"
+                )
+                page.title_text = "1688-\u4e70\u5bb6\u5de5\u4f5c\u53f0"
+
+        broker = User1688AuthBrowserBroker(sleep=settle)
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=409,
+            telegram_user_id=42,
+            profile_dir=tmp_path / "client_42",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            cold_verification_requested=True,
+        )
+        runtime.task = asyncio.current_task()
+        broker._runtimes[runtime.auth_session_id] = runtime
+
+        async def current(*_args, **_kwargs):
+            return runtime
+
+        monkeypatch.setattr(broker, "_guarded_transition", current)
+
+        inspection = await broker._inspect_cold_workspace_with_stabilization(
+            runtime,
+            page,
+            capture_screenshot=True,
+        )
+
+        assert inspection.detection.status == "connected"
+        assert inspection.detection.reason == "work_1688_buyer_workspace_authenticated"
+        assert sleeps == [2.0] * waits_before_ready
+        assert not any(
+            action.startswith(("goto:", "reload", "click"))
+            for action in page.actions
+        )
+
+    asyncio.run(run())
+
+
+def test_cold_workspace_stabilization_reacquires_replacement_page(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        initial = FakeAuthPage(
+            body_text="1688 header",
+            cookies=[{"name": "tracknick", "value": "hint-only"}],
+        )
+        initial.url = "https://work.1688.com/home"
+        replacement = _buyer_workspace_page()
+        context = FakeAuthContext(initial)
+
+        async def replace_page(_seconds: float) -> None:
+            context.pages[:] = [replacement]
+            replacement.context = context
+
+        broker = User1688AuthBrowserBroker(sleep=replace_page)
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=410,
+            telegram_user_id=42,
+            profile_dir=tmp_path / "client_42",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            cold_verification_requested=True,
+        )
+        runtime.task = asyncio.current_task()
+        broker._runtimes[runtime.auth_session_id] = runtime
+
+        async def current(*_args, **_kwargs):
+            return runtime
+
+        monkeypatch.setattr(broker, "_guarded_transition", current)
+
+        inspection = await broker._inspect_cold_workspace_with_stabilization(
+            runtime,
+            initial,
+            capture_screenshot=False,
+        )
+
+        assert inspection.page is replacement
+        assert inspection.detection.status == "connected"
+        assert any(
+            surface.page_or_frame_replacement_observed
+            for surface in inspection.surface_classifications
+        )
+
+    asyncio.run(run())
+
+
+def test_cold_workspace_stabilization_exhaustion_returns_pending(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        page = FakeAuthPage(
+            body_text="1688 header",
+            cookies=[{"name": "tracknick", "value": "hint-only"}],
+        )
+        page.url = "https://work.1688.com/home"
+        FakeAuthContext(page)
+        sleeps: list[float] = []
+
+        async def bounded_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+
+        broker = User1688AuthBrowserBroker(sleep=bounded_sleep)
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=411,
+            telegram_user_id=42,
+            profile_dir=tmp_path / "client_42",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            cold_verification_requested=True,
+        )
+        runtime.task = asyncio.current_task()
+        broker._runtimes[runtime.auth_session_id] = runtime
+
+        async def current(*_args, **_kwargs):
+            return runtime
+
+        monkeypatch.setattr(broker, "_guarded_transition", current)
+
+        inspection = await broker._inspect_cold_workspace_with_stabilization(
+            runtime,
+            page,
+            capture_screenshot=False,
+        )
+
+        assert inspection.detection.status == "workspace_verification_pending"
+        assert inspection.detection.reason == "cold_verification_pending"
+        assert sleeps == [2.0] * 6
+        assert not any(action.startswith("goto:") for action in page.actions)
+
+    asyncio.run(run())
+
+
+def test_cold_workspace_security_challenge_wins_during_stabilization(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        page = FakeAuthPage(
+            body_text="1688 header",
+            cookies=[{"name": "tracknick", "value": "hint-only"}],
+        )
+        page.url = "https://work.1688.com/home"
+        FakeAuthContext(page)
+        sleeps: list[float] = []
+
+        async def show_challenge(seconds: float) -> None:
+            sleeps.append(seconds)
+            page.body_text = "\u6b63\u5728\u68c0\u6d4b\u4f60\u7684\u5b89\u5168\u4ea7\u54c1"
+
+        broker = User1688AuthBrowserBroker(sleep=show_challenge)
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=412,
+            telegram_user_id=42,
+            profile_dir=tmp_path / "client_42",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            cold_verification_requested=True,
+        )
+        runtime.task = asyncio.current_task()
+        broker._runtimes[runtime.auth_session_id] = runtime
+
+        async def current(*_args, **_kwargs):
+            return runtime
+
+        monkeypatch.setattr(broker, "_guarded_transition", current)
+
+        inspection = await broker._inspect_cold_workspace_with_stabilization(
+            runtime,
+            page,
+            capture_screenshot=False,
+        )
+
+        assert inspection.detection.status == "security_verification_required"
+        assert inspection.detection.security_challenge_detected is True
+        assert sleeps == [2.0]
+
+    asyncio.run(run())
+
+
+def test_duplicate_cold_verification_run_is_suppressed(tmp_path: Path) -> None:
+    async def run() -> None:
+        broker = User1688AuthBrowserBroker()
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=413,
+            telegram_user_id=42,
+            profile_dir=tmp_path / "client_42",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        calls = 0
+
+        async def claimed(_runtime) -> None:
+            nonlocal calls
+            calls += 1
+            entered.set()
+            await release.wait()
+
+        broker._cold_verify_and_persist_claimed = claimed  # type: ignore[method-assign]
+        first = asyncio.create_task(broker._cold_verify_and_persist(runtime))
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        await broker._cold_verify_and_persist(runtime)
+        assert calls == 1
+        assert runtime.cold_verification_in_progress is True
+        release.set()
+        await first
+        assert runtime.cold_verification_in_progress is False
 
     asyncio.run(run())
 
@@ -7390,6 +7629,8 @@ def test_auth_browser_html_has_separate_qr_refresh_and_full_screenshot_link() ->
     assert "Check workspace again" in html
     assert "Start fresh QR login" in html
     assert "checkLoginButton.textContent=checkLoginLabel(currentState.status)" in html
+    assert "postAction(checkLoginUrl,checkLoginButton)" in html
+    assert "workspace_verification_pending'?checkWorkspaceUrl" not in html
     assert "Restart auth browser" in html
     assert "Request verification code" in html
     assert "Enter 6-digit code" in html
@@ -7648,6 +7889,70 @@ def test_manual_check_missing_runtime_without_browser_starts_runtime(monkeypatch
         assert status.status == "browser_starting"
         assert status.runtime_active is True
         assert start_calls == [session]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "cold_status",
+    [
+        "workspace_verification_pending",
+        "login_required",
+        "security_verification_required",
+    ],
+)
+def test_status_polling_does_not_restart_inactive_cold_result(
+    monkeypatch,
+    cold_status: str,
+) -> None:
+    async def run() -> None:
+        session = SimpleNamespace(id=24, status="waiting_for_login", is_expired=False)
+        start_calls = []
+        suppression_logs = []
+
+        async def require_session(_raw_token: str):
+            return session
+
+        class InactiveColdBroker:
+            async def get_runtime_state(self, received_session):
+                assert received_session is session
+                return AuthBrowserStatusView(
+                    24,
+                    cold_status,
+                    False,
+                    runtime_active=False,
+                    login_detection_reason="cold_verification_pending",
+                )
+
+            async def start(self, received_session):
+                start_calls.append(received_session)
+                raise AssertionError("status polling restarted the auth browser")
+
+        def record_suppression(received_session, status) -> None:
+            suppression_logs.append((received_session, status.status))
+
+        monkeypatch.setattr(
+            auth_1688_route,
+            "_require_reconcilable_auth_session",
+            require_session,
+        )
+        monkeypatch.setattr(
+            auth_1688_route,
+            "user_1688_auth_browser_broker",
+            InactiveColdBroker(),
+        )
+        monkeypatch.setattr(
+            auth_1688_route,
+            "log_automatic_warm_relaunch_suppressed",
+            record_suppression,
+        )
+
+        response = await auth_1688_route.get_1688_auth_status("safe-token")
+
+        assert response.status_code == 200
+        assert json.loads(response.body)["status"] == cold_status
+        assert start_calls == []
+        assert suppression_logs == [(session, cold_status)]
 
     asyncio.run(run())
 

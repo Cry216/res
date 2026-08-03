@@ -52,6 +52,7 @@ _POST_CONFIRM_CHECK_ATTEMPTS = 3
 _POST_CONFIRM_CHECK_DELAY_SECONDS = 1.0
 _CHALLENGE_REINSPECTION_DELAYS_SECONDS = (0.25, 0.75)
 _WORKSPACE_STABILIZATION_DELAYS_SECONDS = (2.0, 2.0, 2.0, 2.0, 2.0, 2.0)
+_COLD_WORKSPACE_STABILIZATION_DELAYS_SECONDS = (2.0, 2.0, 2.0, 2.0, 2.0, 2.0)
 _FRESH_QR_REQUEST_COOLDOWN_SECONDS = 15.0
 _EMAIL_CODE_REQUEST_COOLDOWN_SECONDS = 60
 _EMAIL_CODE_REQUEST_CONFIRM_DELAYS_SECONDS = (0.0, 0.25, 0.75)
@@ -593,6 +594,7 @@ class _AuthBrowserRuntime:
     qr_scanned_at: datetime | None = None
     phone_confirm_attempted_at: datetime | None = None
     cold_verification_requested: bool = False
+    cold_verification_in_progress: bool = False
     security_challenge_detected: bool = False
     email_challenge_detected: bool = False
     masked_email: str | None = None
@@ -827,6 +829,12 @@ class User1688AuthBrowserBroker:
             await self._guarded_transition(runtime, mark_auth_session_connected, (now := self._clock()), runtime_owned=True, completed_at=now)
             return await self.get_runtime_state(session)
         if cold_verification_requested:
+            _log_auth_event(
+                "duplicate_cold_verification_suppressed",
+                runtime=runtime,
+                session=session,
+                trigger="manual_check",
+            )
             return await self.get_runtime_state(session)
         if page is None:
             return await self.get_runtime_state(session)
@@ -2562,6 +2570,29 @@ class User1688AuthBrowserBroker:
                 profile_lease.release()
 
     async def _cold_verify_and_persist(self, runtime: _AuthBrowserRuntime) -> None:
+        async with self._lock:
+            if runtime.cold_verification_in_progress:
+                claimed = False
+            else:
+                runtime.cold_verification_in_progress = True
+                claimed = True
+        if not claimed:
+            _log_auth_event(
+                "duplicate_cold_verification_suppressed",
+                runtime=runtime,
+                trigger="cold_verification",
+            )
+            return
+        try:
+            await self._cold_verify_and_persist_claimed(runtime)
+        finally:
+            async with self._lock:
+                runtime.cold_verification_in_progress = False
+
+    async def _cold_verify_and_persist_claimed(
+        self,
+        runtime: _AuthBrowserRuntime,
+    ) -> None:
         shutdown_result = BrowserContextShutdownResult()
         inspection: _AuthPageInspection | None = None
         stage = "startup"
@@ -2580,13 +2611,10 @@ class User1688AuthBrowserBroker:
                 page = pages[0] if pages else await context.new_page()
                 await _navigate_to_login(page, _auth_verify_url())
                 stage = "inspection"
-                inspection = await self._inspect_runtime_context(
+                inspection = await self._inspect_cold_workspace_with_stabilization(
                     runtime,
                     page,
-                    auth_flow_started=True,
-                    qr_scanned_seen=runtime.qr_scanned_seen,
                     capture_screenshot=not runtime.suppress_challenge_screenshots,
-                    allow_cold_verification=True,
                 )
                 await _log_auth_inspection(
                     runtime,
@@ -2650,9 +2678,10 @@ class User1688AuthBrowserBroker:
             return
 
         detection = inspection.detection
-        if detection.status != "connected" or not _is_authenticated_cold_url(
+        cold_connected = detection.status == "connected" and _is_authenticated_cold_url(
             detection.current_url
-        ):
+        )
+        if not cold_connected:
             now = _as_utc(self._clock()) or _utc_now()
             current = await self._guarded_transition(
                 runtime,
@@ -2669,19 +2698,50 @@ class User1688AuthBrowserBroker:
                     cold_verification_requested=False,
                 )
                 return
-            await self._set_runtime(
-                runtime,
-                status="login_required",
-                error=None,
-                phone_confirmation_pending=False,
-                login_detection_reason=(
-                    "cold_verification_login_required"
-                    if detection.status
-                    in {"waiting_for_scan", "waiting_for_phone_confirm", "login_required"}
-                    else "cold_verification_authenticated_state_not_found"
-                ),
-                cold_verification_requested=False,
-            )
+            if detection.status in _SECURITY_CHALLENGE_STATUSES:
+                await self._set_runtime(
+                    runtime,
+                    status=detection.status,
+                    error=None,
+                    current_url=detection.current_url,
+                    phone_confirmation_pending=detection.phone_confirmation_pending,
+                    login_detection_reason=detection.reason,
+                    pages_count=inspection.pages_count,
+                    qr_state_text=detection.qr_state_text,
+                    security_challenge_detected=True,
+                    email_challenge_detected=detection.email_challenge_detected,
+                    masked_email=detection.masked_email,
+                    cold_verification_requested=False,
+                )
+            elif _cold_detection_is_definitive_login_required(detection):
+                await self._set_runtime(
+                    runtime,
+                    status="login_required",
+                    error=None,
+                    phone_confirmation_pending=False,
+                    login_detection_reason="cold_verification_login_required",
+                    cold_verification_requested=False,
+                )
+            else:
+                await self._set_runtime(
+                    runtime,
+                    status="workspace_verification_pending",
+                    error=None,
+                    current_url=detection.current_url,
+                    phone_confirmation_pending=False,
+                    login_detection_reason="cold_verification_pending",
+                    pages_count=inspection.pages_count,
+                    cold_verification_requested=False,
+                )
+                _log_auth_event(
+                    "cold_verification_pending",
+                    runtime=runtime,
+                    detected_auth_state=detection.status,
+                    selected_evidence_strategy=detection.reason,
+                    host_category=detection.url_host_category,
+                    path_category=detection.url_path_category,
+                    title_category=detection.title_category,
+                )
             _log_auth_event(
                 "cold_verification_result",
                 runtime=runtime,
@@ -2733,6 +2793,130 @@ class User1688AuthBrowserBroker:
             outcome="connected",
             cold_status=detection.status,
             reason=runtime.login_detection_reason,
+        )
+
+    async def _inspect_cold_workspace_with_stabilization(
+        self,
+        runtime: _AuthBrowserRuntime,
+        primary_page: Any,
+        *,
+        capture_screenshot: bool,
+    ) -> _AuthPageInspection:
+        elapsed_seconds = 0.0
+        attempt = 1
+        previous_surface_ids: tuple[int, ...] | None = None
+        retained_classifications: list[_AuthSurfaceClassification] = []
+
+        def replacement_observed() -> bool:
+            nonlocal previous_surface_ids
+            current_surface_ids = _live_auth_surface_ids(primary_page)
+            changed = (
+                previous_surface_ids is not None
+                and current_surface_ids != previous_surface_ids
+            )
+            previous_surface_ids = current_surface_ids
+            return changed
+
+        async def require_current() -> None:
+            if not await self._workspace_stabilization_runtime_is_current(
+                runtime,
+                allow_cold_verification=True,
+            ):
+                raise AuthBrowserQrRefreshError(
+                    "auth_session_not_current",
+                    status=runtime.status,
+                )
+
+        async def inspect_once() -> _AuthPageInspection:
+            await require_current()
+            result = await _inspect_auth_context_pages_once(
+                primary_page,
+                auth_flow_started=True,
+                qr_scanned_seen=runtime.qr_scanned_seen,
+                capture_screenshot=capture_screenshot,
+                inspection_attempt=attempt,
+                elapsed_time_bucket=_workspace_elapsed_time_bucket(elapsed_seconds),
+                page_or_frame_replacement_observed=replacement_observed(),
+            )
+            await require_current()
+            retained_classifications.extend(result.surface_classifications)
+            return result
+
+        inspection = await inspect_once()
+        if not _cold_work_1688_workspace_shell_is_unconfirmed(inspection.detection):
+            return inspection
+
+        _log_auth_event(
+            "cold_workspace_stabilization_started",
+            runtime=runtime,
+            host_category=inspection.detection.url_host_category,
+            path_category=inspection.detection.url_path_category,
+            title_category=inspection.detection.title_category,
+        )
+        await _log_auth_inspection(
+            runtime,
+            "cold_workspace_stabilization_attempt",
+            inspection,
+            stabilization_attempt=attempt,
+            elapsed_time_bucket=_workspace_elapsed_time_bucket(elapsed_seconds),
+        )
+
+        for delay_seconds in _COLD_WORKSPACE_STABILIZATION_DELAYS_SECONDS:
+            await require_current()
+            await self._sleep(delay_seconds)
+            await require_current()
+            elapsed_seconds += delay_seconds
+            attempt += 1
+            inspection = await inspect_once()
+            await _log_auth_inspection(
+                runtime,
+                "cold_workspace_stabilization_attempt",
+                inspection,
+                stabilization_attempt=attempt,
+                elapsed_time_bucket=_workspace_elapsed_time_bucket(elapsed_seconds),
+            )
+            if inspection.detection.status == "connected":
+                _log_auth_event(
+                    "cold_workspace_stabilization_succeeded",
+                    runtime=runtime,
+                    stabilization_attempt=attempt,
+                    elapsed_time_bucket=_workspace_elapsed_time_bucket(
+                        elapsed_seconds
+                    ),
+                    selected_evidence_strategy=inspection.detection.reason,
+                )
+                break
+            if (
+                inspection.detection.status in _SECURITY_CHALLENGE_STATUSES
+                or not _cold_work_1688_workspace_shell_is_unconfirmed(
+                    inspection.detection
+                )
+            ):
+                break
+
+        if _cold_work_1688_workspace_shell_is_unconfirmed(inspection.detection):
+            inspection = replace(
+                inspection,
+                detection=replace(
+                    inspection.detection,
+                    status="workspace_verification_pending",
+                    reason="cold_verification_pending",
+                ),
+            )
+            _log_auth_event(
+                "cold_workspace_stabilization_exhausted",
+                runtime=runtime,
+                stabilization_attempt=attempt,
+                elapsed_time_bucket=_workspace_elapsed_time_bucket(elapsed_seconds),
+            )
+
+        final_reason = inspection.detection.reason
+        return replace(
+            inspection,
+            surface_classifications=tuple(
+                replace(surface, selected_final_reason=final_reason)
+                for surface in retained_classifications
+            ),
         )
 
     async def _apply_page_detection(
@@ -3549,6 +3733,39 @@ def _work_1688_workspace_shell_is_unconfirmed(
             detection.title_category == "buyer_workspace"
             or detection.rendering.buyer_workspace_title_heading_marker_count > 0
         )
+    )
+
+
+def _cold_work_1688_workspace_shell_is_unconfirmed(
+    detection: AuthPageDetection,
+) -> bool:
+    return bool(
+        detection.status in {"login_required", "workspace_verification_pending"}
+        and detection.reason
+        in {
+            "authenticated_cookie_hint_only",
+            "cold_verification_pending",
+        }
+        and urlparse(detection.current_url).scheme.casefold() == "https"
+        and detection.url_host_category == "work_1688"
+        and detection.url_path_category == "buyer_workspace"
+        and not detection.security_challenge_detected
+        and not detection.rendering.login_challenge_marker_categories
+    )
+
+
+def _cold_detection_is_definitive_login_required(
+    detection: AuthPageDetection,
+) -> bool:
+    return bool(
+        detection.reason
+        in {
+            "login_required_ui_visible",
+            "login_form_visible",
+            "qr_expired",
+            "qr_scanned_waiting_phone_confirmation",
+        }
+        or detection.url_host_category in {"login_1688", "login_taobao"}
     )
 
 
@@ -5718,6 +5935,20 @@ def _log_auth_event(
         log_level,
         "user_1688_auth_event %s",
         json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")),
+    )
+
+
+def log_automatic_warm_relaunch_suppressed(
+    session: Any,
+    status: AuthBrowserStatusView,
+) -> None:
+    _log_auth_event(
+        "automatic_warm_relaunch_suppressed",
+        session=session,
+        runtime_status=status.status,
+        suppression_reason=(
+            status.login_detection_reason or "inactive_cold_verification_result"
+        ),
     )
 
 

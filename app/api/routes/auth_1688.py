@@ -11,6 +11,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from app.services.user_1688_auth_browser_service import (
     AuthBrowserEmailOtpError,
     AuthBrowserQrRefreshError,
+    log_automatic_warm_relaunch_suppressed,
     user_1688_auth_browser_broker,
 )
 from app.services.user_1688_session_service import (
@@ -86,11 +87,27 @@ async def get_1688_auth_status(raw_token: str) -> JSONResponse:
         if str(session.status) != "expired":
             await mark_auth_session_expired(session.id)
         raise _expired_auth_token_error()
-    if not status.runtime_active and status.status not in {"connected", "failed", "stale_runtime"}:
+    if _automatic_warm_relaunch_is_suppressed(status):
+        log_automatic_warm_relaunch_suppressed(session, status)
+    elif not status.runtime_active and status.status not in {"connected", "failed", "stale_runtime"}:
         status = await user_1688_auth_browser_broker.start(session)
     return JSONResponse(
         _status_payload(status),
         headers={"Cache-Control": "no-store"},
+    )
+
+
+def _automatic_warm_relaunch_is_suppressed(status) -> bool:
+    return bool(
+        not status.runtime_active
+        and status.status
+        in {
+            "workspace_verification_pending",
+            "login_required",
+            "phone_binding_required",
+            "security_verification_required",
+            "email_verification_required",
+        }
     )
 
 
@@ -776,7 +793,7 @@ def _auth_browser_page(
         "      async function submitEmailCode(){let code=otpInput.value;if(!/^[0-9]{6}$/.test(code)){messageNode.textContent='Enter exactly six digits.';messageNode.className='warning';return;}otpActionError='';setOtpBusy(true);try{const response=await fetch(submitEmailCodeUrl,{method:'POST',cache:'no-store',credentials:'same-origin',headers:{'Content-Type':'application/json','X-1688-Auth-Action':'email-otp'},body:JSON.stringify({code})});const data=await response.json();if(!response.ok){if(data.status){render(data);}otpActionError=errorDetail(data);messageNode.textContent=otpActionError;messageNode.className='warning';return;}render(data);messageNode.textContent=data.message||'Verification submitted. Checking login status.';messageNode.className='success';if(timer===null&&data.status!=='connected'&&data.status!=='failed'){timer=setInterval(refreshAuth,4000);}await refreshAuth();}catch(_error){otpActionError='Submission failed. Retry once.';messageNode.textContent=otpActionError;messageNode.className='warning';}finally{code='';otpInput.value='';setOtpBusy(false);}}\n"
         "      document.getElementById('refresh-status').addEventListener('click', refreshAuth);\n"
         "      refreshQrButton.addEventListener('click',()=>postAction(refreshQrUrl,refreshQrButton));\n"
-        "      checkLoginButton.addEventListener('click',()=>postAction(currentState.status==='workspace_verification_pending'?checkWorkspaceUrl:checkLoginUrl,checkLoginButton));\n"
+        "      checkLoginButton.addEventListener('click',()=>postAction(checkLoginUrl,checkLoginButton));\n"
         "      freshQrButton.addEventListener('click',()=>postAction(freshQrUrl,freshQrButton,'fresh-qr'));\n"
         "      restartButton.addEventListener('click',()=>postAction(restartUrl,restartButton));\n"
         "      requestEmailButton.addEventListener('click',requestEmailCode);\n"
