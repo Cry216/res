@@ -853,8 +853,8 @@ def test_auth_browser_challenge_completion_uses_exact_profile_and_marks_connecte
         assert status.status == "connected"
         assert status.screenshot_available is True
         assert await broker.get_screenshot(consumed.session) == b"fake-auth-png"
-        assert page.actions[0].startswith("goto:https://login.1688.com/")
-        assert "qr_click" in page.actions
+        assert page.actions[0] == "goto:https://work.1688.com/home"
+        assert "qr_click" not in page.actions
         assert cold_page.actions == ["screenshot"]
         assert not any("send" in action for action in page.actions)
 
@@ -9279,6 +9279,100 @@ def test_auth_browser_timeout_closes_context_cleans_profile_and_marks_expired(mo
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    ("configured_entry", "expected_entry"),
+    [
+        ("", "https://work.1688.com/home"),
+        ("https://work.1688.com/home/", "https://work.1688.com/home"),
+    ],
+    ids=["default", "normalized-trailing-slash"],
+)
+def test_blank_login_target_uses_canonical_static_workspace_entry(
+    monkeypatch,
+    configured_entry: str,
+    expected_entry: str,
+) -> None:
+    monkeypatch.setenv("SUPPLIER_1688_AUTH_VERIFY_URL", configured_entry)
+
+    target = broker_module._canonical_initial_workspace_entry_url()
+    route_rule = broker_module._work_1688_buyer_workspace_route_rule(target)
+
+    assert target == expected_entry
+    assert "?" not in target
+    assert "login_target_is_blank_1688" not in target
+    assert route_rule.accepted is True
+    assert route_rule.rule_category == "buyer_workspace_home"
+    assert route_rule.query_parameter_count == 0
+    assert route_rule.validated_query == ""
+
+    synthetic_target, synthetic_status = (
+        broker_module._validated_cold_workspace_target(
+            "https://work.1688.com/"
+            "?tracelog=login_target_is_blank_1688"
+        )
+    )
+    queryless_target, queryless_status = (
+        broker_module._validated_cold_workspace_target(
+            "https://work.1688.com/"
+        )
+    )
+    assert synthetic_target is None
+    assert synthetic_status == "rejected_sensitive_query_value"
+    assert queryless_target is None
+    assert queryless_status == "rejected_required_query"
+
+
+@pytest.mark.parametrize(
+    "configured_entry",
+    [
+        "http://work.1688.com/home",
+        "https://example.invalid/home",
+        "https://user@work.1688.com/home",
+        "https://work.1688.com/home#fragment",
+        "https://work.1688.com/home?spm=workspace.navigation",
+        "https://work.1688.com/",
+    ],
+    ids=[
+        "non-https",
+        "wrong-host",
+        "credentials",
+        "fragment",
+        "query",
+        "root",
+    ],
+)
+def test_blank_login_target_rejects_noncanonical_workspace_entry(
+    monkeypatch,
+    configured_entry: str,
+) -> None:
+    monkeypatch.setenv("SUPPLIER_1688_AUTH_VERIFY_URL", configured_entry)
+
+    with pytest.raises(
+        ValueError,
+        match="canonical Buyer Workspace entry is not approved",
+    ):
+        broker_module._canonical_initial_workspace_entry_url()
+
+
+def test_initial_canonical_workspace_navigation_preserves_warm_page() -> None:
+    async def run() -> None:
+        page = _buyer_workspace_page()
+        FakeAuthContext(page)
+        page.url = "about:blank"
+
+        result = await broker_module._navigate_to_initial_login(
+            page,
+            broker_module._canonical_initial_workspace_entry_url(),
+        )
+
+        assert result.terminal_failure_reason is None
+        assert result.preserve_page_state is True
+        assert page.actions == ["goto:https://work.1688.com/home"]
+        assert not any(action.startswith("reload") for action in page.actions)
+
+    asyncio.run(run())
+
+
 def test_initial_login_navigation_retries_one_transient_timeout_on_same_page(
     monkeypatch,
     caplog,
@@ -9286,10 +9380,10 @@ def test_initial_login_navigation_retries_one_transient_timeout_on_same_page(
     async def run() -> None:
         page = FakeAuthPage(body_text="")
         context = FakeAuthContext(page)
-        calls: list[tuple[int, int]] = []
+        calls: list[tuple[int, int, str]] = []
 
         async def sequenced_goto(url: str, **_kwargs):
-            calls.append((id(page), id(page.context)))
+            calls.append((id(page), id(page.context), url))
             page.actions.append("initial_goto")
             if len(calls) == 1:
                 raise RuntimeError(
@@ -9319,12 +9413,15 @@ def test_initial_login_navigation_retries_one_transient_timeout_on_same_page(
 
         result = await broker_module._navigate_to_initial_login(
             page,
-            "https://login.1688.com/member/signin.htm",
+            broker_module._canonical_initial_workspace_entry_url(),
         )
 
         assert result.terminal_failure_reason is None
         assert len(calls) == 2
-        assert calls == [(id(page), id(context)), (id(page), id(context))]
+        assert calls == [
+            (id(page), id(context), "https://work.1688.com/home"),
+            (id(page), id(context), "https://work.1688.com/home"),
+        ]
         assert context.pages == [page]
         logs = "\n".join(
             record.getMessage()

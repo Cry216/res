@@ -2553,7 +2553,7 @@ class User1688AuthBrowserBroker:
                 try:
                     initial_navigation = await _navigate_to_initial_login(
                         page,
-                        _approved_fresh_qr_login_url(),
+                        _canonical_initial_workspace_entry_url(),
                     )
                     if initial_navigation.terminal_failure_reason is not None:
                         await self._fail(
@@ -6766,8 +6766,8 @@ async def _navigate_to_initial_login(
             previous_state = state
             continue
 
+        state = await _safe_initial_login_page_state(page)
         if attempt > 1:
-            state = await _safe_initial_login_page_state(page)
             _log_initial_login_navigation_event(
                 "initial_login_navigation_recovered",
                 attempt=attempt,
@@ -6779,7 +6779,9 @@ async def _navigate_to_initial_login(
             return _InitialLoginNavigationResult(
                 preserve_page_state=state.preserve_page_state,
             )
-        return _InitialLoginNavigationResult()
+        return _InitialLoginNavigationResult(
+            preserve_page_state=state.preserve_page_state,
+        )
 
     return _InitialLoginNavigationResult(
         terminal_failure_reason="initial_login_navigation_transient_failure"
@@ -7742,6 +7744,24 @@ def _auth_verify_url() -> str:
         "SUPPLIER_1688_AUTH_VERIFY_URL",
         "https://work.1688.com/home",
     ).strip() or "https://work.1688.com/home"
+
+
+def _canonical_initial_workspace_entry_url() -> str:
+    candidate = _auth_verify_url()
+    route_rule = _work_1688_buyer_workspace_route_rule(candidate)
+    if (
+        not route_rule.accepted
+        or route_rule.canonical_path != "/home"
+        or route_rule.query_parameter_count != 0
+        or bool(route_rule.validated_query)
+    ):
+        raise ValueError("canonical Buyer Workspace entry is not approved")
+    return urlparse(candidate)._replace(
+        path=route_rule.canonical_path,
+        params="",
+        query="",
+        fragment="",
+    ).geturl()
 
 
 def _is_authenticated_cold_url(url: str) -> bool:
