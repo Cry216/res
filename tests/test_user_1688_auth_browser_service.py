@@ -853,7 +853,7 @@ def test_auth_browser_challenge_completion_uses_exact_profile_and_marks_connecte
         assert status.status == "connected"
         assert status.screenshot_available is True
         assert await broker.get_screenshot(consumed.session) == b"fake-auth-png"
-        assert page.actions[0] == "goto:https://work.1688.com/home"
+        assert page.actions[0] == "goto:https://login.1688.com/member/signin.htm"
         assert "qr_click" not in page.actions
         assert cold_page.actions == ["screenshot"]
         assert not any("send" in action for action in page.actions)
@@ -4916,6 +4916,7 @@ def test_strict_warm_workspace_selects_validated_cold_target_with_benign_query(
 
 
 _SYNTHETIC_WORKSPACE_TRACE = "Ab12" * 8
+_SERVER_BLANK_LOGIN_TRACE = "login_target_is_blank_1688"
 
 
 def test_root_tracelog_shared_route_and_query_predicate_preserves_private_target(
@@ -4989,6 +4990,140 @@ def test_root_tracelog_shared_route_and_query_predicate_preserves_private_target
     asyncio.run(run())
 
 
+def test_blank_login_trace_uses_shared_route_predicate_and_stays_private(
+    caplog,
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        caplog.set_level("INFO", logger=broker_module._auth_event_logger.name)
+        raw_url = (
+            "https://work.1688.com/?tracelog="
+            f"{_SERVER_BLANK_LOGIN_TRACE}"
+        )
+        page = _buyer_workspace_page(url=raw_url)
+
+        detection = await inspect_1688_auth_page(page, auth_flow_started=True)
+        metadata = broker_module._safe_auth_url_metadata(raw_url)
+        target, status_category = broker_module._validated_cold_workspace_target(
+            raw_url
+        )
+
+        assert detection.status == "connected"
+        assert detection.current_url == "https://work.1688.com/"
+        assert detection.workspace_path_rule_category == (
+            "buyer_workspace_root_blank_login_trace"
+        )
+        assert detection.workspace_query_category == "workspace_blank_login_trace"
+        assert detection.workspace_query_parameter_count == 1
+        assert metadata["path_category"] == "buyer_workspace"
+        assert metadata["workspace_path_rule_category"] == (
+            "buyer_workspace_root_blank_login_trace"
+        )
+        assert metadata["workspace_query_category"] == "workspace_blank_login_trace"
+        assert status_category == "accepted"
+        assert target is not None
+        assert target.url == raw_url
+        assert target.workspace_path_rule_category == (
+            "buyer_workspace_root_blank_login_trace"
+        )
+        assert target.allowlisted_query_key_categories == (
+            "workspace_blank_login_trace",
+        )
+
+        broker = User1688AuthBrowserBroker()
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=513,
+            telegram_user_id=42,
+            profile_dir=tmp_path / "client_42",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+        accepted = await broker._apply_page_detection(
+            runtime,
+            detection=detection,
+            screenshot_png=None,
+            qr_expired=False,
+            pages_count=1,
+        )
+
+        assert accepted is True
+        assert runtime.status == "waiting"
+        assert runtime.cold_verification_requested is True
+        assert runtime.cold_workspace_target is not None
+        assert runtime.cold_workspace_target.url == raw_url
+        assert _SERVER_BLANK_LOGIN_TRACE not in repr(
+            broker_module._runtime_view(runtime)
+        )
+        assert _SERVER_BLANK_LOGIN_TRACE not in repr(metadata)
+        logs = "\n".join(record.getMessage() for record in caplog.records)
+        assert _SERVER_BLANK_LOGIN_TRACE not in logs
+        assert "tracelog=" not in logs
+        assert "https://" not in logs
+        assert '"query_category":"workspace_blank_login_trace"' in logs
+        assert (
+            '"workspace_path_rule_category":'
+            '"buyer_workspace_root_blank_login_trace"'
+        ) in logs
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected_status_category"),
+    [
+        (
+            "http://work.1688.com/"
+            "?tracelog=login_target_is_blank_1688",
+            "rejected_non_https",
+        ),
+        (
+            "https://example.invalid/"
+            "?tracelog=login_target_is_blank_1688",
+            "rejected_unapproved_host",
+        ),
+        (
+            "https://work.1688.com:444/"
+            "?tracelog=login_target_is_blank_1688",
+            "rejected_credentials_or_port",
+        ),
+        (
+            "https://user@work.1688.com/"
+            "?tracelog=login_target_is_blank_1688",
+            "rejected_credentials_or_port",
+        ),
+        (
+            "https://work.1688.com/"
+            "?tracelog=login_target_is_blank_1688#fragment",
+            "rejected_fragment_or_params",
+        ),
+        (
+            "https://work.1688.com/home"
+            "?tracelog=login_target_is_blank_1688",
+            "rejected_unknown_query",
+        ),
+    ],
+    ids=[
+        "non-https",
+        "wrong-host",
+        "nonstandard-port",
+        "credentials",
+        "fragment",
+        "non-root-path",
+    ],
+)
+def test_blank_login_trace_requires_exact_https_root_origin(
+    raw_url: str,
+    expected_status_category: str,
+) -> None:
+    metadata = broker_module._safe_auth_url_metadata(raw_url)
+    target, status_category = broker_module._validated_cold_workspace_target(
+        raw_url
+    )
+
+    assert metadata["path_category"] != "buyer_workspace"
+    assert target is None
+    assert status_category == expected_status_category
+
+
 @pytest.mark.parametrize(
     ("query", "expected_status_category"),
     [
@@ -5010,9 +5145,26 @@ def test_root_tracelog_shared_route_and_query_predicate_preserves_private_target
         ("tracelog=short", "rejected_sensitive_query_value"),
         (f"tracelog={'A' * 65}", "rejected_sensitive_query_value"),
         (f"tracelog={'A' * 24}-", "rejected_sensitive_query_value"),
+        ("tracelog=arbitrary_trace_value_with_underscores", "rejected_sensitive_query_value"),
         (f"tracelog={'A' * 12} {'A' * 13}", "rejected_sensitive_query_value"),
         (f"tracelog={'%41' * 25}", "rejected_encoded_query"),
+        (
+            "tracelog=login%5Ftarget%5Fis%5Fblank%5F1688",
+            "rejected_encoded_query",
+        ),
+        ("tracelog=Login_target_is_blank_1688", "rejected_sensitive_query_value"),
+        ("tracelog=login_target_is_blank_1689", "rejected_sensitive_query_value"),
+        (
+            "tracelog=login_target_is_blank_1688&spm=workspace.navigation",
+            "rejected_unexpected_query_count",
+        ),
+        (
+            "tracelog=login_target_is_blank_1688"
+            "&tracelog=login_target_is_blank_1688",
+            "rejected_duplicate_query",
+        ),
         (f"TraceLog={_SYNTHETIC_WORKSPACE_TRACE}", "rejected_unknown_query"),
+        ("TraceLog=login_target_is_blank_1688", "rejected_unknown_query"),
     ],
     ids=[
         "queryless-root",
@@ -5026,9 +5178,16 @@ def test_root_tracelog_shared_route_and_query_predicate_preserves_private_target
         "short",
         "long",
         "punctuation",
+        "arbitrary-underscore-value",
         "whitespace",
         "encoded",
+        "encoded-server-marker",
+        "server-marker-value-case",
+        "different-blank-login-marker",
+        "server-marker-plus-another",
+        "duplicate-server-marker",
         "wrong-key-case",
+        "server-marker-key-case",
     ],
 )
 def test_root_tracelog_route_rejects_every_unapproved_query_shape(
@@ -5104,6 +5263,17 @@ def test_root_tracelog_accepts_explicit_standard_https_port() -> None:
 
 
 @pytest.mark.parametrize(
+    ("trace_value", "expected_rule"),
+    [
+        (_SYNTHETIC_WORKSPACE_TRACE, "buyer_workspace_root_trace"),
+        (
+            _SERVER_BLANK_LOGIN_TRACE,
+            "buyer_workspace_root_blank_login_trace",
+        ),
+    ],
+    ids=["genuine-trace", "blank-login-trace"],
+)
+@pytest.mark.parametrize(
     ("restored", "expected_goto_count"),
     [(True, 0), (False, 1)],
     ids=["restored-target", "about-blank"],
@@ -5111,6 +5281,8 @@ def test_root_tracelog_accepts_explicit_standard_https_port() -> None:
 def test_root_tracelog_cold_entry_uses_zero_or_one_navigation_without_reload(
     caplog,
     tmp_path: Path,
+    trace_value: str,
+    expected_rule: str,
     restored: bool,
     expected_goto_count: int,
 ) -> None:
@@ -5118,7 +5290,7 @@ def test_root_tracelog_cold_entry_uses_zero_or_one_navigation_without_reload(
         caplog.set_level("INFO", logger=broker_module._auth_event_logger.name)
         raw_url = (
             "https://work.1688.com/?tracelog="
-            f"{_SYNTHETIC_WORKSPACE_TRACE}"
+            f"{trace_value}"
         )
         target, status_category = broker_module._validated_cold_workspace_target(
             raw_url
@@ -5145,25 +5317,31 @@ def test_root_tracelog_cold_entry_uses_zero_or_one_navigation_without_reload(
         assert sum(action.startswith("goto:") for action in page.actions) == expected_goto_count
         assert not any(action.startswith("reload") for action in page.actions)
         logs = "\n".join(record.getMessage() for record in caplog.records)
-        assert _SYNTHETIC_WORKSPACE_TRACE not in logs
+        assert trace_value not in logs
         assert "tracelog=" not in logs
         assert "https://" not in logs
-        assert '"workspace_path_rule_category":"buyer_workspace_root_trace"' in logs
+        assert f'"workspace_path_rule_category":"{expected_rule}"' in logs
         assert '"query_value_length_bucket":"25_to_64"' in logs
 
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    "trace_value",
+    [_SYNTHETIC_WORKSPACE_TRACE, _SERVER_BLANK_LOGIN_TRACE],
+    ids=["genuine-trace", "blank-login-trace"],
+)
 @pytest.mark.parametrize("strict_cold_evidence", [True, False])
 def test_root_tracelog_warm_evidence_launches_one_strict_cold_verification(
     monkeypatch,
     tmp_path: Path,
+    trace_value: str,
     strict_cold_evidence: bool,
 ) -> None:
     async def run() -> None:
         raw_url = (
             "https://work.1688.com/?tracelog="
-            f"{_SYNTHETIC_WORKSPACE_TRACE}"
+            f"{trace_value}"
         )
         warm_page = _buyer_workspace_page(url=raw_url)
         warm_detection = await inspect_1688_auth_page(
@@ -9154,7 +9332,10 @@ def test_expired_session_cannot_complete_cold_verification(
         async def fake_cleanup(_user_id: int):
             return SimpleNamespace(final_busy=False)
 
-        async def keep_authenticated_page(_page, _url: str):
+        initial_navigation_urls: list[str] = []
+
+        async def keep_authenticated_page(_page, url: str):
+            initial_navigation_urls.append(url)
             return broker_module._InitialLoginNavigationResult(
                 preserve_page_state=True,
             )
@@ -9177,6 +9358,11 @@ def test_expired_session_cannot_complete_cold_verification(
             user_session = await get_user_1688_session(42, session=db_session)
         assert auth_record is not None
         assert status.status != "connected"
+        assert initial_navigation_urls == [
+            "https://login.1688.com/member/signin.htm"
+        ]
+        assert all("?" not in url for url in initial_navigation_urls)
+        assert all("/home" not in url for url in initial_navigation_urls)
         assert auth_record.status == User1688AuthSessionStatus.WAITING_FOR_LOGIN.value
         assert user_session is not None
         assert user_session.auth_status == User1688AuthStatus.WAITING_FOR_LOGIN.value
@@ -9279,47 +9465,30 @@ def test_auth_browser_timeout_closes_context_cleans_profile_and_marks_expired(mo
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(
-    ("configured_entry", "expected_entry"),
-    [
-        ("", "https://work.1688.com/home"),
-        ("https://work.1688.com/home/", "https://work.1688.com/home"),
-    ],
-    ids=["default", "normalized-trailing-slash"],
-)
-def test_blank_login_target_uses_canonical_static_workspace_entry(
+def test_normal_entry_is_approved_bare_login_and_not_historical_home(
     monkeypatch,
-    configured_entry: str,
-    expected_entry: str,
 ) -> None:
-    monkeypatch.setenv("SUPPLIER_1688_AUTH_VERIFY_URL", configured_entry)
-
-    target = broker_module._canonical_initial_workspace_entry_url()
-    route_rule = broker_module._work_1688_buyer_workspace_route_rule(target)
-
-    assert target == expected_entry
-    assert "?" not in target
-    assert "login_target_is_blank_1688" not in target
-    assert route_rule.accepted is True
-    assert route_rule.rule_category == "buyer_workspace_home"
-    assert route_rule.query_parameter_count == 0
-    assert route_rule.validated_query == ""
-
-    synthetic_target, synthetic_status = (
-        broker_module._validated_cold_workspace_target(
-            "https://work.1688.com/"
-            "?tracelog=login_target_is_blank_1688"
-        )
+    monkeypatch.setenv(
+        "SUPPLIER_1688_AUTH_LOGIN_URL",
+        "https://login.1688.com/member/signin.htm",
     )
-    queryless_target, queryless_status = (
-        broker_module._validated_cold_workspace_target(
-            "https://work.1688.com/"
-        )
+
+    entry = broker_module._approved_fresh_qr_login_url()
+    historical_home = broker_module._canonical_initial_workspace_entry_url()
+    historical_rule = broker_module._work_1688_buyer_workspace_route_rule(
+        historical_home
     )
-    assert synthetic_target is None
-    assert synthetic_status == "rejected_sensitive_query_value"
-    assert queryless_target is None
-    assert queryless_status == "rejected_required_query"
+
+    assert entry == "https://login.1688.com/member/signin.htm"
+    assert "?" not in entry
+    assert "/home" not in entry
+    assert all(
+        parameter not in entry
+        for parameter in ("Done=", "target=", "return_url=", "redirect_url=")
+    )
+    assert historical_home == "https://work.1688.com/home"
+    assert historical_rule.accepted is True
+    assert historical_rule.rule_category == "buyer_workspace_home"
 
 
 @pytest.mark.parametrize(
@@ -9354,21 +9523,66 @@ def test_blank_login_target_rejects_noncanonical_workspace_entry(
         broker_module._canonical_initial_workspace_entry_url()
 
 
-def test_initial_canonical_workspace_navigation_preserves_warm_page() -> None:
+def test_initial_bare_login_navigation_preserves_server_workspace_page() -> None:
     async def run() -> None:
         page = _buyer_workspace_page()
         FakeAuthContext(page)
         page.url = "about:blank"
 
+        async def server_redirect(url: str, **_kwargs):
+            page.actions.append(f"goto:{url}")
+            page.url = (
+                "https://work.1688.com/?tracelog="
+                f"{_SERVER_BLANK_LOGIN_TRACE}"
+            )
+            return None
+
+        page.goto = server_redirect
+
         result = await broker_module._navigate_to_initial_login(
             page,
-            broker_module._canonical_initial_workspace_entry_url(),
+            broker_module._approved_fresh_qr_login_url(),
         )
 
         assert result.terminal_failure_reason is None
         assert result.preserve_page_state is True
-        assert page.actions == ["goto:https://work.1688.com/home"]
+        assert page.actions == ["goto:https://login.1688.com/member/signin.htm"]
         assert not any(action.startswith("reload") for action in page.actions)
+
+    asyncio.run(run())
+
+
+def test_loaded_initial_http_404_is_not_retried_and_remains_workspace_error() -> None:
+    async def run() -> None:
+        page = FakeAuthPage(body_text="")
+        FakeAuthContext(page)
+        calls = 0
+
+        async def loaded_404(_url: str, **_kwargs):
+            nonlocal calls
+            calls += 1
+            page.url = "https://work.1688.com/error/404.htm"
+            page.body_text = "not found"
+            return SimpleNamespace(status=404)
+
+        page.goto = loaded_404
+
+        result = await broker_module._navigate_to_initial_login(
+            page,
+            broker_module._approved_fresh_qr_login_url(),
+        )
+        metadata = broker_module._safe_auth_url_metadata(page.url)
+        target, status_category = broker_module._validated_cold_workspace_target(
+            page.url
+        )
+
+        assert calls == 1
+        assert result.terminal_failure_reason is None
+        assert result.preserve_page_state is False
+        assert metadata["path_category"] == "workspace_error"
+        assert metadata["workspace_path_rule_category"] == "workspace_error"
+        assert target is None
+        assert status_category == "rejected_unapproved_path"
 
     asyncio.run(run())
 
@@ -9413,14 +9627,14 @@ def test_initial_login_navigation_retries_one_transient_timeout_on_same_page(
 
         result = await broker_module._navigate_to_initial_login(
             page,
-            broker_module._canonical_initial_workspace_entry_url(),
+            broker_module._approved_fresh_qr_login_url(),
         )
 
         assert result.terminal_failure_reason is None
         assert len(calls) == 2
         assert calls == [
-            (id(page), id(context), "https://work.1688.com/home"),
-            (id(page), id(context), "https://work.1688.com/home"),
+            (id(page), id(context), "https://login.1688.com/member/signin.htm"),
+            (id(page), id(context), "https://login.1688.com/member/signin.htm"),
         ]
         assert context.pages == [page]
         logs = "\n".join(

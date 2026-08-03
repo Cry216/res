@@ -483,6 +483,11 @@ _WORKSPACE_QUERY_VALUE_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,192}")
 _WORKSPACE_ROOT_TRACE_QUERY_KEY = "tracelog"
 _WORKSPACE_ROOT_TRACE_QUERY_CATEGORY = "workspace_navigation_trace"
 _WORKSPACE_ROOT_TRACE_VALUE_PATTERN = re.compile(r"[A-Za-z0-9]{25,64}")
+_WORKSPACE_ROOT_BLANK_LOGIN_TRACE_VALUE = "login_target_is_blank_1688"
+_WORKSPACE_ROOT_BLANK_LOGIN_TRACE_QUERY_CATEGORY = "workspace_blank_login_trace"
+_WORKSPACE_ROOT_BLANK_LOGIN_TRACE_RULE_CATEGORY = (
+    "buyer_workspace_root_blank_login_trace"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -2553,7 +2558,7 @@ class User1688AuthBrowserBroker:
                 try:
                     initial_navigation = await _navigate_to_initial_login(
                         page,
-                        _canonical_initial_workspace_entry_url(),
+                        _approved_fresh_qr_login_url(),
                     )
                     if initial_navigation.terminal_failure_reason is not None:
                         await self._fail(
@@ -7280,6 +7285,24 @@ def _work_1688_buyer_workspace_route_rule(value: Any) -> _WorkspaceRouteRule:
             return rejected(
                 "rejected_encoded_query",
                 query_parameter_count=query_parameter_count,
+            )
+        if value_text == _WORKSPACE_ROOT_BLANK_LOGIN_TRACE_VALUE:
+            validated_query = urlencode([(key, value_text)], doseq=True)
+            return _WorkspaceRouteRule(
+                canonical_path=path_rule.canonical_path,
+                rule_category=_WORKSPACE_ROOT_BLANK_LOGIN_TRACE_RULE_CATEGORY,
+                normalization_category=path_rule.normalization_category,
+                accepted=True,
+                validated_query=validated_query,
+                allowlisted_query_key_categories=(
+                    _WORKSPACE_ROOT_BLANK_LOGIN_TRACE_QUERY_CATEGORY,
+                ),
+                query_parameter_count=1,
+                query_value_length_bucket=_workspace_query_value_length_bucket(
+                    value_text
+                ),
+                query_value_character_class_category="static_ascii_server_marker",
+                rejection_category="accepted",
             )
         if not _WORKSPACE_ROOT_TRACE_VALUE_PATTERN.fullmatch(value_text):
             return rejected(
