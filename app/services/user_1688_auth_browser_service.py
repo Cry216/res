@@ -53,6 +53,8 @@ _POST_CONFIRM_CHECK_DELAY_SECONDS = 1.0
 _CHALLENGE_REINSPECTION_DELAYS_SECONDS = (0.25, 0.75)
 _WORKSPACE_STABILIZATION_DELAYS_SECONDS = (2.0, 2.0, 2.0, 2.0, 2.0, 2.0)
 _COLD_WORKSPACE_STABILIZATION_DELAYS_SECONDS = (2.0, 2.0, 2.0, 2.0, 2.0, 2.0)
+_INITIAL_LOGIN_NAVIGATION_TIMEOUT_MS = 45_000
+_INITIAL_LOGIN_NAVIGATION_RETRY_BACKOFF_SECONDS = 2.5
 _FRESH_QR_REQUEST_COOLDOWN_SECONDS = 15.0
 _EMAIL_CODE_REQUEST_COOLDOWN_SECONDS = 60
 _EMAIL_CODE_REQUEST_CONFIRM_DELAYS_SECONDS = (0.0, 0.25, 0.75)
@@ -509,6 +511,22 @@ class _ColdWorkspaceEntryResult:
     pending_reason: str | None = None
     response_status_category: str = "not_requested"
     redirect_category: str = "not_applicable"
+
+
+@dataclass(frozen=True, slots=True)
+class _InitialLoginNavigationResult:
+    terminal_failure_reason: str | None = None
+    preserve_page_state: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _InitialLoginPageState:
+    category: str
+    host_category: str
+    path_category: str
+    suppress_retry: bool
+    retry_allowed: bool
+    preserve_page_state: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -2495,8 +2513,18 @@ class User1688AuthBrowserBroker:
                 page = pages[0] if pages else await context.new_page()
                 await self._set_runtime_page(runtime, page)
                 try:
-                    await _navigate_to_login(page, _auth_login_url())
-                    await _show_qr_login(page)
+                    initial_navigation = await _navigate_to_initial_login(
+                        page,
+                        _approved_fresh_qr_login_url(),
+                    )
+                    if initial_navigation.terminal_failure_reason is not None:
+                        await self._fail(
+                            runtime,
+                            initial_navigation.terminal_failure_reason,
+                        )
+                        return
+                    if not initial_navigation.preserve_page_state:
+                        await _show_qr_login(page)
 
                     while True:
                         if runtime.cold_verification_requested:
@@ -6465,6 +6493,314 @@ async def _navigate_to_login(page: Any, url: str) -> None:
     except Exception as exc:
         if "timeout" not in exc.__class__.__name__.casefold() and "timeout" not in str(exc).casefold():
             raise
+
+
+async def _navigate_to_initial_login(
+    page: Any,
+    url: str,
+) -> _InitialLoginNavigationResult:
+    started_at = asyncio.get_running_loop().time()
+    previous_state = _initial_login_page_state_from_url(page)
+    for attempt in (1, 2):
+        _log_initial_login_navigation_event(
+            "initial_login_navigation_started",
+            attempt=attempt,
+            error_category="none",
+            state=previous_state,
+            retry=attempt > 1,
+            elapsed_seconds=asyncio.get_running_loop().time() - started_at,
+        )
+        try:
+            await page.goto(
+                url,
+                wait_until="domcontentloaded",
+                timeout=_INITIAL_LOGIN_NAVIGATION_TIMEOUT_MS,
+            )
+        except Exception as exc:
+            error_category = _initial_login_navigation_error_category(exc)
+            state = await _safe_initial_login_page_state(page)
+            elapsed_seconds = asyncio.get_running_loop().time() - started_at
+            if error_category is None:
+                _log_initial_login_navigation_event(
+                    "initial_login_navigation_retry_suppressed",
+                    attempt=attempt,
+                    error_category="non_transient_navigation_error",
+                    state=state,
+                    retry=False,
+                    elapsed_seconds=elapsed_seconds,
+                )
+                return _InitialLoginNavigationResult(
+                    terminal_failure_reason=(
+                        "initial_login_navigation_non_transient_failure"
+                    )
+                )
+
+            retry_available = attempt == 1 and state.retry_allowed
+            _log_initial_login_navigation_event(
+                "initial_login_navigation_transient_failure",
+                attempt=attempt,
+                error_category=error_category,
+                state=state,
+                retry=retry_available,
+                elapsed_seconds=elapsed_seconds,
+            )
+            if state.suppress_retry:
+                _log_initial_login_navigation_event(
+                    "initial_login_navigation_retry_suppressed",
+                    attempt=attempt,
+                    error_category=error_category,
+                    state=state,
+                    retry=False,
+                    elapsed_seconds=elapsed_seconds,
+                )
+                _log_initial_login_navigation_event(
+                    "initial_login_navigation_recovered",
+                    attempt=attempt,
+                    error_category=error_category,
+                    state=state,
+                    retry=False,
+                    elapsed_seconds=elapsed_seconds,
+                )
+                return _InitialLoginNavigationResult(
+                    preserve_page_state=state.preserve_page_state,
+                )
+            if not retry_available:
+                if attempt == 1:
+                    _log_initial_login_navigation_event(
+                        "initial_login_navigation_retry_suppressed",
+                        attempt=attempt,
+                        error_category=error_category,
+                        state=state,
+                        retry=False,
+                        elapsed_seconds=elapsed_seconds,
+                    )
+                _log_initial_login_navigation_event(
+                    "initial_login_navigation_exhausted",
+                    attempt=attempt,
+                    error_category=error_category,
+                    state=state,
+                    retry=False,
+                    elapsed_seconds=elapsed_seconds,
+                )
+                return _InitialLoginNavigationResult(
+                    terminal_failure_reason=(
+                        "initial_login_navigation_transient_failure"
+                    )
+                )
+
+            _log_initial_login_navigation_event(
+                "initial_login_navigation_retry_scheduled",
+                attempt=attempt,
+                error_category=error_category,
+                state=state,
+                retry=True,
+                elapsed_seconds=elapsed_seconds,
+            )
+            await asyncio.sleep(_INITIAL_LOGIN_NAVIGATION_RETRY_BACKOFF_SECONDS)
+            previous_state = state
+            continue
+
+        if attempt > 1:
+            state = await _safe_initial_login_page_state(page)
+            _log_initial_login_navigation_event(
+                "initial_login_navigation_recovered",
+                attempt=attempt,
+                error_category="none",
+                state=state,
+                retry=False,
+                elapsed_seconds=asyncio.get_running_loop().time() - started_at,
+            )
+            return _InitialLoginNavigationResult(
+                preserve_page_state=state.preserve_page_state,
+            )
+        return _InitialLoginNavigationResult()
+
+    return _InitialLoginNavigationResult(
+        terminal_failure_reason="initial_login_navigation_transient_failure"
+    )
+
+
+def _initial_login_navigation_error_category(exc: Exception) -> str | None:
+    name = exc.__class__.__name__.casefold()
+    message = str(exc).casefold()
+    categories = (
+        ("net_timeout", ("err_timed_out", "err_dns_timed_out")),
+        ("connection_reset", ("err_connection_reset",)),
+        ("connection_closed", ("err_connection_closed",)),
+        ("network_changed", ("err_network_changed",)),
+        (
+            "temporary_dns_failure",
+            (
+                "err_name_not_resolved",
+                "eai_again",
+                "temporary failure in name resolution",
+            ),
+        ),
+    )
+    for category, markers in categories:
+        if any(marker in message for marker in markers):
+            return category
+    if "timeouterror" in name or (
+        "timeout" in message and "exceeded" in message
+    ):
+        return "navigation_timeout"
+    return None
+
+
+async def _safe_initial_login_page_state(page: Any) -> _InitialLoginPageState:
+    try:
+        inspection = await _inspect_auth_context_pages_once(
+            page,
+            auth_flow_started=True,
+            qr_scanned_seen=False,
+            capture_screenshot=False,
+        )
+    except Exception:
+        return _initial_login_page_state_from_url(page)
+    return _initial_login_page_state_from_detection(inspection.detection)
+
+
+def _initial_login_page_state_from_url(page: Any) -> _InitialLoginPageState:
+    raw_url = str(getattr(page, "url", "") or "")
+    metadata = _safe_auth_url_metadata(raw_url)
+    scheme = urlparse(raw_url).scheme.casefold()
+    browser_error = scheme == "chrome-error"
+    retry_allowed = bool(
+        metadata["host_category"] in {"about_blank", "blank_or_relative"}
+        or browser_error
+    )
+    return _InitialLoginPageState(
+        category=(
+            "browser_error_surface"
+            if browser_error
+            else "about_blank"
+            if metadata["host_category"] == "about_blank"
+            else "unresolved_incomplete_navigation"
+            if retry_allowed
+            else "unsafe_or_unknown"
+        ),
+        host_category=metadata["host_category"],
+        path_category=metadata["path_category"],
+        suppress_retry=False,
+        retry_allowed=retry_allowed,
+    )
+
+
+def _initial_login_page_state_from_detection(
+    detection: AuthPageDetection,
+) -> _InitialLoginPageState:
+    host_category = detection.url_host_category
+    path_category = detection.url_path_category
+    scheme = urlparse(detection.current_url).scheme.casefold()
+    if detection.status in _SECURITY_CHALLENGE_STATUSES:
+        return _InitialLoginPageState(
+            "challenge_surface",
+            host_category,
+            path_category,
+            suppress_retry=True,
+            retry_allowed=False,
+            preserve_page_state=True,
+        )
+    if detection.status == "connected":
+        return _InitialLoginPageState(
+            "authenticated_surface",
+            host_category,
+            path_category,
+            suppress_retry=True,
+            retry_allowed=False,
+            preserve_page_state=True,
+        )
+    if _work_1688_workspace_shell_is_unconfirmed(detection):
+        return _InitialLoginPageState(
+            "buyer_workspace_shell",
+            host_category,
+            path_category,
+            suppress_retry=True,
+            retry_allowed=False,
+            preserve_page_state=True,
+        )
+    strong_login_surface = bool(
+        detection.reason
+        in {
+            "qr_expired",
+            "qr_scanned_waiting_phone_confirmation",
+            "login_required_ui_visible",
+        }
+        or (
+            detection.reason == "login_form_visible"
+            and scheme == "https"
+            and host_category in {"login_1688", "login_taobao"}
+            and detection.rendering.visible_content_region != "blank"
+        )
+    )
+    if strong_login_surface:
+        return _InitialLoginPageState(
+            "login_or_qr_surface",
+            host_category,
+            path_category,
+            suppress_retry=True,
+            retry_allowed=False,
+        )
+
+    browser_error = scheme == "chrome-error"
+    approved_incomplete_navigation = bool(
+        scheme == "https"
+        and host_category
+        in {
+            "login_1688",
+            "login_taobao",
+            "work_1688",
+            "taobao_security",
+            "alibaba_security",
+        }
+    )
+    retry_allowed = bool(
+        host_category in {"about_blank", "blank_or_relative"}
+        or browser_error
+        or approved_incomplete_navigation
+    )
+    return _InitialLoginPageState(
+        category=(
+            "browser_error_surface"
+            if browser_error
+            else "about_blank"
+            if host_category == "about_blank"
+            else "unresolved_incomplete_navigation"
+            if retry_allowed
+            else "unsafe_or_unknown"
+        ),
+        host_category=host_category,
+        path_category=path_category,
+        suppress_retry=False,
+        retry_allowed=retry_allowed,
+    )
+
+
+def _log_initial_login_navigation_event(
+    event: str,
+    *,
+    attempt: int,
+    error_category: str,
+    state: _InitialLoginPageState,
+    retry: bool,
+    elapsed_seconds: float,
+) -> None:
+    payload = {
+        "event": str(event),
+        "attempt": max(1, min(2, int(attempt))),
+        "error_category": str(error_category),
+        "host_category": state.host_category,
+        "path_category": state.path_category,
+        "page_state_category": state.category,
+        "retry": bool(retry),
+        "elapsed_time_bucket": _workspace_elapsed_time_bucket(
+            max(0.0, float(elapsed_seconds))
+        ),
+    }
+    _auth_event_logger.info(
+        "user_1688_auth_event %s",
+        json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")),
+    )
 
 
 def _auth_page_is_live(page: Any) -> bool:

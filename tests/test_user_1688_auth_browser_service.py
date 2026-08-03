@@ -8588,12 +8588,18 @@ def test_expired_session_cannot_complete_cold_verification(
         async def fake_cleanup(_user_id: int):
             return SimpleNamespace(final_busy=False)
 
-        async def keep_authenticated_page(_page, _url: str) -> None:
-            return None
+        async def keep_authenticated_page(_page, _url: str):
+            return broker_module._InitialLoginNavigationResult(
+                preserve_page_state=True,
+            )
 
         monkeypatch.setattr(broker_module, "open_persistent_1688_context_for_profile", fake_context)
         monkeypatch.setattr(broker_module, "_cleanup_profile", fake_cleanup)
-        monkeypatch.setattr(broker_module, "_navigate_to_login", keep_authenticated_page)
+        monkeypatch.setattr(
+            broker_module,
+            "_navigate_to_initial_login",
+            keep_authenticated_page,
+        )
         broker = User1688AuthBrowserBroker(clock=lambda: base_time + timedelta(seconds=2))
 
         await broker.start(consumed.session)
@@ -8705,3 +8711,322 @@ def test_auth_browser_timeout_closes_context_cleans_profile_and_marks_expired(mo
         await engine.dispose()
 
     asyncio.run(run())
+
+
+def test_initial_login_navigation_retries_one_transient_timeout_on_same_page(
+    monkeypatch,
+    caplog,
+) -> None:
+    async def run() -> None:
+        page = FakeAuthPage(body_text="")
+        context = FakeAuthContext(page)
+        calls: list[tuple[int, int]] = []
+
+        async def sequenced_goto(url: str, **_kwargs):
+            calls.append((id(page), id(page.context)))
+            page.actions.append("initial_goto")
+            if len(calls) == 1:
+                raise RuntimeError(
+                    "Page.goto: net::ERR_TIMED_OUT at "
+                    "https://login.invalid/?token=raw-token-value "
+                    "buyer@example.com +15551234567 account-42 client_42"
+                )
+            page.url = url
+            page.body_text = "\u626b\u7801\u767b\u5f55"
+            return None
+
+        async def browser_must_not_be_created(*_args, **_kwargs):
+            raise AssertionError("initial retry must not create another browser")
+
+        page.goto = sequenced_goto
+        monkeypatch.setattr(
+            broker_module,
+            "_INITIAL_LOGIN_NAVIGATION_RETRY_BACKOFF_SECONDS",
+            0,
+        )
+        monkeypatch.setattr(
+            broker_module,
+            "open_persistent_1688_context_for_profile",
+            browser_must_not_be_created,
+        )
+        caplog.set_level("INFO", logger=broker_module._auth_event_logger.name)
+
+        result = await broker_module._navigate_to_initial_login(
+            page,
+            "https://login.1688.com/member/signin.htm",
+        )
+
+        assert result.terminal_failure_reason is None
+        assert len(calls) == 2
+        assert calls == [(id(page), id(context)), (id(page), id(context))]
+        assert context.pages == [page]
+        logs = "\n".join(
+            record.getMessage()
+            for record in caplog.records
+            if record.name == broker_module._auth_event_logger.name
+        )
+        assert '"event":"initial_login_navigation_transient_failure"' in logs
+        assert '"event":"initial_login_navigation_retry_scheduled"' in logs
+        assert '"event":"initial_login_navigation_recovered"' in logs
+        assert logs.count('"event":"initial_login_navigation_started"') == 2
+        for secret in (
+            "https://",
+            "raw-token-value",
+            "buyer@example.com",
+            "+15551234567",
+            "account-42",
+            "client_42",
+            "ERR_TIMED_OUT",
+        ):
+            assert secret not in logs
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("surface", "preserve_page_state"),
+    [
+        ("qr", False),
+        ("challenge", True),
+        ("workspace", True),
+    ],
+)
+def test_initial_login_partial_navigation_evidence_suppresses_retry(
+    monkeypatch,
+    surface: str,
+    preserve_page_state: bool,
+) -> None:
+    async def run() -> None:
+        page = FakeAuthPage(body_text="")
+        FakeAuthContext(page)
+        calls = 0
+
+        async def partial_goto(_url: str, **_kwargs):
+            nonlocal calls
+            calls += 1
+            if surface == "qr":
+                page.url = "https://login.1688.com/member/signin.htm"
+                page.body_text = "\u626b\u7801\u767b\u5f55"
+            elif surface == "challenge":
+                page.url = "https://aq.taobao.com/"
+                page.body_text = "\u4eba\u673a\u9a8c\u8bc1"
+            else:
+                page.url = "https://work.1688.com/home"
+                page.title_text = "1688-\u4e70\u5bb6\u5de5\u4f5c\u53f0"
+                page.body_text = (
+                    "\u4e70\u5bb6\u5de5\u4f5c\u53f0 "
+                    "\u6211\u76841688 \u6211\u7684\u8ba2\u5355"
+                )
+            raise RuntimeError("Page.goto: net::ERR_CONNECTION_RESET")
+
+        page.goto = partial_goto
+        monkeypatch.setattr(
+            broker_module,
+            "_INITIAL_LOGIN_NAVIGATION_RETRY_BACKOFF_SECONDS",
+            0,
+        )
+
+        result = await broker_module._navigate_to_initial_login(
+            page,
+            "https://login.1688.com/member/signin.htm",
+        )
+
+        assert result.terminal_failure_reason is None
+        assert result.preserve_page_state is preserve_page_state
+        assert calls == 1
+
+    asyncio.run(run())
+
+
+def test_initial_login_two_transient_failures_are_terminal_and_clean(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        profile_root = tmp_path / "browser_profiles_commercial"
+        monkeypatch.setenv(
+            "PUBLIC_1688_AUTH_BASE_URL",
+            "https://auth.example.com/auth/1688",
+        )
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
+        engine, Session = await _make_db(
+            tmp_path,
+            monkeypatch,
+            "initial_navigation_exhausted.db",
+        )
+        now = datetime.now(timezone.utc)
+        async with Session() as db_session:
+            created = await create_user_1688_auth_session(
+                42,
+                now=now,
+                expires_in=timedelta(minutes=5),
+                session=db_session,
+            )
+            await db_session.commit()
+        consumed = await consume_user_1688_auth_session_token(created.raw_token, now=now)
+        assert consumed.session is not None
+
+        page = FakeAuthPage(body_text="")
+        context_open_count = 0
+        context_closed = False
+        goto_calls = 0
+
+        async def failed_goto(_url: str, **_kwargs):
+            nonlocal goto_calls
+            goto_calls += 1
+            raise RuntimeError("Page.goto: net::ERR_NETWORK_CHANGED")
+
+        page.goto = failed_goto
+
+        class FakeLease:
+            acquired = True
+            held = True
+
+            def release(self) -> None:
+                self.held = False
+
+        lease = FakeLease()
+
+        async def fake_acquire(**_kwargs):
+            return lease
+
+        @asynccontextmanager
+        async def fake_context(_profile_dir: Path, *, strict_close_result=None):
+            nonlocal context_open_count, context_closed
+            context_open_count += 1
+            try:
+                yield FakeAuthContext(page)
+            finally:
+                context_closed = True
+                _finish_strict_shutdown(strict_close_result)
+
+        broker = User1688AuthBrowserBroker(clock=lambda: now)
+        cleanup_calls: list[Path] = []
+
+        async def fake_cleanup(profile_dir: Path):
+            cleanup_calls.append(profile_dir)
+
+        monkeypatch.setattr(
+            broker_module,
+            "_INITIAL_LOGIN_NAVIGATION_RETRY_BACKOFF_SECONDS",
+            0,
+        )
+        monkeypatch.setattr(
+            broker_module,
+            "open_persistent_1688_context_for_profile",
+            fake_context,
+        )
+        monkeypatch.setattr(
+            broker_module,
+            "acquire_1688_browser_profile_lock",
+            fake_acquire,
+        )
+        monkeypatch.setattr(broker, "cleanup_profile_runtime", fake_cleanup)
+
+        await broker.start(consumed.session)
+        await broker.wait_until_complete(consumed.session.id)
+        status = await broker.get_runtime_state(consumed.session)
+
+        assert status.status == "failed"
+        assert status.last_error == "initial_login_navigation_transient_failure"
+        assert status.runtime_active is False
+        assert goto_calls == 2
+        assert context_open_count == 1
+        assert context_closed is True
+        assert len(cleanup_calls) == 2
+        assert lease.held is False
+        async with Session() as db_session:
+            auth_record = await db_session.get(
+                User1688AuthSession,
+                consumed.session.id,
+            )
+        assert auth_record is not None
+        assert auth_record.status == User1688AuthSessionStatus.FAILED.value
+        assert (
+            auth_record.last_error
+            == "initial_login_navigation_transient_failure"
+        )
+
+        start_calls = []
+
+        async def forbidden_start(session):
+            start_calls.append(session)
+            raise AssertionError("GET status must not restart a failed runtime")
+
+        async def require_session(_raw_token: str):
+            return consumed.session
+
+        monkeypatch.setattr(broker, "start", forbidden_start)
+        monkeypatch.setattr(
+            auth_1688_route,
+            "_require_reconcilable_auth_session",
+            require_session,
+        )
+        monkeypatch.setattr(
+            auth_1688_route,
+            "user_1688_auth_browser_broker",
+            broker,
+        )
+        response = await auth_1688_route.get_1688_auth_status("safe-token")
+        assert response.status_code == 200
+        assert json.loads(response.body)["status"] == "failed"
+        assert start_calls == []
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_initial_login_non_transient_error_is_not_retried(monkeypatch) -> None:
+    async def run() -> None:
+        page = FakeAuthPage(body_text="")
+        FakeAuthContext(page)
+        calls = 0
+
+        async def failed_goto(_url: str, **_kwargs):
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("Page.goto: net::ERR_CERT_AUTHORITY_INVALID")
+
+        page.goto = failed_goto
+        monkeypatch.setattr(
+            broker_module,
+            "_INITIAL_LOGIN_NAVIGATION_RETRY_BACKOFF_SECONDS",
+            0,
+        )
+
+        result = await broker_module._navigate_to_initial_login(
+            page,
+            "https://login.1688.com/member/signin.htm",
+        )
+
+        assert calls == 1
+        assert (
+            result.terminal_failure_reason
+            == "initial_login_navigation_non_transient_failure"
+        )
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("Page.goto: net::ERR_TIMED_OUT", "net_timeout"),
+        ("Page.goto: net::ERR_CONNECTION_RESET", "connection_reset"),
+        ("Page.goto: net::ERR_CONNECTION_CLOSED", "connection_closed"),
+        ("Page.goto: net::ERR_NETWORK_CHANGED", "network_changed"),
+        ("Page.goto: net::ERR_NAME_NOT_RESOLVED", "temporary_dns_failure"),
+        ("Page.goto: net::ERR_CERT_AUTHORITY_INVALID", None),
+        ("Page.goto: net::ERR_CONNECTION_REFUSED", None),
+    ],
+)
+def test_initial_login_retryable_error_policy_is_allowlisted(
+    message: str,
+    expected: str | None,
+) -> None:
+    assert (
+        broker_module._initial_login_navigation_error_category(
+            RuntimeError(message)
+        )
+        == expected
+    )
