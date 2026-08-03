@@ -401,6 +401,8 @@ class FakeAuthPage:
         document_height: int = 900,
         header_present: bool = False,
         main_content_present: bool = False,
+        goto_response_status: int | None = None,
+        goto_final_url: str | None = None,
     ) -> None:
         self.url = "about:blank"
         self.body_text = body_text
@@ -415,10 +417,15 @@ class FakeAuthPage:
         self.document_height = document_height
         self.header_present = header_present
         self.main_content_present = main_content_present
+        self.goto_response_status = goto_response_status
+        self.goto_final_url = goto_final_url
 
-    async def goto(self, url: str, **_kwargs) -> None:
-        self.url = url
+    async def goto(self, url: str, **_kwargs):
+        self.url = self.goto_final_url or url
         self.actions.append(f"goto:{url}")
+        if self.goto_response_status is None:
+            return None
+        return SimpleNamespace(status=self.goto_response_status)
 
     def get_by_text(self, text: str, **_kwargs):
         return FakeQrButton(self, text)
@@ -472,6 +479,8 @@ def _buyer_workspace_page(
     url: str = "https://work.1688.com/home",
     cookies=None,
     frames=(),
+    goto_response_status: int | None = None,
+    goto_final_url: str | None = None,
 ) -> FakeAuthPage:
     page = FakeAuthPage(
         body_text=body_text
@@ -482,6 +491,8 @@ def _buyer_workspace_page(
         title_text=title_text,
         cookies=cookies,
         frames=frames,
+        goto_response_status=goto_response_status,
+        goto_final_url=goto_final_url,
     )
     page.url = url
     return page
@@ -790,6 +801,8 @@ def test_auth_browser_challenge_completion_uses_exact_profile_and_marks_connecte
 
         async def fake_detect(_page, **_kwargs):
             status = next(states)
+            if status == "connected":
+                _page.url = "https://work.1688.com/home"
             return AuthPageDetection(
                 status=status,
                 current_url=str(_page.url),
@@ -842,7 +855,7 @@ def test_auth_browser_challenge_completion_uses_exact_profile_and_marks_connecte
         assert await broker.get_screenshot(consumed.session) == b"fake-auth-png"
         assert page.actions[0].startswith("goto:https://login.1688.com/")
         assert "qr_click" in page.actions
-        assert cold_page.actions == ["goto:https://work.1688.com/home", "screenshot"]
+        assert cold_page.actions == ["screenshot"]
         assert not any("send" in action for action in page.actions)
 
         async with Session() as db_session:
@@ -1463,7 +1476,7 @@ def test_email_otp_submit_completes_existing_warm_shutdown_cold_verification_flo
             assert lease.held is False
             assert actions == ["otp_filled", "confirm_clicked"]
             assert page.body_text == "\u9000\u51fa\u767b\u5f55 \u4e70\u5bb6\u4e2d\u5fc3"
-            assert cold_page.actions == ["goto:https://work.1688.com/home", "screenshot"]
+            assert cold_page.actions == ["screenshot"]
             async with Session() as db_session:
                 auth_record = await db_session.get(User1688AuthSession, consumed.session.id)
                 user_session = await get_user_1688_session(42, session=db_session)
@@ -4553,13 +4566,6 @@ def test_strict_shutdown_failure_prevents_connected_transition(
     ("body_text", "cookies", "verify_url", "expected_status", "expected_reason"),
     [
         (
-            "\u9000\u51fa\u767b\u5f55 \u4e70\u5bb6\u4e2d\u5fc3",
-            None,
-            "https://www.1688.com/",
-            "workspace_verification_pending",
-            "cold_verification_pending",
-        ),
-        (
             "public account page",
             [{"name": "tracknick", "value": "hint-only"}],
             "https://work.1688.com/home",
@@ -4581,7 +4587,7 @@ def test_strict_shutdown_failure_prevents_connected_transition(
             "cold_verification_login_required",
         ),
     ],
-    ids=["generic-homepage", "cookie-only", "login-ui", "login-overrides-hints"],
+    ids=["cookie-only", "login-ui", "login-overrides-hints"],
 )
 def test_cold_verification_rejection_keeps_db_waiting_and_profile(
     monkeypatch,
@@ -4861,6 +4867,221 @@ def test_cold_workspace_security_challenge_wins_during_stabilization(
         assert inspection.detection.status == "security_verification_required"
         assert inspection.detection.security_challenge_detected is True
         assert sleeps == [2.0]
+
+    asyncio.run(run())
+
+
+def test_strict_warm_workspace_selects_validated_cold_target_with_benign_query(
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        page = _buyer_workspace_page(
+            url=(
+                "https://work.1688.com/home/page/index.htm"
+                "?spm=workspace.navigation"
+            )
+        )
+        detection = await inspect_1688_auth_page(page, auth_flow_started=True)
+        broker = User1688AuthBrowserBroker()
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=501,
+            telegram_user_id=42,
+            profile_dir=tmp_path / "client_42",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+        accepted = await broker._apply_page_detection(
+            runtime,
+            detection=detection,
+            screenshot_png=None,
+            qr_expired=False,
+            pages_count=1,
+        )
+
+        assert accepted is True
+        assert detection.status == "connected"
+        assert detection.current_url == "https://work.1688.com/home/page/index.htm"
+        assert detection.url_query_present is True
+        assert runtime.cold_workspace_target is not None
+        assert runtime.cold_workspace_target.query_present is True
+        assert runtime.cold_workspace_target.allowlisted_query_key_categories == (
+            "navigation_attribution",
+        )
+        assert runtime.cold_workspace_target.url.endswith(
+            "?spm=workspace.navigation"
+        )
+        assert runtime.cold_verification_requested is True
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("query", "expected_status_category"),
+    [
+        ("unexpected=private-placeholder", "rejected_unknown_query"),
+        ("auth_token=private-placeholder", "rejected_sensitive_query"),
+        ("spm=https%3A%2F%2Fprivate.invalid", "rejected_sensitive_query_value"),
+    ],
+    ids=["unknown-key", "sensitive-key", "sensitive-value"],
+)
+def test_cold_workspace_target_rejects_unknown_or_sensitive_query(
+    query: str,
+    expected_status_category: str,
+) -> None:
+    target, status_category = broker_module._validated_cold_workspace_target(
+        f"https://work.1688.com/home/page/index.htm?{query}"
+    )
+
+    assert target is None
+    assert status_category == expected_status_category
+
+
+def test_cold_workspace_about_blank_navigates_once_without_reload(
+    caplog,
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        caplog.set_level("INFO", logger=broker_module._auth_event_logger.name)
+        target, status_category = broker_module._validated_cold_workspace_target(
+            "https://work.1688.com/home/page/index.htm?spm=workspace.navigation"
+        )
+        assert status_category == "accepted"
+        assert target is not None
+        page = _buyer_workspace_page(goto_response_status=200)
+        page.url = "about:blank"
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=502,
+            telegram_user_id=42,
+            profile_dir=tmp_path / "client_42",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+        result = await broker_module._prepare_cold_workspace_entry(
+            runtime,
+            page,
+            target,
+        )
+
+        assert result.pending_reason is None
+        assert sum(action.startswith("goto:") for action in page.actions) == 1
+        assert not any(action.startswith("reload") for action in page.actions)
+        logs = "\n".join(record.getMessage() for record in caplog.records)
+        assert '"event":"cold_workspace_about_blank_detected"' in logs
+        assert '"event":"cold_workspace_initial_navigation_started"' in logs
+        assert '"event":"cold_workspace_initial_navigation_completed"' in logs
+        assert "workspace.navigation" not in logs
+        assert "https://" not in logs
+
+    asyncio.run(run())
+
+
+def test_cold_workspace_about_blank_after_navigation_cannot_use_cookie_hints(
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        target, _ = broker_module._validated_cold_workspace_target(
+            "https://work.1688.com/home/page/index.htm"
+        )
+        assert target is not None
+        page = _buyer_workspace_page(
+            cookies=[{"name": "tracknick", "value": "hint-only"}],
+            goto_response_status=200,
+            goto_final_url="about:blank",
+        )
+        page.url = "about:blank"
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=503,
+            telegram_user_id=42,
+            profile_dir=tmp_path / "client_42",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+        result = await broker_module._prepare_cold_workspace_entry(
+            runtime,
+            page,
+            target,
+        )
+        inspection = broker_module._cold_workspace_pending_inspection(
+            page,
+            reason=result.pending_reason or "unexpected",
+        )
+        direct_detection = await inspect_1688_auth_page(
+            page,
+            auth_flow_started=True,
+        )
+
+        assert result.pending_reason == "cold_workspace_about_blank_detected"
+        assert inspection.detection.status == "workspace_verification_pending"
+        assert direct_detection.status != "connected"
+        assert sum(action.startswith("goto:") for action in page.actions) == 1
+
+    asyncio.run(run())
+
+
+def test_cold_workspace_404_is_pending_and_never_retries(
+    monkeypatch,
+    caplog,
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        caplog.set_level("INFO", logger=broker_module._auth_event_logger.name)
+        target, _ = broker_module._validated_cold_workspace_target(
+            "https://work.1688.com/home/page/index.htm?spm=workspace.navigation"
+        )
+        assert target is not None
+        page = FakeAuthPage(
+            body_text="authenticated-looking shell",
+            cookies=[{"name": "tracknick", "value": "hint-only"}],
+            goto_response_status=404,
+            goto_final_url="https://work.1688.com/error/404.htm",
+        )
+        context_opens = 0
+
+        @asynccontextmanager
+        async def fake_context(_profile_dir: Path, *, strict_close_result=None):
+            nonlocal context_opens
+            context_opens += 1
+            try:
+                yield FakeAuthContext(page)
+            finally:
+                _finish_strict_shutdown(strict_close_result)
+
+        monkeypatch.setattr(
+            broker_module,
+            "open_persistent_1688_context_for_profile",
+            fake_context,
+        )
+        broker = User1688AuthBrowserBroker()
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=504,
+            telegram_user_id=42,
+            profile_dir=tmp_path / "client_42",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            cold_verification_requested=True,
+            cold_workspace_target=target,
+        )
+        broker._runtimes[runtime.auth_session_id] = runtime
+
+        async def still_current(*_args, **_kwargs):
+            return SimpleNamespace(applied=True)
+
+        monkeypatch.setattr(broker, "_guarded_transition", still_current)
+
+        await broker._cold_verify_and_persist(runtime)
+
+        assert context_opens == 1
+        assert len(broker._runtimes) == 1
+        assert runtime.status == "workspace_verification_pending"
+        assert runtime.login_detection_reason == "cold_workspace_entry_invalid"
+        assert runtime.cold_verification_requested is False
+        assert runtime.cold_workspace_target is None
+        assert sum(action.startswith("goto:") for action in page.actions) == 1
+        assert not any(action.startswith("reload") for action in page.actions)
+        logs = "\n".join(record.getMessage() for record in caplog.records)
+        assert '"event":"cold_workspace_entry_invalid"' in logs
+        assert '"response_status_category":"http_404"' in logs
+        assert "workspace.navigation" not in logs
+        assert "https://" not in logs
 
     asyncio.run(run())
 

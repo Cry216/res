@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from os import getenv
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal
-from urllib.parse import parse_qsl, urljoin, urlparse
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 
 from app.browser.browser_session import (
     BrowserContextShutdownResult,
@@ -466,6 +466,18 @@ _SENSITIVE_URL_KEY_PARTS = (
     "havana",
     "htoken",
 )
+_COLD_WORKSPACE_APPROVED_PATHS = frozenset(
+    {
+        "/home",
+        "/home/",
+        "/home/index.htm",
+        "/home/page/index.htm",
+    }
+)
+_COLD_WORKSPACE_QUERY_KEY_CATEGORIES = {
+    "spm": "navigation_attribution",
+}
+_COLD_WORKSPACE_QUERY_VALUE_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,192}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -481,6 +493,22 @@ class _AuthRenderingDiagnostics:
     authenticated_navigation_marker_count: int = 0
     order_dashboard_marker_count: int = 0
     login_challenge_marker_categories: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _ColdWorkspaceTarget:
+    url: str
+    host_category: str
+    path_category: str
+    query_present: bool
+    allowlisted_query_key_categories: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _ColdWorkspaceEntryResult:
+    pending_reason: str | None = None
+    response_status_category: str = "not_requested"
+    redirect_category: str = "not_applicable"
 
 
 @dataclass(frozen=True, slots=True)
@@ -505,6 +533,8 @@ class AuthPageDetection:
     rendering: _AuthRenderingDiagnostics = field(
         default_factory=_AuthRenderingDiagnostics
     )
+    cold_workspace_target: _ColdWorkspaceTarget | None = None
+    cold_workspace_target_status_category: str = "not_evaluated"
 
 
 @dataclass(frozen=True, slots=True)
@@ -603,6 +633,7 @@ class _AuthBrowserRuntime:
     post_otp_reason_code: str | None = None
     fresh_qr_navigation_in_progress: bool = False
     fresh_qr_last_requested_at: datetime | None = None
+    cold_workspace_target: _ColdWorkspaceTarget | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2588,11 +2619,39 @@ class User1688AuthBrowserBroker:
         finally:
             async with self._lock:
                 runtime.cold_verification_in_progress = False
+                runtime.cold_workspace_target = None
 
     async def _cold_verify_and_persist_claimed(
         self,
         runtime: _AuthBrowserRuntime,
     ) -> None:
+        cold_workspace_target = runtime.cold_workspace_target
+        if cold_workspace_target is None:
+            _log_auth_event(
+                "cold_workspace_navigation_suppressed",
+                runtime=runtime,
+                host_category="not_selected",
+                path_category="not_selected",
+                query_present=False,
+                allowlisted_query_key_categories=(),
+                status_category="validated_target_unavailable",
+            )
+            await self._set_runtime(
+                runtime,
+                status="workspace_verification_pending",
+                error=None,
+                phone_confirmation_pending=False,
+                login_detection_reason="cold_workspace_target_rejected",
+                cold_verification_requested=False,
+            )
+            _log_auth_event(
+                "cold_verification_result",
+                runtime=runtime,
+                outcome="not_connected",
+                cold_status="workspace_verification_pending",
+                reason="cold_workspace_target_rejected",
+            )
+            return
         shutdown_result = BrowserContextShutdownResult()
         inspection: _AuthPageInspection | None = None
         stage = "startup"
@@ -2609,13 +2668,23 @@ class User1688AuthBrowserBroker:
                 stage = "navigation"
                 pages = list(getattr(context, "pages", ()) or ())
                 page = pages[0] if pages else await context.new_page()
-                await _navigate_to_login(page, _auth_verify_url())
-                stage = "inspection"
-                inspection = await self._inspect_cold_workspace_with_stabilization(
+                entry_result = await _prepare_cold_workspace_entry(
                     runtime,
                     page,
-                    capture_screenshot=not runtime.suppress_challenge_screenshots,
+                    cold_workspace_target,
                 )
+                stage = "inspection"
+                if entry_result.pending_reason is not None:
+                    inspection = _cold_workspace_pending_inspection(
+                        page,
+                        reason=entry_result.pending_reason,
+                    )
+                else:
+                    inspection = await self._inspect_cold_workspace_with_stabilization(
+                        runtime,
+                        page,
+                        capture_screenshot=not runtime.suppress_challenge_screenshots,
+                    )
                 await _log_auth_inspection(
                     runtime,
                     "cold_verification_inspection",
@@ -2630,7 +2699,16 @@ class User1688AuthBrowserBroker:
                     current_url=inspection.detection.current_url,
                     qr_scanned=runtime.qr_scanned_seen or inspection.detection.qr_scanned,
                     phone_confirmation_pending=inspection.detection.phone_confirmation_pending,
-                    login_detection_reason="cold_verification_pending",
+                    login_detection_reason=(
+                        inspection.detection.reason
+                        if inspection.detection.reason
+                        in {
+                            "cold_workspace_about_blank_detected",
+                            "cold_workspace_entry_invalid",
+                            "cold_workspace_navigation_failed",
+                        }
+                        else "cold_verification_pending"
+                    ),
                     pages_count=inspection.pages_count,
                     qr_state_text=inspection.detection.qr_state_text,
                 )
@@ -2723,13 +2801,23 @@ class User1688AuthBrowserBroker:
                     cold_verification_requested=False,
                 )
             else:
+                pending_reason = (
+                    detection.reason
+                    if detection.reason
+                    in {
+                        "cold_workspace_about_blank_detected",
+                        "cold_workspace_entry_invalid",
+                        "cold_workspace_navigation_failed",
+                    }
+                    else "cold_verification_pending"
+                )
                 await self._set_runtime(
                     runtime,
                     status="workspace_verification_pending",
                     error=None,
                     current_url=detection.current_url,
                     phone_confirmation_pending=False,
-                    login_detection_reason="cold_verification_pending",
+                    login_detection_reason=pending_reason,
                     pages_count=inspection.pages_count,
                     cold_verification_requested=False,
                 )
@@ -2930,6 +3018,7 @@ class User1688AuthBrowserBroker:
         post_otp_reason_override: str | None = None,
     ) -> bool:
         effective = detection
+        cold_workspace_target_update: _ColdWorkspaceTarget | None | object = ...
         safe_post_otp_override = _safe_post_otp_reason_code(post_otp_reason_override)
         challenge_was_active = (
             runtime.status in _SECURITY_CHALLENGE_STATUSES
@@ -2958,6 +3047,41 @@ class User1688AuthBrowserBroker:
                 masked_email=None,
             )
         elif detection.status == "connected":
+            cold_workspace_target = detection.cold_workspace_target
+            cold_workspace_target_status = (
+                detection.cold_workspace_target_status_category
+            )
+            if (
+                cold_workspace_target is None
+                and not detection.url_query_present
+                and not detection.url_security_token_redacted
+            ):
+                (
+                    cold_workspace_target,
+                    cold_workspace_target_status,
+                ) = _validated_cold_workspace_target(detection.current_url)
+            cold_workspace_target_update = cold_workspace_target
+            if cold_workspace_target is not None:
+                _log_auth_event(
+                    "cold_workspace_target_selected",
+                    runtime=runtime,
+                    host_category=cold_workspace_target.host_category,
+                    path_category=cold_workspace_target.path_category,
+                    query_present=cold_workspace_target.query_present,
+                    allowlisted_query_key_categories=(
+                        cold_workspace_target.allowlisted_query_key_categories
+                    ),
+                )
+            else:
+                _log_auth_event(
+                    "cold_workspace_target_rejected",
+                    runtime=runtime,
+                    host_category=detection.url_host_category,
+                    path_category=detection.url_path_category,
+                    query_present=detection.url_query_present,
+                    allowlisted_query_key_categories=(),
+                    status_category=cold_workspace_target_status,
+                )
             _log_auth_event(
                 "warm_authentication_evidence_accepted",
                 runtime=runtime,
@@ -2980,6 +3104,7 @@ class User1688AuthBrowserBroker:
                 reason="cold_verification_pending",
             )
         elif detection.status in _SECURITY_CHALLENGE_STATUSES:
+            cold_workspace_target_update = None
             _log_auth_event(
                 "warm_authentication_evidence_rejected",
                 runtime=runtime,
@@ -3057,6 +3182,7 @@ class User1688AuthBrowserBroker:
                 else ...
             ),
             cold_verification_requested=True if detection.status == "connected" else None,
+            cold_workspace_target=cold_workspace_target_update,
             suppress_challenge_screenshots=(
                 True
                 if effective.status == "phone_binding_required"
@@ -3108,6 +3234,7 @@ class User1688AuthBrowserBroker:
         qr_scanned_at: datetime | None | object = ...,
         phone_confirm_attempted_at: datetime | None | object = ...,
         cold_verification_requested: bool | None = None,
+        cold_workspace_target: _ColdWorkspaceTarget | None | object = ...,
     ) -> None:
         async with self._lock:
             if status is not None:
@@ -3150,6 +3277,8 @@ class User1688AuthBrowserBroker:
                 runtime.phone_confirm_attempted_at = phone_confirm_attempted_at  # type: ignore[assignment]
             if cold_verification_requested is not None:
                 runtime.cold_verification_requested = bool(cold_verification_requested)
+            if cold_workspace_target is not ...:
+                runtime.cold_workspace_target = cold_workspace_target  # type: ignore[assignment]
 
     async def _set_runtime_page(self, runtime: _AuthBrowserRuntime, page: Any | None) -> None:
         async with self._lock:
@@ -3182,6 +3311,9 @@ async def inspect_1688_auth_page(
     parsed = urlparse(raw_current_url)
     current_url = _sanitize_auth_url(raw_current_url)
     url_metadata = _safe_auth_url_metadata(raw_current_url)
+    cold_workspace_target, cold_workspace_target_status = _validated_cold_workspace_target(
+        raw_current_url
+    )
     scheme = (parsed.scheme or "").casefold()
     host = (parsed.hostname or "").casefold()
     path = (parsed.path or "").casefold()
@@ -3393,6 +3525,8 @@ async def inspect_1688_auth_page(
             url_security_token_redacted=url_metadata["security_token_redacted"],
             title_category=title_category,
             rendering=rendering,
+            cold_workspace_target=cold_workspace_target,
+            cold_workspace_target_status_category=cold_workspace_target_status,
         )
 
     if security_challenge_detected:
@@ -6128,6 +6262,203 @@ def _telegram_user_id_for_profile_dir(profile_dir: Path) -> int:
     return telegram_user_id
 
 
+def _cold_workspace_response_status_category(response: Any) -> str:
+    if response is None:
+        return "response_unavailable"
+    try:
+        status = int(getattr(response, "status", 0) or 0)
+    except (TypeError, ValueError):
+        return "response_unavailable"
+    if status == 404:
+        return "http_404"
+    if 200 <= status < 300:
+        return "http_success"
+    if 300 <= status < 400:
+        return "http_redirect"
+    if 400 <= status < 500:
+        return "http_client_error"
+    if status >= 500:
+        return "http_server_error"
+    return "response_unavailable"
+
+
+def _cold_workspace_redirect_category(target_url: str, final_url: Any) -> str:
+    parsed_target = urlparse(str(target_url or ""))
+    parsed_final = urlparse(str(final_url or ""))
+    final_metadata = _safe_auth_url_metadata(final_url)
+    if final_metadata["host_category"] == "about_blank":
+        return "about_blank"
+    if (parsed_final.hostname or "").casefold() != (parsed_target.hostname or "").casefold():
+        return "host_changed"
+    final_path_category = _cold_workspace_path_category(final_url)
+    if final_path_category == "workspace_error":
+        return "workspace_error"
+    if final_path_category != "buyer_workspace":
+        return "workspace_path_changed"
+    final_target, _ = _validated_cold_workspace_target(final_url)
+    if final_target is not None and final_target.url == target_url:
+        return "same_workspace_entry"
+    if (parsed_final.path or "/").casefold() == (parsed_target.path or "/").casefold():
+        return "workspace_query_changed"
+    return "workspace_path_changed"
+
+
+def _cold_workspace_pending_inspection(
+    page: Any,
+    *,
+    reason: str,
+) -> _AuthPageInspection:
+    raw_current_url = str(getattr(page, "url", "") or "")
+    metadata = _safe_auth_url_metadata(raw_current_url)
+    detection = AuthPageDetection(
+        status="workspace_verification_pending",
+        current_url=_sanitize_auth_url(raw_current_url),
+        qr_scanned=False,
+        phone_confirmation_pending=False,
+        reason=reason,
+        url_host_category=metadata["host_category"],
+        url_path_category=_cold_workspace_path_category(raw_current_url),
+        url_query_present=metadata["query_present"],
+        url_security_token_redacted=metadata["security_token_redacted"],
+    )
+    return _AuthPageInspection(
+        page=page,
+        detection=detection,
+        screenshot_png=None,
+        qr_expired=False,
+        pages_count=max(1, len(_live_auth_context_pages(page))),
+    )
+
+
+async def _prepare_cold_workspace_entry(
+    runtime: _AuthBrowserRuntime,
+    page: Any,
+    target: _ColdWorkspaceTarget,
+) -> _ColdWorkspaceEntryResult:
+    initial_url = str(getattr(page, "url", "") or "")
+    initial_metadata = _safe_auth_url_metadata(initial_url)
+    if initial_metadata["host_category"] == "about_blank":
+        _log_auth_event(
+            "cold_workspace_about_blank_detected",
+            runtime=runtime,
+            host_category="about_blank",
+            path_category="blank",
+            query_present=False,
+            allowlisted_query_key_categories=(),
+            status_category="initial_page",
+        )
+
+    initial_target, _ = _validated_cold_workspace_target(initial_url)
+    if initial_target is not None and initial_target.url == target.url:
+        _log_auth_event(
+            "cold_workspace_navigation_suppressed",
+            runtime=runtime,
+            host_category=target.host_category,
+            path_category=target.path_category,
+            query_present=target.query_present,
+            allowlisted_query_key_categories=target.allowlisted_query_key_categories,
+            status_category="already_at_validated_target",
+        )
+        response_status_category = "not_requested"
+        redirect_category = "same_workspace_entry"
+    else:
+        _log_auth_event(
+            "cold_workspace_initial_navigation_started",
+            runtime=runtime,
+            host_category=target.host_category,
+            path_category=target.path_category,
+            query_present=target.query_present,
+            allowlisted_query_key_categories=target.allowlisted_query_key_categories,
+            status_category="navigation_started",
+        )
+        response = None
+        navigation_error_category: str | None = None
+        try:
+            response = await page.goto(
+                target.url,
+                wait_until="domcontentloaded",
+                timeout=45_000,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            is_timeout = (
+                "timeout" in exc.__class__.__name__.casefold()
+                or "timeout" in str(exc).casefold()
+            )
+            navigation_error_category = (
+                "navigation_timeout" if is_timeout else "navigation_error"
+            )
+        final_url = str(getattr(page, "url", "") or "")
+        response_status_category = (
+            navigation_error_category
+            or _cold_workspace_response_status_category(response)
+        )
+        redirect_category = _cold_workspace_redirect_category(target.url, final_url)
+        _log_auth_event(
+            "cold_workspace_initial_navigation_completed",
+            runtime=runtime,
+            host_category=_safe_auth_url_metadata(final_url)["host_category"],
+            path_category=_cold_workspace_path_category(final_url),
+            query_present=_safe_auth_url_metadata(final_url)["query_present"],
+            allowlisted_query_key_categories=target.allowlisted_query_key_categories,
+            response_status_category=response_status_category,
+            redirect_category=redirect_category,
+        )
+        if navigation_error_category == "navigation_error":
+            return _ColdWorkspaceEntryResult(
+                pending_reason="cold_workspace_navigation_failed",
+                response_status_category=response_status_category,
+                redirect_category=redirect_category,
+            )
+
+    final_url = str(getattr(page, "url", "") or "")
+    final_metadata = _safe_auth_url_metadata(final_url)
+    final_path_category = _cold_workspace_path_category(final_url)
+    if final_metadata["host_category"] == "about_blank":
+        _log_auth_event(
+            "cold_workspace_about_blank_detected",
+            runtime=runtime,
+            host_category="about_blank",
+            path_category="blank",
+            query_present=False,
+            allowlisted_query_key_categories=(),
+            status_category="after_initial_navigation",
+        )
+        return _ColdWorkspaceEntryResult(
+            pending_reason="cold_workspace_about_blank_detected",
+            response_status_category=response_status_category,
+            redirect_category=redirect_category,
+        )
+    if (
+        response_status_category
+        in {"http_404", "http_client_error", "http_server_error"}
+        or (
+            final_metadata["host_category"] == "work_1688"
+            and final_path_category in {"workspace_error", "unapproved_workspace_route"}
+        )
+    ):
+        _log_auth_event(
+            "cold_workspace_entry_invalid",
+            runtime=runtime,
+            host_category=final_metadata["host_category"],
+            path_category=final_path_category,
+            query_present=final_metadata["query_present"],
+            allowlisted_query_key_categories=target.allowlisted_query_key_categories,
+            response_status_category=response_status_category,
+            redirect_category=redirect_category,
+        )
+        return _ColdWorkspaceEntryResult(
+            pending_reason="cold_workspace_entry_invalid",
+            response_status_category=response_status_category,
+            redirect_category=redirect_category,
+        )
+    return _ColdWorkspaceEntryResult(
+        response_status_category=response_status_category,
+        redirect_category=redirect_category,
+    )
+
+
 async def _navigate_to_login(page: Any, url: str) -> None:
     try:
         await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
@@ -6334,6 +6665,101 @@ def _safe_auth_url_metadata(value: Any) -> dict[str, Any]:
         "query_present": bool(parsed.query),
         "security_token_redacted": security_token_redacted,
     }
+
+
+def _cold_workspace_path_category(value: Any) -> str:
+    parsed = urlparse(str(value or "").strip())
+    host = (parsed.hostname or "").casefold()
+    path = (parsed.path or "/").casefold()
+    if host != "work.1688.com":
+        return _safe_auth_url_metadata(value)["path_category"]
+    if path.startswith("/error/") or path.rstrip("/").endswith("/404.htm"):
+        return "workspace_error"
+    if path in _COLD_WORKSPACE_APPROVED_PATHS:
+        return "buyer_workspace"
+    return "unapproved_workspace_route"
+
+
+def _validated_cold_workspace_target(
+    value: Any,
+) -> tuple[_ColdWorkspaceTarget | None, str]:
+    raw_url = str(value or "").strip()
+    parsed = urlparse(raw_url)
+    metadata = _safe_auth_url_metadata(raw_url)
+    try:
+        port = parsed.port
+    except ValueError:
+        return None, "rejected_invalid_port"
+    if parsed.scheme.casefold() != "https":
+        return None, "rejected_non_https"
+    if (parsed.hostname or "").casefold() != "work.1688.com":
+        return None, "rejected_unapproved_host"
+    if port not in {None, 443} or parsed.username is not None or parsed.password is not None:
+        return None, "rejected_credentials_or_port"
+    normalized_path = (parsed.path or "/").casefold()
+    if normalized_path not in _COLD_WORKSPACE_APPROVED_PATHS:
+        return None, "rejected_unapproved_path"
+    if parsed.params or parsed.fragment:
+        return None, "rejected_fragment_or_params"
+
+    try:
+        query_pairs = parse_qsl(
+            parsed.query,
+            keep_blank_values=True,
+            strict_parsing=True,
+            max_num_fields=4,
+        )
+    except (ValueError, TypeError):
+        return None, "rejected_malformed_query"
+    if parsed.query and not query_pairs:
+        return None, "rejected_malformed_query"
+
+    normalized_pairs: list[tuple[str, str]] = []
+    query_key_categories: list[str] = []
+    seen_keys: set[str] = set()
+    for raw_key, raw_value in query_pairs:
+        key = str(raw_key or "").casefold()
+        value_text = str(raw_value or "")
+        if any(part in key for part in _SENSITIVE_URL_KEY_PARTS):
+            return None, "rejected_sensitive_query"
+        key_category = _COLD_WORKSPACE_QUERY_KEY_CATEGORIES.get(key)
+        if key_category is None:
+            return None, "rejected_unknown_query"
+        if key in seen_keys:
+            return None, "rejected_duplicate_query"
+        if (
+            not _COLD_WORKSPACE_QUERY_VALUE_PATTERN.fullmatch(value_text)
+            or value_text.isdigit()
+            or _HTTP_URL_PATTERN.search(value_text)
+            or _EMAIL_VALUE_PATTERN.search(value_text)
+            or _SECRET_ASSIGNMENT_PATTERN.search(value_text)
+        ):
+            return None, "rejected_sensitive_query_value"
+        seen_keys.add(key)
+        normalized_pairs.append((key, value_text))
+        query_key_categories.append(key_category)
+
+    safe_query = urlencode(normalized_pairs, doseq=True)
+    target_url = parsed._replace(
+        scheme="https",
+        netloc="work.1688.com",
+        path=normalized_path,
+        params="",
+        query=safe_query,
+        fragment="",
+    ).geturl()
+    return (
+        _ColdWorkspaceTarget(
+            url=target_url,
+            host_category=metadata["host_category"],
+            path_category="buyer_workspace",
+            query_present=bool(safe_query),
+            allowlisted_query_key_categories=tuple(
+                dict.fromkeys(query_key_categories)
+            ),
+        ),
+        "accepted",
+    )
 
 
 def _inline_safe_url_label(value: Any) -> str:
