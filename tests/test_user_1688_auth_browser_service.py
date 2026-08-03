@@ -4916,13 +4916,107 @@ def test_strict_warm_workspace_selects_validated_cold_target_with_benign_query(
 
 
 @pytest.mark.parametrize(
+    ("path", "expected_rule", "expected_normalization"),
+    [
+        ("/home", "buyer_workspace_home", "unchanged"),
+        ("/home/", "buyer_workspace_home", "trailing_slash_normalized"),
+        (
+            "/home/page/index.htm",
+            "buyer_workspace_home_page_index",
+            "unchanged",
+        ),
+        (
+            "/HOME/PAGE/INDEX.HTM",
+            "buyer_workspace_home_page_index",
+            "case_normalized",
+        ),
+        (
+            "//home//page//index.htm",
+            "buyer_workspace_home_page_index",
+            "repeated_slash_normalized",
+        ),
+        (
+            "/home/page/%69ndex.htm",
+            "buyer_workspace_home_page_index",
+            "percent_decoded_static",
+        ),
+        (
+            "/HOME//page/%69ndex.htm/",
+            "buyer_workspace_home_page_index",
+            "combined_safe_normalization",
+        ),
+    ],
+)
+def test_shared_buyer_workspace_path_rule_matches_cold_validator(
+    path: str,
+    expected_rule: str,
+    expected_normalization: str,
+) -> None:
+    url = f"https://work.1688.com{path}?spm=workspace.navigation"
+
+    metadata = broker_module._safe_auth_url_metadata(url)
+    target, status_category = broker_module._validated_cold_workspace_target(url)
+
+    assert metadata["path_category"] == "buyer_workspace"
+    assert metadata["workspace_path_rule_category"] == expected_rule
+    assert (
+        metadata["workspace_path_normalization_category"]
+        == expected_normalization
+    )
+    assert status_category == "accepted"
+    assert target is not None
+    assert target.workspace_path_rule_category == expected_rule
+    assert target.workspace_path_normalization_category == expected_normalization
+
+
+@pytest.mark.parametrize(
+    ("path", "expected_path_category"),
+    [
+        ("/inventory", "unapproved_workspace_route"),
+        ("/home/page/dashboard.htm", "unapproved_workspace_route"),
+        ("/home/page/account-123/index.htm", "unapproved_workspace_route"),
+        ("/home/page/123456.htm", "unapproved_workspace_route"),
+        ("/en/home/page/index.htm", "unapproved_workspace_route"),
+        ("/home%2Fpage/index.htm", "unapproved_workspace_route"),
+        ("/home/page/../index.htm", "unapproved_workspace_route"),
+        ("/error/404.htm", "workspace_error"),
+        ("/home/page/404.htm", "workspace_error"),
+    ],
+)
+def test_shared_buyer_workspace_path_rule_rejects_dynamic_or_error_routes(
+    path: str,
+    expected_path_category: str,
+) -> None:
+    url = f"https://work.1688.com{path}?spm=workspace.navigation"
+
+    metadata = broker_module._safe_auth_url_metadata(url)
+    target, status_category = broker_module._validated_cold_workspace_target(url)
+
+    assert metadata["path_category"] == expected_path_category
+    assert metadata["workspace_path_rule_category"] in {
+        "unapproved_workspace_route",
+        "workspace_error",
+    }
+    assert target is None
+    assert status_category == "rejected_unapproved_path"
+
+
+@pytest.mark.parametrize(
     ("query", "expected_status_category"),
     [
         ("unexpected=private-placeholder", "rejected_unknown_query"),
         ("auth_token=private-placeholder", "rejected_sensitive_query"),
         ("spm=https%3A%2F%2Fprivate.invalid", "rejected_sensitive_query_value"),
+        ("spm=workspace.navigation&spm=second", "rejected_duplicate_query"),
+        ("spm", "rejected_malformed_query"),
     ],
-    ids=["unknown-key", "sensitive-key", "sensitive-value"],
+    ids=[
+        "unknown-key",
+        "sensitive-key",
+        "sensitive-value",
+        "duplicate-key",
+        "malformed-query",
+    ],
 )
 def test_cold_workspace_target_rejects_unknown_or_sensitive_query(
     query: str,
@@ -4971,6 +5065,52 @@ def test_cold_workspace_about_blank_navigates_once_without_reload(
         assert '"event":"cold_workspace_initial_navigation_completed"' in logs
         assert "workspace.navigation" not in logs
         assert "https://" not in logs
+
+    asyncio.run(run())
+
+
+def test_cold_workspace_restored_normalized_target_performs_zero_navigation(
+    caplog,
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        caplog.set_level("INFO", logger=broker_module._auth_event_logger.name)
+        target, status_category = broker_module._validated_cold_workspace_target(
+            "https://work.1688.com/HOME//page/%69ndex.htm/"
+            "?spm=workspace.navigation"
+        )
+        assert status_category == "accepted"
+        assert target is not None
+        page = _buyer_workspace_page(
+            url=(
+                "https://work.1688.com/home/page/index.htm"
+                "?spm=workspace.navigation"
+            )
+        )
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=504,
+            telegram_user_id=42,
+            profile_dir=tmp_path / "client_42",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+        result = await broker_module._prepare_cold_workspace_entry(
+            runtime,
+            page,
+            target,
+        )
+
+        assert result.pending_reason is None
+        assert not any(action.startswith("goto:") for action in page.actions)
+        assert not any(action.startswith("reload") for action in page.actions)
+        logs = "\n".join(record.getMessage() for record in caplog.records)
+        assert '"event":"cold_workspace_navigation_suppressed"' in logs
+        assert '"status_category":"already_at_validated_target"' in logs
+        assert '"workspace_path_rule_category":"buyer_workspace_home_page_index"' in logs
+        assert "workspace.navigation" not in logs
+        assert "https://" not in logs
+        assert "%69" not in logs
+        assert "index.htm" not in logs
 
     asyncio.run(run())
 
@@ -6335,13 +6475,17 @@ def test_auth_logs_categorize_urls_titles_and_remove_all_query_values(
         assert "htoken" not in diagnostic_logs
         assert "havana_iv_token" not in diagnostic_logs
         assert '"host_category":"work_1688"' in diagnostic_logs
-        assert '"path_category":"buyer_workspace"' in diagnostic_logs
+        assert '"path_category":"unapproved_workspace_route"' in diagnostic_logs
+        assert (
+            '"workspace_path_rule_category":"unapproved_workspace_route"'
+            in diagnostic_logs
+        )
         assert '"query_present":true' in diagnostic_logs
         assert '"security_token_redacted":true' in diagnostic_logs
         assert '"title_category":"loading_url"' in diagnostic_logs
         assert (
             '"selected_evidence_strategy":'
-            '"work_1688_buyer_workspace_authenticated"'
+            '"authenticated_state_not_found"'
         ) in diagnostic_logs
         assert '"current_url":{"host_category":"work_1688"' in diagnostic_logs
         assert '"security_token_redacted":false' in diagnostic_logs
@@ -6931,6 +7075,98 @@ def test_manual_check_reuses_stabilization_and_keeps_incomplete_workspace_open(
             "https://work.1688.com",
         ):
             assert forbidden not in diagnostic_logs
+
+    asyncio.run(run())
+
+
+def test_manual_check_accepts_normalized_workspace_target_without_rejection(
+    monkeypatch,
+    caplog,
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        caplog.set_level("INFO", logger=broker_module._auth_event_logger.name)
+        profile_root = tmp_path / "browser_profiles_commercial"
+        profile_dir = (profile_root / "client_42").resolve(strict=False)
+        profile_dir.mkdir(parents=True)
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(profile_root))
+        broker = User1688AuthBrowserBroker(sleep=lambda _seconds: asyncio.sleep(0))
+        page = _buyer_workspace_page(
+            body_text=(
+                "\u4e70\u5bb6\u5de5\u4f5c\u53f0 \u6211\u76841688 \u6211\u7684\u8ba2\u5355 "
+                "buyer@example.com account-id-123"
+            ),
+            url=(
+                "https://work.1688.com/HOME//page/%69ndex.htm/"
+                "?spm=workspace.navigation"
+            ),
+        )
+        keep_active = asyncio.Event()
+        task = asyncio.create_task(keep_active.wait())
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=405,
+            telegram_user_id=42,
+            profile_dir=profile_dir,
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            status="workspace_verification_pending",
+            page=page,
+            task=task,
+        )
+        broker._runtimes[runtime.auth_session_id] = runtime
+
+        async def current(subject, transition, *_args, **_kwargs):
+            assert transition is None
+            return subject
+
+        async def no_processes(_user_id: int):
+            return ()
+
+        monkeypatch.setattr(broker, "_guarded_transition", current)
+        monkeypatch.setattr(broker_module, "_profile_process_ids", no_processes)
+        session = SimpleNamespace(
+            id=runtime.auth_session_id,
+            telegram_user_id=42,
+            public_id="private-session-identifier",
+            profile_dir=str(profile_dir),
+            status=User1688AuthSessionStatus.WAITING_FOR_LOGIN.value,
+            last_error=None,
+            is_expired=False,
+        )
+        try:
+            status = await broker.check_workspace_for_session(session)
+        finally:
+            keep_active.set()
+            await task
+
+        assert status.status == "waiting"
+        assert status.login_detection_reason == "cold_verification_pending"
+        assert runtime.cold_verification_requested is True
+        assert runtime.cold_workspace_target is not None
+        assert (
+            runtime.cold_workspace_target.workspace_path_rule_category
+            == "buyer_workspace_home_page_index"
+        )
+        assert not any(action.startswith("goto:") for action in page.actions)
+        logs = "\n".join(
+            record.getMessage()
+            for record in caplog.records
+            if record.name == broker_module._auth_event_logger.name
+        )
+        assert '"event":"manual_check_warm_inspection"' in logs
+        assert '"event":"cold_workspace_target_selected"' in logs
+        assert '"event":"cold_workspace_target_rejected"' not in logs
+        assert '"workspace_path_rule_category":"buyer_workspace_home_page_index"' in logs
+        assert '"workspace_path_normalization_category":"combined_safe_normalization"' in logs
+        for forbidden in (
+            "workspace.navigation",
+            "buyer@example.com",
+            "account-id-123",
+            "private-session-identifier",
+            "https://work.1688.com",
+            "%69",
+            "index.htm",
+        ):
+            assert forbidden not in logs
 
     asyncio.run(run())
 

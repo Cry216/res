@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from os import getenv
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal
-from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
+from urllib.parse import parse_qsl, unquote_to_bytes, urlencode, urljoin, urlparse
 
 from app.browser.browser_session import (
     BrowserContextShutdownResult,
@@ -468,14 +468,13 @@ _SENSITIVE_URL_KEY_PARTS = (
     "havana",
     "htoken",
 )
-_COLD_WORKSPACE_APPROVED_PATHS = frozenset(
-    {
-        "/home",
-        "/home/",
-        "/home/index.htm",
-        "/home/page/index.htm",
-    }
-)
+_WORK_1688_BUYER_WORKSPACE_ROUTE_FAMILIES = {
+    "/home": "buyer_workspace_home",
+    "/home/index.htm": "buyer_workspace_home_index",
+    "/home/page/index.htm": "buyer_workspace_home_page_index",
+}
+_INVALID_PERCENT_ESCAPE_PATTERN = re.compile(r"%(?![0-9A-Fa-f]{2})")
+_ENCODED_PATH_SEPARATOR_PATTERN = re.compile(r"%(?:2f|5c)", re.IGNORECASE)
 _COLD_WORKSPACE_QUERY_KEY_CATEGORIES = {
     "spm": "navigation_attribution",
 }
@@ -498,12 +497,23 @@ class _AuthRenderingDiagnostics:
 
 
 @dataclass(frozen=True, slots=True)
+class _WorkspacePathRule:
+    canonical_path: str | None
+    rule_category: str
+    normalization_category: str
+    accepted: bool = False
+    workspace_error: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class _ColdWorkspaceTarget:
     url: str
     host_category: str
     path_category: str
     query_present: bool
     allowlisted_query_key_categories: tuple[str, ...] = ()
+    workspace_path_rule_category: str = "not_evaluated"
+    workspace_path_normalization_category: str = "not_evaluated"
 
 
 @dataclass(frozen=True, slots=True)
@@ -547,6 +557,8 @@ class AuthPageDetection:
     url_path_category: str = "unknown"
     url_query_present: bool = False
     url_security_token_redacted: bool = False
+    workspace_path_rule_category: str = "not_applicable"
+    workspace_path_normalization_category: str = "not_applicable"
     title_category: str = "none"
     rendering: _AuthRenderingDiagnostics = field(
         default_factory=_AuthRenderingDiagnostics
@@ -3099,6 +3111,12 @@ class User1688AuthBrowserBroker:
                     allowlisted_query_key_categories=(
                         cold_workspace_target.allowlisted_query_key_categories
                     ),
+                    workspace_path_rule_category=(
+                        cold_workspace_target.workspace_path_rule_category
+                    ),
+                    workspace_path_normalization_category=(
+                        cold_workspace_target.workspace_path_normalization_category
+                    ),
                 )
             else:
                 _log_auth_event(
@@ -3109,6 +3127,12 @@ class User1688AuthBrowserBroker:
                     query_present=detection.url_query_present,
                     allowlisted_query_key_categories=(),
                     status_category=cold_workspace_target_status,
+                    workspace_path_rule_category=(
+                        detection.workspace_path_rule_category
+                    ),
+                    workspace_path_normalization_category=(
+                        detection.workspace_path_normalization_category
+                    ),
                 )
             _log_auth_event(
                 "warm_authentication_evidence_accepted",
@@ -3118,6 +3142,12 @@ class User1688AuthBrowserBroker:
                 title_category=detection.title_category,
                 query_present=detection.url_query_present,
                 security_token_redacted=detection.url_security_token_redacted,
+                workspace_path_rule_category=(
+                    detection.workspace_path_rule_category
+                ),
+                workspace_path_normalization_category=(
+                    detection.workspace_path_normalization_category
+                ),
                 reason=detection.reason,
                 selected_evidence_strategy=detection.reason,
                 strong_positive_markers=(
@@ -3551,6 +3581,12 @@ async def inspect_1688_auth_page(
             url_path_category=url_metadata["path_category"],
             url_query_present=url_metadata["query_present"],
             url_security_token_redacted=url_metadata["security_token_redacted"],
+            workspace_path_rule_category=url_metadata[
+                "workspace_path_rule_category"
+            ],
+            workspace_path_normalization_category=url_metadata[
+                "workspace_path_normalization_category"
+            ],
             title_category=title_category,
             rendering=rendering,
             cold_workspace_target=cold_workspace_target,
@@ -3621,6 +3657,7 @@ async def inspect_1688_auth_page(
     strict_buyer_workspace_authenticated = bool(
         scheme == "https"
         and host == "work.1688.com"
+        and url_metadata["path_category"] == "buyer_workspace"
         and workspace_heading_or_title_evidence
         and workspace_additional_evidence
     )
@@ -6143,6 +6180,10 @@ async def _log_auth_inspection(
         ),
         query_present=detection.url_query_present,
         security_token_redacted=detection.url_security_token_redacted,
+        workspace_path_rule_category=detection.workspace_path_rule_category,
+        workspace_path_normalization_category=(
+            detection.workspace_path_normalization_category
+        ),
         selected_evidence_strategy=detection.reason,
         detected_auth_state=detection.status,
         detected_qr_state=detection.qr_state_text,
@@ -6348,6 +6389,10 @@ def _cold_workspace_pending_inspection(
         url_path_category=_cold_workspace_path_category(raw_current_url),
         url_query_present=metadata["query_present"],
         url_security_token_redacted=metadata["security_token_redacted"],
+        workspace_path_rule_category=metadata["workspace_path_rule_category"],
+        workspace_path_normalization_category=metadata[
+            "workspace_path_normalization_category"
+        ],
     )
     return _AuthPageInspection(
         page=page,
@@ -6386,6 +6431,10 @@ async def _prepare_cold_workspace_entry(
             query_present=target.query_present,
             allowlisted_query_key_categories=target.allowlisted_query_key_categories,
             status_category="already_at_validated_target",
+            workspace_path_rule_category=target.workspace_path_rule_category,
+            workspace_path_normalization_category=(
+                target.workspace_path_normalization_category
+            ),
         )
         response_status_category = "not_requested"
         redirect_category = "same_workspace_entry"
@@ -6398,6 +6447,10 @@ async def _prepare_cold_workspace_entry(
             query_present=target.query_present,
             allowlisted_query_key_categories=target.allowlisted_query_key_categories,
             status_category="navigation_started",
+            workspace_path_rule_category=target.workspace_path_rule_category,
+            workspace_path_normalization_category=(
+                target.workspace_path_normalization_category
+            ),
         )
         response = None
         navigation_error_category: str | None = None
@@ -6423,15 +6476,22 @@ async def _prepare_cold_workspace_entry(
             or _cold_workspace_response_status_category(response)
         )
         redirect_category = _cold_workspace_redirect_category(target.url, final_url)
+        completed_metadata = _safe_auth_url_metadata(final_url)
         _log_auth_event(
             "cold_workspace_initial_navigation_completed",
             runtime=runtime,
-            host_category=_safe_auth_url_metadata(final_url)["host_category"],
+            host_category=completed_metadata["host_category"],
             path_category=_cold_workspace_path_category(final_url),
-            query_present=_safe_auth_url_metadata(final_url)["query_present"],
+            query_present=completed_metadata["query_present"],
             allowlisted_query_key_categories=target.allowlisted_query_key_categories,
             response_status_category=response_status_category,
             redirect_category=redirect_category,
+            workspace_path_rule_category=completed_metadata[
+                "workspace_path_rule_category"
+            ],
+            workspace_path_normalization_category=completed_metadata[
+                "workspace_path_normalization_category"
+            ],
         )
         if navigation_error_category == "navigation_error":
             return _ColdWorkspaceEntryResult(
@@ -6475,6 +6535,12 @@ async def _prepare_cold_workspace_entry(
             allowlisted_query_key_categories=target.allowlisted_query_key_categories,
             response_status_category=response_status_category,
             redirect_category=redirect_category,
+            workspace_path_rule_category=final_metadata[
+                "workspace_path_rule_category"
+            ],
+            workspace_path_normalization_category=final_metadata[
+                "workspace_path_normalization_category"
+            ],
         )
         return _ColdWorkspaceEntryResult(
             pending_reason="cold_workspace_entry_invalid",
@@ -6926,6 +6992,89 @@ def _mask_sensitive_text(value: Any) -> str:
     return _SECRET_ASSIGNMENT_PATTERN.sub(lambda match: f"{match.group(1)}=[redacted]", text)
 
 
+def _workspace_path_normalization_category(changes: set[str]) -> str:
+    if not changes:
+        return "unchanged"
+    if len(changes) == 1:
+        return next(iter(changes))
+    return "combined_safe_normalization"
+
+
+def _work_1688_buyer_workspace_path_rule(value: Any) -> _WorkspacePathRule:
+    raw_path = str(value or "/")
+    if not raw_path.startswith("/") or "\x00" in raw_path:
+        return _WorkspacePathRule(
+            canonical_path=None,
+            rule_category="unapproved_workspace_route",
+            normalization_category="rejected_invalid_path_syntax",
+        )
+    if _INVALID_PERCENT_ESCAPE_PATTERN.search(raw_path):
+        return _WorkspacePathRule(
+            canonical_path=None,
+            rule_category="unapproved_workspace_route",
+            normalization_category="rejected_malformed_percent_encoding",
+        )
+    if _ENCODED_PATH_SEPARATOR_PATTERN.search(raw_path):
+        return _WorkspacePathRule(
+            canonical_path=None,
+            rule_category="unapproved_workspace_route",
+            normalization_category="rejected_encoded_separator",
+        )
+
+    changes: set[str] = set()
+    try:
+        decoded_path = unquote_to_bytes(raw_path).decode("ascii")
+    except UnicodeDecodeError:
+        return _WorkspacePathRule(
+            canonical_path=None,
+            rule_category="unapproved_workspace_route",
+            normalization_category="rejected_non_static_encoding",
+        )
+    if "%" in raw_path:
+        changes.add("percent_decoded_static")
+    if "\\" in decoded_path or any(
+        segment in {".", ".."} for segment in decoded_path.split("/")
+    ):
+        return _WorkspacePathRule(
+            canonical_path=None,
+            rule_category="unapproved_workspace_route",
+            normalization_category="rejected_dynamic_path_syntax",
+        )
+
+    collapsed_path = re.sub(r"/{2,}", "/", decoded_path)
+    if collapsed_path != decoded_path:
+        changes.add("repeated_slash_normalized")
+    casefolded_path = collapsed_path.casefold()
+    if casefolded_path != collapsed_path:
+        changes.add("case_normalized")
+    canonical_path = casefolded_path
+    if len(canonical_path) > 1 and canonical_path.endswith("/"):
+        canonical_path = canonical_path.rstrip("/")
+        changes.add("trailing_slash_normalized")
+
+    normalization_category = _workspace_path_normalization_category(changes)
+    route_family = _WORK_1688_BUYER_WORKSPACE_ROUTE_FAMILIES.get(canonical_path)
+    if route_family is not None:
+        return _WorkspacePathRule(
+            canonical_path=canonical_path,
+            rule_category=route_family,
+            normalization_category=normalization_category,
+            accepted=True,
+        )
+    if canonical_path.startswith("/error/") or canonical_path.endswith("/404.htm"):
+        return _WorkspacePathRule(
+            canonical_path=canonical_path,
+            rule_category="workspace_error",
+            normalization_category=normalization_category,
+            workspace_error=True,
+        )
+    return _WorkspacePathRule(
+        canonical_path=canonical_path,
+        rule_category="unapproved_workspace_route",
+        normalization_category=normalization_category,
+    )
+
+
 def _safe_auth_url_metadata(value: Any) -> dict[str, Any]:
     parsed = urlparse(str(value or "").strip())
     host = (parsed.hostname or "").casefold()
@@ -6962,8 +7111,19 @@ def _safe_auth_url_metadata(value: Any) -> dict[str, Any]:
     else:
         host_category = "external_or_unknown"
 
-    if host_category == "work_1688":
-        path_category = "buyer_workspace"
+    workspace_path_rule = (
+        _work_1688_buyer_workspace_path_rule(parsed.path or "/")
+        if host_category == "work_1688"
+        else None
+    )
+    if workspace_path_rule is not None:
+        path_category = (
+            "buyer_workspace"
+            if workspace_path_rule.accepted
+            else "workspace_error"
+            if workspace_path_rule.workspace_error
+            else "unapproved_workspace_route"
+        )
     elif host_category in {"login_1688", "login_taobao"}:
         path_category = (
             "unusual_login"
@@ -7000,20 +7160,21 @@ def _safe_auth_url_metadata(value: Any) -> dict[str, Any]:
         "path_category": path_category,
         "query_present": bool(parsed.query),
         "security_token_redacted": security_token_redacted,
+        "workspace_path_rule_category": (
+            workspace_path_rule.rule_category
+            if workspace_path_rule is not None
+            else "not_applicable"
+        ),
+        "workspace_path_normalization_category": (
+            workspace_path_rule.normalization_category
+            if workspace_path_rule is not None
+            else "not_applicable"
+        ),
     }
 
 
 def _cold_workspace_path_category(value: Any) -> str:
-    parsed = urlparse(str(value or "").strip())
-    host = (parsed.hostname or "").casefold()
-    path = (parsed.path or "/").casefold()
-    if host != "work.1688.com":
-        return _safe_auth_url_metadata(value)["path_category"]
-    if path.startswith("/error/") or path.rstrip("/").endswith("/404.htm"):
-        return "workspace_error"
-    if path in _COLD_WORKSPACE_APPROVED_PATHS:
-        return "buyer_workspace"
-    return "unapproved_workspace_route"
+    return _safe_auth_url_metadata(value)["path_category"]
 
 
 def _validated_cold_workspace_target(
@@ -7032,9 +7193,10 @@ def _validated_cold_workspace_target(
         return None, "rejected_unapproved_host"
     if port not in {None, 443} or parsed.username is not None or parsed.password is not None:
         return None, "rejected_credentials_or_port"
-    normalized_path = (parsed.path or "/").casefold()
-    if normalized_path not in _COLD_WORKSPACE_APPROVED_PATHS:
+    workspace_path_rule = _work_1688_buyer_workspace_path_rule(parsed.path or "/")
+    if not workspace_path_rule.accepted or workspace_path_rule.canonical_path is None:
         return None, "rejected_unapproved_path"
+    normalized_path = workspace_path_rule.canonical_path
     if parsed.params or parsed.fragment:
         return None, "rejected_fragment_or_params"
 
@@ -7092,6 +7254,10 @@ def _validated_cold_workspace_target(
             query_present=bool(safe_query),
             allowlisted_query_key_categories=tuple(
                 dict.fromkeys(query_key_categories)
+            ),
+            workspace_path_rule_category=workspace_path_rule.rule_category,
+            workspace_path_normalization_category=(
+                workspace_path_rule.normalization_category
             ),
         ),
         "accepted",
