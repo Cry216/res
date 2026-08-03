@@ -4915,6 +4915,337 @@ def test_strict_warm_workspace_selects_validated_cold_target_with_benign_query(
     asyncio.run(run())
 
 
+_SYNTHETIC_WORKSPACE_TRACE = "Ab12" * 8
+
+
+def test_root_tracelog_shared_route_and_query_predicate_preserves_private_target(
+    caplog,
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        caplog.set_level("INFO", logger=broker_module._auth_event_logger.name)
+        raw_url = (
+            "https://work.1688.com/?tracelog="
+            f"{_SYNTHETIC_WORKSPACE_TRACE}"
+        )
+        page = _buyer_workspace_page(url=raw_url)
+
+        detection = await inspect_1688_auth_page(page, auth_flow_started=True)
+        metadata = broker_module._safe_auth_url_metadata(raw_url)
+        target, status_category = broker_module._validated_cold_workspace_target(
+            raw_url
+        )
+
+        assert detection.status == "connected"
+        assert detection.current_url == "https://work.1688.com/"
+        assert detection.url_query_present is True
+        assert detection.workspace_path_rule_category == "buyer_workspace_root_trace"
+        assert detection.workspace_query_category == "workspace_navigation_trace"
+        assert detection.workspace_query_parameter_count == 1
+        assert detection.workspace_query_value_length_bucket == "25_to_64"
+        assert (
+            detection.workspace_query_value_character_class_category
+            == "ascii_alphanumeric"
+        )
+        assert metadata["path_category"] == "buyer_workspace"
+        assert metadata["workspace_path_rule_category"] == "buyer_workspace_root_trace"
+        assert metadata["workspace_query_category"] == "workspace_navigation_trace"
+        assert status_category == "accepted"
+        assert target is not None
+        assert target.url == raw_url
+        assert target.allowlisted_query_key_categories == (
+            "workspace_navigation_trace",
+        )
+
+        broker = User1688AuthBrowserBroker()
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=510,
+            telegram_user_id=42,
+            profile_dir=tmp_path / "client_42",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+        accepted = await broker._apply_page_detection(
+            runtime,
+            detection=detection,
+            screenshot_png=None,
+            qr_expired=False,
+            pages_count=1,
+        )
+
+        assert accepted is True
+        assert runtime.status == "waiting"
+        assert runtime.cold_verification_requested is True
+        assert runtime.cold_workspace_target is not None
+        assert runtime.cold_workspace_target.url == raw_url
+        logs = "\n".join(record.getMessage() for record in caplog.records)
+        assert _SYNTHETIC_WORKSPACE_TRACE not in logs
+        assert "tracelog=" not in logs
+        assert "https://" not in logs
+        assert '"query_category":"workspace_navigation_trace"' in logs
+        assert '"query_parameter_count":1' in logs
+        assert '"query_value_length_bucket":"25_to_64"' in logs
+        assert '"query_value_character_class_category":"ascii_alphanumeric"' in logs
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("query", "expected_status_category"),
+    [
+        (None, "rejected_required_query"),
+        ("spm=workspace.navigation", "rejected_unknown_query"),
+        ("unknown=Ab12Ab12Ab12Ab12Ab12Ab12Ab12Ab12", "rejected_unknown_query"),
+        ("auth_token=Ab12Ab12Ab12Ab12Ab12Ab12Ab12Ab12", "rejected_sensitive_query"),
+        (
+            f"tracelog={_SYNTHETIC_WORKSPACE_TRACE}&spm=workspace.navigation",
+            "rejected_unexpected_query_count",
+        ),
+        (
+            f"tracelog={_SYNTHETIC_WORKSPACE_TRACE}"
+            f"&tracelog={_SYNTHETIC_WORKSPACE_TRACE}",
+            "rejected_duplicate_query",
+        ),
+        ("tracelog", "rejected_malformed_query"),
+        ("tracelog=", "rejected_sensitive_query_value"),
+        ("tracelog=short", "rejected_sensitive_query_value"),
+        (f"tracelog={'A' * 65}", "rejected_sensitive_query_value"),
+        (f"tracelog={'A' * 24}-", "rejected_sensitive_query_value"),
+        (f"tracelog={'A' * 12} {'A' * 13}", "rejected_sensitive_query_value"),
+        (f"tracelog={'%41' * 25}", "rejected_encoded_query"),
+        (f"TraceLog={_SYNTHETIC_WORKSPACE_TRACE}", "rejected_unknown_query"),
+    ],
+    ids=[
+        "queryless-root",
+        "spm-only",
+        "unknown-key",
+        "sensitive-key",
+        "trace-plus-another",
+        "duplicate-trace",
+        "missing-equals",
+        "empty",
+        "short",
+        "long",
+        "punctuation",
+        "whitespace",
+        "encoded",
+        "wrong-key-case",
+    ],
+)
+def test_root_tracelog_route_rejects_every_unapproved_query_shape(
+    query: str | None,
+    expected_status_category: str,
+) -> None:
+    raw_url = "https://work.1688.com/"
+    if query is not None:
+        raw_url = f"{raw_url}?{query}"
+
+    metadata = broker_module._safe_auth_url_metadata(raw_url)
+    target, status_category = broker_module._validated_cold_workspace_target(
+        raw_url
+    )
+
+    assert metadata["path_category"] == "unapproved_workspace_route"
+    assert metadata["workspace_path_rule_category"] == "unapproved_workspace_route"
+    assert metadata["workspace_query_category"] == "none"
+    assert target is None
+    assert status_category == expected_status_category
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected_status_category"),
+    [
+        (
+            f"http://work.1688.com/?tracelog={_SYNTHETIC_WORKSPACE_TRACE}",
+            "rejected_non_https",
+        ),
+        (
+            f"https://example.invalid/?tracelog={_SYNTHETIC_WORKSPACE_TRACE}",
+            "rejected_unapproved_host",
+        ),
+        (
+            f"https://work.1688.com:444/?tracelog={_SYNTHETIC_WORKSPACE_TRACE}",
+            "rejected_credentials_or_port",
+        ),
+        (
+            f"https://user@work.1688.com/?tracelog={_SYNTHETIC_WORKSPACE_TRACE}",
+            "rejected_credentials_or_port",
+        ),
+        (
+            f"https://work.1688.com/?tracelog={_SYNTHETIC_WORKSPACE_TRACE}#private",
+            "rejected_fragment_or_params",
+        ),
+    ],
+    ids=["non-https", "wrong-host", "nonstandard-port", "credentials", "fragment"],
+)
+def test_root_tracelog_requires_exact_https_origin_without_credentials_or_fragment(
+    raw_url: str,
+    expected_status_category: str,
+) -> None:
+    target, status_category = broker_module._validated_cold_workspace_target(
+        raw_url
+    )
+
+    assert target is None
+    assert status_category == expected_status_category
+
+
+def test_root_tracelog_accepts_explicit_standard_https_port() -> None:
+    target, status_category = broker_module._validated_cold_workspace_target(
+        "https://work.1688.com:443/?tracelog="
+        f"{_SYNTHETIC_WORKSPACE_TRACE}"
+    )
+
+    assert status_category == "accepted"
+    assert target is not None
+    assert target.url == (
+        "https://work.1688.com/?tracelog="
+        f"{_SYNTHETIC_WORKSPACE_TRACE}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("restored", "expected_goto_count"),
+    [(True, 0), (False, 1)],
+    ids=["restored-target", "about-blank"],
+)
+def test_root_tracelog_cold_entry_uses_zero_or_one_navigation_without_reload(
+    caplog,
+    tmp_path: Path,
+    restored: bool,
+    expected_goto_count: int,
+) -> None:
+    async def run() -> None:
+        caplog.set_level("INFO", logger=broker_module._auth_event_logger.name)
+        raw_url = (
+            "https://work.1688.com/?tracelog="
+            f"{_SYNTHETIC_WORKSPACE_TRACE}"
+        )
+        target, status_category = broker_module._validated_cold_workspace_target(
+            raw_url
+        )
+        assert status_category == "accepted"
+        assert target is not None
+        page = _buyer_workspace_page(url=raw_url, goto_response_status=200)
+        if not restored:
+            page.url = "about:blank"
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=511,
+            telegram_user_id=42,
+            profile_dir=tmp_path / "client_42",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+
+        result = await broker_module._prepare_cold_workspace_entry(
+            runtime,
+            page,
+            target,
+        )
+
+        assert result.pending_reason is None
+        assert sum(action.startswith("goto:") for action in page.actions) == expected_goto_count
+        assert not any(action.startswith("reload") for action in page.actions)
+        logs = "\n".join(record.getMessage() for record in caplog.records)
+        assert _SYNTHETIC_WORKSPACE_TRACE not in logs
+        assert "tracelog=" not in logs
+        assert "https://" not in logs
+        assert '"workspace_path_rule_category":"buyer_workspace_root_trace"' in logs
+        assert '"query_value_length_bucket":"25_to_64"' in logs
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("strict_cold_evidence", [True, False])
+def test_root_tracelog_warm_evidence_launches_one_strict_cold_verification(
+    monkeypatch,
+    tmp_path: Path,
+    strict_cold_evidence: bool,
+) -> None:
+    async def run() -> None:
+        raw_url = (
+            "https://work.1688.com/?tracelog="
+            f"{_SYNTHETIC_WORKSPACE_TRACE}"
+        )
+        warm_page = _buyer_workspace_page(url=raw_url)
+        warm_detection = await inspect_1688_auth_page(
+            warm_page,
+            auth_flow_started=True,
+        )
+        assert warm_detection.status == "connected"
+        assert warm_detection.cold_workspace_target is not None
+
+        broker = User1688AuthBrowserBroker(sleep=lambda _seconds: asyncio.sleep(0))
+        runtime = broker_module._AuthBrowserRuntime(
+            auth_session_id=512,
+            telegram_user_id=42,
+            profile_dir=tmp_path / "client_42",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+        accepted = await broker._apply_page_detection(
+            runtime,
+            detection=warm_detection,
+            screenshot_png=None,
+            qr_expired=False,
+            pages_count=1,
+        )
+        assert accepted is True
+        assert runtime.status == "waiting"
+        assert runtime.cold_verification_requested is True
+        runtime.task = asyncio.current_task()
+        broker._runtimes[runtime.auth_session_id] = runtime
+
+        cold_page = (
+            _buyer_workspace_page(url=raw_url)
+            if strict_cold_evidence
+            else FakeAuthPage(
+                body_text="authenticated-looking shell",
+                title_text="1688",
+                cookies=[{"name": "tracknick", "value": "hint-only"}],
+            )
+        )
+        cold_page.url = raw_url
+        context_opens = 0
+        connected_transitions = 0
+
+        @asynccontextmanager
+        async def fake_context(_profile_dir: Path, *, strict_close_result=None):
+            nonlocal context_opens
+            context_opens += 1
+            try:
+                yield FakeAuthContext(cold_page)
+            finally:
+                _finish_strict_shutdown(strict_close_result)
+
+        async def guarded(_runtime, transition, *_args, **_kwargs):
+            nonlocal connected_transitions
+            if transition is broker_module.mark_auth_session_connected:
+                connected_transitions += 1
+            return SimpleNamespace(applied=True)
+
+        monkeypatch.setattr(
+            broker_module,
+            "open_persistent_1688_context_for_profile",
+            fake_context,
+        )
+        monkeypatch.setattr(broker, "_guarded_transition", guarded)
+
+        assert connected_transitions == 0
+        await broker._cold_verify_and_persist(runtime)
+
+        assert context_opens == 1
+        assert not any(action.startswith("reload") for action in cold_page.actions)
+        assert not any(action.startswith("goto:") for action in cold_page.actions)
+        if strict_cold_evidence:
+            assert connected_transitions == 1
+            assert runtime.status == "connected"
+            assert runtime.login_detection_reason == "cold_verification_succeeded"
+        else:
+            assert connected_transitions == 0
+            assert runtime.status == "workspace_verification_pending"
+            assert runtime.login_detection_reason == "cold_verification_pending"
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(
     ("path", "expected_rule", "expected_normalization"),
     [
@@ -7003,7 +7334,7 @@ def test_manual_check_reuses_stabilization_and_keeps_incomplete_workspace_open(
         )
         page.url = (
             "https://work.1688.com/home"
-            "?token=private-token&account=private-account"
+            "?spm=workspace.navigation"
         )
         keep_active = asyncio.Event()
         task = asyncio.create_task(keep_active.wait())
@@ -7066,8 +7397,7 @@ def test_manual_check_reuses_stabilization_and_keeps_incomplete_workspace_open(
             '"work_1688_workspace_incomplete_or_unconfirmed"'
         ) in diagnostic_logs
         for forbidden in (
-            "private-token",
-            "private-account",
+            "workspace.navigation",
             "private-cookie",
             "buyer@example.com",
             "account-id-123",

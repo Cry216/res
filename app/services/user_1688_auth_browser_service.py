@@ -469,16 +469,20 @@ _SENSITIVE_URL_KEY_PARTS = (
     "htoken",
 )
 _WORK_1688_BUYER_WORKSPACE_ROUTE_FAMILIES = {
+    "/": "buyer_workspace_root_trace",
     "/home": "buyer_workspace_home",
     "/home/index.htm": "buyer_workspace_home_index",
     "/home/page/index.htm": "buyer_workspace_home_page_index",
 }
 _INVALID_PERCENT_ESCAPE_PATTERN = re.compile(r"%(?![0-9A-Fa-f]{2})")
 _ENCODED_PATH_SEPARATOR_PATTERN = re.compile(r"%(?:2f|5c)", re.IGNORECASE)
-_COLD_WORKSPACE_QUERY_KEY_CATEGORIES = {
+_WORKSPACE_QUERY_KEY_CATEGORIES = {
     "spm": "navigation_attribution",
 }
-_COLD_WORKSPACE_QUERY_VALUE_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,192}")
+_WORKSPACE_QUERY_VALUE_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,192}")
+_WORKSPACE_ROOT_TRACE_QUERY_KEY = "tracelog"
+_WORKSPACE_ROOT_TRACE_QUERY_CATEGORY = "workspace_navigation_trace"
+_WORKSPACE_ROOT_TRACE_VALUE_PATTERN = re.compile(r"[A-Za-z0-9]{25,64}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -506,12 +510,30 @@ class _WorkspacePathRule:
 
 
 @dataclass(frozen=True, slots=True)
+class _WorkspaceRouteRule:
+    canonical_path: str | None
+    rule_category: str
+    normalization_category: str
+    accepted: bool = False
+    workspace_error: bool = False
+    validated_query: str = ""
+    allowlisted_query_key_categories: tuple[str, ...] = ()
+    query_parameter_count: int = 0
+    query_value_length_bucket: str = "none"
+    query_value_character_class_category: str = "none"
+    rejection_category: str = "rejected_unapproved_path"
+
+
+@dataclass(frozen=True, slots=True)
 class _ColdWorkspaceTarget:
     url: str
     host_category: str
     path_category: str
     query_present: bool
     allowlisted_query_key_categories: tuple[str, ...] = ()
+    query_parameter_count: int = 0
+    query_value_length_bucket: str = "none"
+    query_value_character_class_category: str = "none"
     workspace_path_rule_category: str = "not_evaluated"
     workspace_path_normalization_category: str = "not_evaluated"
 
@@ -559,6 +581,10 @@ class AuthPageDetection:
     url_security_token_redacted: bool = False
     workspace_path_rule_category: str = "not_applicable"
     workspace_path_normalization_category: str = "not_applicable"
+    workspace_query_category: str = "none"
+    workspace_query_parameter_count: int = 0
+    workspace_query_value_length_bucket: str = "none"
+    workspace_query_value_character_class_category: str = "none"
     title_category: str = "none"
     rendering: _AuthRenderingDiagnostics = field(
         default_factory=_AuthRenderingDiagnostics
@@ -3111,6 +3137,15 @@ class User1688AuthBrowserBroker:
                     allowlisted_query_key_categories=(
                         cold_workspace_target.allowlisted_query_key_categories
                     ),
+                    query_parameter_count=(
+                        cold_workspace_target.query_parameter_count
+                    ),
+                    query_value_length_bucket=(
+                        cold_workspace_target.query_value_length_bucket
+                    ),
+                    query_value_character_class_category=(
+                        cold_workspace_target.query_value_character_class_category
+                    ),
                     workspace_path_rule_category=(
                         cold_workspace_target.workspace_path_rule_category
                     ),
@@ -3126,6 +3161,15 @@ class User1688AuthBrowserBroker:
                     path_category=detection.url_path_category,
                     query_present=detection.url_query_present,
                     allowlisted_query_key_categories=(),
+                    query_parameter_count=(
+                        detection.workspace_query_parameter_count
+                    ),
+                    query_value_length_bucket=(
+                        detection.workspace_query_value_length_bucket
+                    ),
+                    query_value_character_class_category=(
+                        detection.workspace_query_value_character_class_category
+                    ),
                     status_category=cold_workspace_target_status,
                     workspace_path_rule_category=(
                         detection.workspace_path_rule_category
@@ -3147,6 +3191,14 @@ class User1688AuthBrowserBroker:
                 ),
                 workspace_path_normalization_category=(
                     detection.workspace_path_normalization_category
+                ),
+                query_category=detection.workspace_query_category,
+                query_parameter_count=detection.workspace_query_parameter_count,
+                query_value_length_bucket=(
+                    detection.workspace_query_value_length_bucket
+                ),
+                query_value_character_class_category=(
+                    detection.workspace_query_value_character_class_category
                 ),
                 reason=detection.reason,
                 selected_evidence_strategy=detection.reason,
@@ -3586,6 +3638,16 @@ async def inspect_1688_auth_page(
             ],
             workspace_path_normalization_category=url_metadata[
                 "workspace_path_normalization_category"
+            ],
+            workspace_query_category=url_metadata["workspace_query_category"],
+            workspace_query_parameter_count=url_metadata[
+                "workspace_query_parameter_count"
+            ],
+            workspace_query_value_length_bucket=url_metadata[
+                "workspace_query_value_length_bucket"
+            ],
+            workspace_query_value_character_class_category=url_metadata[
+                "workspace_query_value_character_class_category"
             ],
             title_category=title_category,
             rendering=rendering,
@@ -6184,6 +6246,14 @@ async def _log_auth_inspection(
         workspace_path_normalization_category=(
             detection.workspace_path_normalization_category
         ),
+        query_category=detection.workspace_query_category,
+        query_parameter_count=detection.workspace_query_parameter_count,
+        query_value_length_bucket=(
+            detection.workspace_query_value_length_bucket
+        ),
+        query_value_character_class_category=(
+            detection.workspace_query_value_character_class_category
+        ),
         selected_evidence_strategy=detection.reason,
         detected_auth_state=detection.status,
         detected_qr_state=detection.qr_state_text,
@@ -6393,6 +6463,16 @@ def _cold_workspace_pending_inspection(
         workspace_path_normalization_category=metadata[
             "workspace_path_normalization_category"
         ],
+        workspace_query_category=metadata["workspace_query_category"],
+        workspace_query_parameter_count=metadata[
+            "workspace_query_parameter_count"
+        ],
+        workspace_query_value_length_bucket=metadata[
+            "workspace_query_value_length_bucket"
+        ],
+        workspace_query_value_character_class_category=metadata[
+            "workspace_query_value_character_class_category"
+        ],
     )
     return _AuthPageInspection(
         page=page,
@@ -6430,6 +6510,11 @@ async def _prepare_cold_workspace_entry(
             path_category=target.path_category,
             query_present=target.query_present,
             allowlisted_query_key_categories=target.allowlisted_query_key_categories,
+            query_parameter_count=target.query_parameter_count,
+            query_value_length_bucket=target.query_value_length_bucket,
+            query_value_character_class_category=(
+                target.query_value_character_class_category
+            ),
             status_category="already_at_validated_target",
             workspace_path_rule_category=target.workspace_path_rule_category,
             workspace_path_normalization_category=(
@@ -6446,6 +6531,11 @@ async def _prepare_cold_workspace_entry(
             path_category=target.path_category,
             query_present=target.query_present,
             allowlisted_query_key_categories=target.allowlisted_query_key_categories,
+            query_parameter_count=target.query_parameter_count,
+            query_value_length_bucket=target.query_value_length_bucket,
+            query_value_character_class_category=(
+                target.query_value_character_class_category
+            ),
             status_category="navigation_started",
             workspace_path_rule_category=target.workspace_path_rule_category,
             workspace_path_normalization_category=(
@@ -6484,6 +6574,11 @@ async def _prepare_cold_workspace_entry(
             path_category=_cold_workspace_path_category(final_url),
             query_present=completed_metadata["query_present"],
             allowlisted_query_key_categories=target.allowlisted_query_key_categories,
+            query_parameter_count=target.query_parameter_count,
+            query_value_length_bucket=target.query_value_length_bucket,
+            query_value_character_class_category=(
+                target.query_value_character_class_category
+            ),
             response_status_category=response_status_category,
             redirect_category=redirect_category,
             workspace_path_rule_category=completed_metadata[
@@ -6533,6 +6628,11 @@ async def _prepare_cold_workspace_entry(
             path_category=final_path_category,
             query_present=final_metadata["query_present"],
             allowlisted_query_key_categories=target.allowlisted_query_key_categories,
+            query_parameter_count=target.query_parameter_count,
+            query_value_length_bucket=target.query_value_length_bucket,
+            query_value_character_class_category=(
+                target.query_value_character_class_category
+            ),
             response_status_category=response_status_category,
             redirect_category=redirect_category,
             workspace_path_rule_category=final_metadata[
@@ -7075,6 +7175,179 @@ def _work_1688_buyer_workspace_path_rule(value: Any) -> _WorkspacePathRule:
     )
 
 
+def _workspace_query_value_length_bucket(value: str) -> str:
+    length = len(value)
+    if length == 0:
+        return "empty"
+    if length <= 24:
+        return "1_to_24"
+    if length <= 64:
+        return "25_to_64"
+    if length <= 192:
+        return "65_to_192"
+    return "over_192"
+
+
+def _work_1688_buyer_workspace_route_rule(value: Any) -> _WorkspaceRouteRule:
+    """Validate one complete Buyer Workspace URL without exposing its query value."""
+
+    raw_url = str(value or "").strip()
+    parsed = urlparse(raw_url)
+    path_rule = _work_1688_buyer_workspace_path_rule(parsed.path or "/")
+
+    def rejected(
+        rejection_category: str,
+        *,
+        workspace_error: bool = False,
+        query_parameter_count: int = 0,
+    ) -> _WorkspaceRouteRule:
+        return _WorkspaceRouteRule(
+            canonical_path=path_rule.canonical_path,
+            rule_category=(
+                "workspace_error" if workspace_error else "unapproved_workspace_route"
+            ),
+            normalization_category=path_rule.normalization_category,
+            workspace_error=workspace_error,
+            query_parameter_count=max(0, int(query_parameter_count)),
+            rejection_category=rejection_category,
+        )
+
+    try:
+        port = parsed.port
+    except ValueError:
+        return rejected("rejected_invalid_port")
+    if parsed.scheme.casefold() != "https":
+        return rejected("rejected_non_https")
+    if (parsed.hostname or "").casefold() != "work.1688.com":
+        return rejected("rejected_unapproved_host")
+    if port not in {None, 443} or parsed.username is not None or parsed.password is not None:
+        return rejected("rejected_credentials_or_port")
+    if path_rule.workspace_error:
+        return rejected("rejected_unapproved_path", workspace_error=True)
+    if not path_rule.accepted or path_rule.canonical_path is None:
+        return rejected("rejected_unapproved_path")
+    if parsed.params or parsed.fragment:
+        return rejected("rejected_fragment_or_params")
+
+    try:
+        query_pairs = parse_qsl(
+            parsed.query,
+            keep_blank_values=True,
+            strict_parsing=True,
+            max_num_fields=4,
+        )
+    except (ValueError, TypeError):
+        return rejected("rejected_malformed_query")
+    if parsed.query and not query_pairs:
+        return rejected("rejected_malformed_query")
+
+    query_parameter_count = len(query_pairs)
+    normalized_keys = [str(raw_key or "").casefold() for raw_key, _ in query_pairs]
+    if any(
+        sensitive_part in key
+        for key in normalized_keys
+        for sensitive_part in _SENSITIVE_URL_KEY_PARTS
+    ):
+        return rejected(
+            "rejected_sensitive_query",
+            query_parameter_count=query_parameter_count,
+        )
+    if len(set(normalized_keys)) != len(normalized_keys):
+        return rejected(
+            "rejected_duplicate_query",
+            query_parameter_count=query_parameter_count,
+        )
+
+    if path_rule.rule_category == "buyer_workspace_root_trace":
+        if query_parameter_count == 0:
+            return rejected("rejected_required_query")
+        if query_parameter_count != 1:
+            return rejected(
+                "rejected_unexpected_query_count",
+                query_parameter_count=query_parameter_count,
+            )
+        raw_key, raw_value = query_pairs[0]
+        key = str(raw_key or "")
+        value_text = str(raw_value or "")
+        if key != _WORKSPACE_ROOT_TRACE_QUERY_KEY:
+            return rejected(
+                "rejected_unknown_query",
+                query_parameter_count=query_parameter_count,
+            )
+        if "%" in parsed.query:
+            return rejected(
+                "rejected_encoded_query",
+                query_parameter_count=query_parameter_count,
+            )
+        if not _WORKSPACE_ROOT_TRACE_VALUE_PATTERN.fullmatch(value_text):
+            return rejected(
+                "rejected_sensitive_query_value",
+                query_parameter_count=query_parameter_count,
+            )
+        validated_query = urlencode([(key, value_text)], doseq=True)
+        return _WorkspaceRouteRule(
+            canonical_path=path_rule.canonical_path,
+            rule_category=path_rule.rule_category,
+            normalization_category=path_rule.normalization_category,
+            accepted=True,
+            validated_query=validated_query,
+            allowlisted_query_key_categories=(
+                _WORKSPACE_ROOT_TRACE_QUERY_CATEGORY,
+            ),
+            query_parameter_count=1,
+            query_value_length_bucket=_workspace_query_value_length_bucket(
+                value_text
+            ),
+            query_value_character_class_category="ascii_alphanumeric",
+            rejection_category="accepted",
+        )
+
+    normalized_pairs: list[tuple[str, str]] = []
+    query_key_categories: list[str] = []
+    for (raw_key, raw_value), key in zip(query_pairs, normalized_keys):
+        value_text = str(raw_value or "")
+        key_category = _WORKSPACE_QUERY_KEY_CATEGORIES.get(key)
+        if key_category is None:
+            return rejected(
+                "rejected_unknown_query",
+                query_parameter_count=query_parameter_count,
+            )
+        if (
+            not _WORKSPACE_QUERY_VALUE_PATTERN.fullmatch(value_text)
+            or value_text.isdigit()
+            or _HTTP_URL_PATTERN.search(value_text)
+            or _EMAIL_VALUE_PATTERN.search(value_text)
+            or _SECRET_ASSIGNMENT_PATTERN.search(value_text)
+        ):
+            return rejected(
+                "rejected_sensitive_query_value",
+                query_parameter_count=query_parameter_count,
+            )
+        normalized_pairs.append((key, value_text))
+        query_key_categories.append(key_category)
+
+    validated_query = urlencode(normalized_pairs, doseq=True)
+    query_value = normalized_pairs[0][1] if normalized_pairs else ""
+    return _WorkspaceRouteRule(
+        canonical_path=path_rule.canonical_path,
+        rule_category=path_rule.rule_category,
+        normalization_category=path_rule.normalization_category,
+        accepted=True,
+        validated_query=validated_query,
+        allowlisted_query_key_categories=tuple(dict.fromkeys(query_key_categories)),
+        query_parameter_count=query_parameter_count,
+        query_value_length_bucket=(
+            _workspace_query_value_length_bucket(query_value)
+            if normalized_pairs
+            else "none"
+        ),
+        query_value_character_class_category=(
+            "ascii_navigation_attribution_safe" if normalized_pairs else "none"
+        ),
+        rejection_category="accepted",
+    )
+
+
 def _safe_auth_url_metadata(value: Any) -> dict[str, Any]:
     parsed = urlparse(str(value or "").strip())
     host = (parsed.hostname or "").casefold()
@@ -7111,17 +7384,17 @@ def _safe_auth_url_metadata(value: Any) -> dict[str, Any]:
     else:
         host_category = "external_or_unknown"
 
-    workspace_path_rule = (
-        _work_1688_buyer_workspace_path_rule(parsed.path or "/")
+    workspace_route_rule = (
+        _work_1688_buyer_workspace_route_rule(value)
         if host_category == "work_1688"
         else None
     )
-    if workspace_path_rule is not None:
+    if workspace_route_rule is not None:
         path_category = (
             "buyer_workspace"
-            if workspace_path_rule.accepted
+            if workspace_route_rule.accepted
             else "workspace_error"
-            if workspace_path_rule.workspace_error
+            if workspace_route_rule.workspace_error
             else "unapproved_workspace_route"
         )
     elif host_category in {"login_1688", "login_taobao"}:
@@ -7161,14 +7434,35 @@ def _safe_auth_url_metadata(value: Any) -> dict[str, Any]:
         "query_present": bool(parsed.query),
         "security_token_redacted": security_token_redacted,
         "workspace_path_rule_category": (
-            workspace_path_rule.rule_category
-            if workspace_path_rule is not None
+            workspace_route_rule.rule_category
+            if workspace_route_rule is not None
             else "not_applicable"
         ),
         "workspace_path_normalization_category": (
-            workspace_path_rule.normalization_category
-            if workspace_path_rule is not None
+            workspace_route_rule.normalization_category
+            if workspace_route_rule is not None
             else "not_applicable"
+        ),
+        "workspace_query_category": (
+            workspace_route_rule.allowlisted_query_key_categories[0]
+            if workspace_route_rule is not None
+            and workspace_route_rule.allowlisted_query_key_categories
+            else "none"
+        ),
+        "workspace_query_parameter_count": (
+            workspace_route_rule.query_parameter_count
+            if workspace_route_rule is not None
+            else 0
+        ),
+        "workspace_query_value_length_bucket": (
+            workspace_route_rule.query_value_length_bucket
+            if workspace_route_rule is not None
+            else "none"
+        ),
+        "workspace_query_value_character_class_category": (
+            workspace_route_rule.query_value_character_class_category
+            if workspace_route_rule is not None
+            else "none"
         ),
     }
 
@@ -7183,67 +7477,21 @@ def _validated_cold_workspace_target(
     raw_url = str(value or "").strip()
     parsed = urlparse(raw_url)
     metadata = _safe_auth_url_metadata(raw_url)
-    try:
-        port = parsed.port
-    except ValueError:
-        return None, "rejected_invalid_port"
-    if parsed.scheme.casefold() != "https":
-        return None, "rejected_non_https"
-    if (parsed.hostname or "").casefold() != "work.1688.com":
-        return None, "rejected_unapproved_host"
-    if port not in {None, 443} or parsed.username is not None or parsed.password is not None:
-        return None, "rejected_credentials_or_port"
-    workspace_path_rule = _work_1688_buyer_workspace_path_rule(parsed.path or "/")
-    if not workspace_path_rule.accepted or workspace_path_rule.canonical_path is None:
-        return None, "rejected_unapproved_path"
-    normalized_path = workspace_path_rule.canonical_path
-    if parsed.params or parsed.fragment:
-        return None, "rejected_fragment_or_params"
+    workspace_route_rule = _work_1688_buyer_workspace_route_rule(raw_url)
+    if (
+        not workspace_route_rule.accepted
+        or workspace_route_rule.canonical_path is None
+    ):
+        return None, workspace_route_rule.rejection_category
 
-    try:
-        query_pairs = parse_qsl(
-            parsed.query,
-            keep_blank_values=True,
-            strict_parsing=True,
-            max_num_fields=4,
-        )
-    except (ValueError, TypeError):
-        return None, "rejected_malformed_query"
-    if parsed.query and not query_pairs:
-        return None, "rejected_malformed_query"
-
-    normalized_pairs: list[tuple[str, str]] = []
-    query_key_categories: list[str] = []
-    seen_keys: set[str] = set()
-    for raw_key, raw_value in query_pairs:
-        key = str(raw_key or "").casefold()
-        value_text = str(raw_value or "")
-        if any(part in key for part in _SENSITIVE_URL_KEY_PARTS):
-            return None, "rejected_sensitive_query"
-        key_category = _COLD_WORKSPACE_QUERY_KEY_CATEGORIES.get(key)
-        if key_category is None:
-            return None, "rejected_unknown_query"
-        if key in seen_keys:
-            return None, "rejected_duplicate_query"
-        if (
-            not _COLD_WORKSPACE_QUERY_VALUE_PATTERN.fullmatch(value_text)
-            or value_text.isdigit()
-            or _HTTP_URL_PATTERN.search(value_text)
-            or _EMAIL_VALUE_PATTERN.search(value_text)
-            or _SECRET_ASSIGNMENT_PATTERN.search(value_text)
-        ):
-            return None, "rejected_sensitive_query_value"
-        seen_keys.add(key)
-        normalized_pairs.append((key, value_text))
-        query_key_categories.append(key_category)
-
-    safe_query = urlencode(normalized_pairs, doseq=True)
+    # validated_query may hold the private live trace value. It remains only in
+    # this in-memory target and must never be emitted through logging or status.
     target_url = parsed._replace(
         scheme="https",
         netloc="work.1688.com",
-        path=normalized_path,
+        path=workspace_route_rule.canonical_path,
         params="",
-        query=safe_query,
+        query=workspace_route_rule.validated_query,
         fragment="",
     ).geturl()
     return (
@@ -7251,13 +7499,20 @@ def _validated_cold_workspace_target(
             url=target_url,
             host_category=metadata["host_category"],
             path_category="buyer_workspace",
-            query_present=bool(safe_query),
-            allowlisted_query_key_categories=tuple(
-                dict.fromkeys(query_key_categories)
+            query_present=bool(workspace_route_rule.validated_query),
+            allowlisted_query_key_categories=(
+                workspace_route_rule.allowlisted_query_key_categories
             ),
-            workspace_path_rule_category=workspace_path_rule.rule_category,
+            query_parameter_count=workspace_route_rule.query_parameter_count,
+            query_value_length_bucket=(
+                workspace_route_rule.query_value_length_bucket
+            ),
+            query_value_character_class_category=(
+                workspace_route_rule.query_value_character_class_category
+            ),
+            workspace_path_rule_category=workspace_route_rule.rule_category,
             workspace_path_normalization_category=(
-                workspace_path_rule.normalization_category
+                workspace_route_rule.normalization_category
             ),
         ),
         "accepted",
