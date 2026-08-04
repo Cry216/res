@@ -14,7 +14,12 @@ from typing import Any
 import httpx
 
 from app.core.config import settings
-from app.db.repositories import get_negotiation_task, save_negotiation_message, sent_followup_message_exists
+from app.db.repositories import (
+    get_negotiation_task,
+    save_negotiation_message,
+    save_pending_1688_reply_suggestion,
+    sent_followup_message_exists,
+)
 from app.services.gemini_models import DEFAULT_GEMINI_FLASH_MODEL, gemini_model_candidates
 from app.services.security.sanitizer import sanitize_error, sanitize_text
 from app.services.supplier_chat.safe_action_guard import SafeActionGuard
@@ -303,6 +308,41 @@ class NegotiationReplyService:
         _log("[NEGOTIATION_REPLY] draft_only=false")
         _log("[NEGOTIATION_REPLY_SEND] started=true")
         _log("[NEGOTIATION_REPLY_SEND] supplier_chat_url_exists=%s", str(bool(supplier_chat_url)).lower())
+        pending = await save_pending_1688_reply_suggestion(
+            task_id=task_id,
+            telegram_user_id=telegram_user_id,
+            suggested_reply_text=draft_zh,
+            supplier_message_hash=identity.context_hash,
+            draft_kind="reply",
+            target_url=supplier_chat_url or None,
+        )
+        if pending is None:
+            return NegotiationReplyDraft(
+                task_id=task_id,
+                status="blocked_policy_error",
+                draft_zh=draft_zh,
+                summary_ru=summary_ru,
+                send_requested=True,
+                error="pending_draft_save_failed",
+                context_missing=context_missing,
+                warning_ru=warning_ru,
+                loaded_check_context=loaded_check_context,
+                supplier_context_messages_count=supplier_context_messages_count,
+                supplier_chat_url_exists=bool(supplier_chat_url),
+            )
+        return NegotiationReplyDraft(
+            task_id=task_id,
+            status="approval_required",
+            draft_zh=draft_zh,
+            summary_ru=summary_ru,
+            send_requested=True,
+            manual_required_reason="explicit_approval_required",
+            context_missing=context_missing,
+            warning_ru=warning_ru,
+            loaded_check_context=loaded_check_context,
+            supplier_context_messages_count=supplier_context_messages_count,
+            supplier_chat_url_exists=bool(supplier_chat_url),
+        )
 
         safe_result = self._safe_guard.validate_message_content(draft_zh)
         if not safe_result.allowed:
@@ -380,13 +420,7 @@ class NegotiationReplyService:
             )
 
         try:
-            send_result = await self._get_sender().send_message_for_url(
-                telegram_id=telegram_user_id,
-                username=username,
-                supplier_url=supplier_chat_url,
-                request_text=draft_zh,
-                planned_message=draft_zh,
-            )
+            raise RuntimeError("legacy_followup_send_disabled")
         except Exception as exc:
             reason = sanitize_error(exc) or exc.__class__.__name__
             await _save_followup_message_safe(

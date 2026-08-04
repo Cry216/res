@@ -20,12 +20,16 @@ from app.core.config import (
     require_public_1688_auth_base_url,
 )
 from app.db.repositories import (
+    get_effective_negotiation_autonomy_mode,
     get_pending_1688_reply_suggestion,
     get_negotiation_task,
+    issue_pending_1688_send_approval,
     list_active_1688_reply_watches,
     list_auto_1688_tasks_for_user,
     list_negotiation_tasks_for_user,
     set_1688_auto_mode,
+    set_task_negotiation_autonomy_mode_override,
+    set_user_negotiation_autonomy_mode,
 )
 from app.services.check_1688_reply_service import (
     Check1688ReplyOutcome,
@@ -75,6 +79,8 @@ from app.services.user_1688_session_service import (
 
 router = Router()
 logger = logging.getLogger(__name__)
+
+NEGOTIATION_AUTONOMY_MODES = {"manual", "assisted", "autopilot"}
 
 URL_1688_RE = re.compile(r"(?:https?://)?[^\s<>]*1688\.com[^\s<>]*", flags=re.IGNORECASE)
 NEGOTIATION_LIST_STATUS_FILTERS = {"sent", "needs_review", "failed"}
@@ -302,8 +308,6 @@ async def check_1688_reply_handler(message: Message) -> None:
                 "is_new_reply": outcome.final_result == "reply_found",
                 "translation_failed": outcome.translation_failed,
                 "suggested_reply_failed": outcome.suggested_reply_failed,
-                "user_data_dir": outcome.user_data_dir,
-                "profile_dir_lock_files": list(outcome.profile_dir_lock_files),
                 "matching_profile_process_count": outcome.matching_profile_process_count,
                 "browser_profile_busy": outcome.browser_profile_busy,
                 "no_message_sent": True,
@@ -333,6 +337,52 @@ async def pending_1688_reply_handler(message: Message) -> None:
         format_pending_1688_reply_result(task_id=task_id, task=task, pending=pending),
         disable_web_page_preview=True,
     )
+
+
+@router.message(Command("negotiation_mode"))
+async def negotiation_mode_handler(message: Message) -> None:
+    parts = [part.casefold() for part in _command_payload(message.text).split() if part]
+    telegram_user_id = _telegram_id(message)
+    task_id: int | None = None
+    selected_mode: str | None = None
+    if len(parts) == 1 and parts[0] in NEGOTIATION_AUTONOMY_MODES:
+        selected_mode = parts[0]
+        resolution = await set_user_negotiation_autonomy_mode(
+            telegram_user_id=telegram_user_id,
+            username=_username(message),
+            mode=selected_mode,
+        )
+        await message.answer(format_negotiation_mode_result(resolution, saved=True), disable_web_page_preview=True)
+        return
+    if len(parts) == 2 and parts[0].isdigit() and parts[1] in NEGOTIATION_AUTONOMY_MODES:
+        task_id = int(parts[0])
+        resolution = await set_task_negotiation_autonomy_mode_override(
+            task_id=task_id,
+            telegram_user_id=telegram_user_id,
+            mode=parts[1],
+        )
+        if resolution is None:
+            await message.answer("Заявка не найдена.", disable_web_page_preview=True)
+            return
+        await message.answer(format_negotiation_mode_result(resolution, saved=True, task_id=task_id), disable_web_page_preview=True)
+        return
+    if len(parts) == 1 and parts[0].isdigit():
+        task_id = int(parts[0])
+    elif parts:
+        await message.answer(
+            "Формат: /negotiation_mode [manual|assisted|autopilot] или /negotiation_mode <номер> <режим>",
+            disable_web_page_preview=True,
+        )
+        return
+
+    resolution = await get_effective_negotiation_autonomy_mode(
+        telegram_user_id=telegram_user_id,
+        task_id=task_id,
+    )
+    if resolution is None:
+        await message.answer("Заявка не найдена.", disable_web_page_preview=True)
+        return
+    await message.answer(format_negotiation_mode_result(resolution, task_id=task_id), disable_web_page_preview=True)
 
 
 @router.message(Command("send_1688_reply"))
@@ -378,9 +428,16 @@ async def send_1688_reply_handler(message: Message) -> None:
             return
 
         try:
+            approval = await issue_pending_1688_send_approval(
+                task_id=task_id,
+                telegram_user_id=user_id,
+            )
             outcome = await send_1688_reply_service.send_latest_pending_reply(
                 task_id=task_id,
                 telegram_user_id=user_id,
+                approval_token=getattr(approval, "approval_token", None),
+                approval_revision=getattr(approval, "draft_revision", None),
+                approval_draft_hash=getattr(approval, "draft_hash", None),
             )
         finally:
             chrome_lease.release()
@@ -394,20 +451,13 @@ async def send_1688_reply_handler(message: Message) -> None:
         command="/send_1688_reply",
         status=outcome.final_result,
         mode="browser_send_after_user_approval",
-        supplier_url=_product_url(outcome.task) if outcome.task is not None else None,
         safe_guard_result="human_approved_send" if outcome.sent else "not_sent",
         sanitized_error=outcome.error,
         metadata={
             "task_id": task_id,
             "offer_id": _offer_id_for_pending_task(outcome.task) if outcome.task is not None else "unknown",
-            "pending_reply_text": outcome.pending_reply_text,
-            "pending_reply_hash": outcome.pending_reply_hash,
-            "inserted_text": outcome.inserted_text,
-            "composer_text_after_insert": outcome.composer_text_after_insert,
             "send_clicked": outcome.send_clicked,
             "send_verified_by": outcome.send_verified_by,
-            "outgoing_message_hash": outcome.outgoing_message_hash,
-            "outgoing_message_text": outcome.outgoing_message_text,
             "final_result": outcome.final_result,
             "browser_profile_busy": outcome.browser_profile_busy,
             "sent": outcome.sent,
@@ -482,8 +532,6 @@ async def new_1688_request_handler(message: Message) -> None:
             "message_strategy": outcome.message_strategy,
             "duplicate_risk": outcome.duplicate_risk,
             "duplicate_blocked": outcome.duplicate_blocked,
-            "user_data_dir": outcome.user_data_dir,
-            "profile_dir_lock_files": list(outcome.profile_dir_lock_files),
             "matching_profile_process_count": outcome.matching_profile_process_count,
             "browser_profile_busy": outcome.browser_profile_busy,
             "browser_start_reason": getattr(outcome, "browser_start_reason", None),
@@ -555,11 +603,28 @@ async def send_1688_initial_handler(message: Message) -> None:
     telegram_id = _telegram_id(message)
     await _NEGOTIATE_1688_BROWSER_LOCK.acquire()
     try:
-        outcome = await negotiation_first_message_service.retry_first_message(
+        chrome_lease = await chrome_heavy_job_guard.try_acquire(
+            chrome_job_type="manual_send_1688_initial",
             task_id=task_id,
-            telegram_id=telegram_id,
-            username=_username(message),
+            user_id=telegram_id,
         )
+        if chrome_lease is None:
+            await message.answer(CHROME_HEAVY_JOB_SEND_BUSY_MESSAGE)
+            return
+        try:
+            approval = await issue_pending_1688_send_approval(
+                task_id=task_id,
+                telegram_user_id=telegram_id,
+            )
+            outcome = await send_1688_reply_service.send_latest_pending_reply(
+                task_id=task_id,
+                telegram_user_id=telegram_id,
+                approval_token=getattr(approval, "approval_token", None),
+                approval_revision=getattr(approval, "draft_revision", None),
+                approval_draft_hash=getattr(approval, "draft_hash", None),
+            )
+        finally:
+            chrome_lease.release()
     finally:
         _NEGOTIATE_1688_BROWSER_LOCK.release()
 
@@ -568,20 +633,17 @@ async def send_1688_initial_handler(message: Message) -> None:
         event_type="1688_initial_message_retry_completed",
         feature="automated_1688_negotiation",
         command="/send_1688_initial",
-        status=outcome.status,
+        status=outcome.final_result,
         mode="browser_send_after_user_retry",
-        supplier_url=outcome.product_url or None,
-        safe_guard_result="sent" if outcome.status == "sent" else "not_sent",
-        sanitized_error=outcome.last_error,
+        safe_guard_result="human_approved_send" if outcome.sent else "not_sent",
+        sanitized_error=outcome.error,
         metadata={
             "task_id": task_id,
-            "message_strategy": outcome.message_strategy,
-            "supplier_chat_url_saved": bool(outcome.supplier_chat_url),
             "browser_profile_busy": outcome.browser_profile_busy,
         },
     )
     await message.answer(
-        format_send_1688_initial_result(outcome),
+        format_send_1688_reply_result(outcome),
         disable_web_page_preview=True,
     )
 
@@ -608,12 +670,10 @@ async def buyer_auto_handler(message: Message) -> None:
         await message.answer(BUYER_AUTO_HELP_MESSAGE)
         return
 
-    task = await set_1688_auto_mode(
-        task_id=task_id,
-        telegram_user_id=_telegram_id(message),
-        enabled=True,
+    await message.answer(
+        "Автоотправка отключена до внедрения проверенной политики. Выберите предпочтение: /negotiation_mode.",
+        disable_web_page_preview=True,
     )
-    await message.answer(format_buyer_auto_result(task_id=task_id, task=task), disable_web_page_preview=True)
 
 
 @router.message(Command("stop"))
@@ -687,9 +747,14 @@ async def auto_1688_on_handler(message: Message) -> None:
     task = await set_1688_auto_mode(
         task_id=task_id,
         telegram_user_id=_telegram_id(message),
-        enabled=True,
+        enabled=False,
     )
-    await message.answer(format_auto_1688_command_result(task_id=task_id, task=task, enabled=True))
+    if task is None:
+        await message.answer(f"Task ID: {task_id}\nStatus: task_not_found")
+        return
+    await message.answer(
+        "Автоотправка пока недоступна. Предпочтение можно сохранить через /negotiation_mode; подтверждение сообщений остаётся обязательным."
+    )
 
 
 @router.message(Command("auto_1688_off"))
@@ -800,8 +865,6 @@ async def repair_1688_chat_url_handler(message: Message) -> None:
             "previous_url_type": outcome.previous_url_type,
             "strict_chat_url_valid": outcome.strict_chat_url_valid,
             "saved_to_db": outcome.saved_to_db,
-            "user_data_dir": outcome.user_data_dir,
-            "profile_dir_lock_files": list(outcome.profile_dir_lock_files),
             "matching_profile_process_count": outcome.matching_profile_process_count,
             "browser_profile_busy": outcome.browser_profile_busy,
             "no_message_sent": True,
@@ -930,8 +993,6 @@ async def negotiate_1688_handler(message: Message) -> None:
             "message_strategy": outcome.message_strategy,
             "duplicate_risk": outcome.duplicate_risk,
             "duplicate_blocked": outcome.duplicate_blocked,
-            "user_data_dir": outcome.user_data_dir,
-            "profile_dir_lock_files": list(outcome.profile_dir_lock_files),
             "matching_profile_process_count": outcome.matching_profile_process_count,
             "browser_profile_busy": outcome.browser_profile_busy,
             "browser_start_reason": getattr(outcome, "browser_start_reason", None),
@@ -1330,6 +1391,37 @@ def build_connect_1688_keyboard(auth_link: str | None) -> InlineKeyboardMarkup |
     )
 
 
+def format_negotiation_mode_result(
+    resolution: object,
+    *,
+    saved: bool = False,
+    task_id: int | None = None,
+) -> str:
+    mode = str(getattr(resolution, "mode", "manual") or "manual")
+    scope = f"для заявки #{task_id}" if task_id is not None else "для новых переговоров"
+    lines = [f"Текущий режим {scope}: {mode}."]
+    if saved:
+        if mode in {"assisted", "autopilot"}:
+            lines.append(
+                "Предпочтение сохранено. Автоматическая отправка пока не включена: "
+                "до готовности классификатора все сообщения требуют подтверждения."
+            )
+        else:
+            lines.append("Предпочтение сохранено. Каждое сообщение поставщику требует подтверждения.")
+    lines.extend(
+        [
+            "",
+            "Manual — каждое сообщение отправляется только после подтверждения.",
+            "Assisted — сохранён для будущих низкорисковых ответов; сейчас подтверждение обязательно.",
+            "Autopilot — сохранён для будущих переговоров в заданных лимитах; сейчас подтверждение обязательно.",
+            "",
+            "Выбрать режим: /negotiation_mode manual, /negotiation_mode assisted или /negotiation_mode autopilot.",
+            "Для одной заявки: /negotiation_mode <номер> <режим>.",
+        ]
+    )
+    return "\n".join(lines)
+
+
 def format_user_1688_status(session: User1688SessionView) -> str:
     status = str(session.auth_status or "not_connected")
     status_text = USER_1688_AUTH_STATUS_LABELS_RU.get(status, status)
@@ -1570,6 +1662,14 @@ def format_buyer_new_request_result(
         return (
             f"Заявка #{task_id} создана, но я не смог открыть Chrome для 1688.\n"
             "Сообщение поставщику не отправлено."
+        )
+
+    if getattr(outcome, "last_error", None) == "approval_required":
+        return (
+            f"Заявка #{task_id} создана.\n"
+            "Черновик первого сообщения сохранён, но ничего не было отправлено.\n\n"
+            f"Черновик на китайском:\n{getattr(outcome, 'sent_message_zh', None) or ''}\n\n"
+            f"Проверьте текст и подтвердите отправку: /send_1688_initial {task_id}"
         )
 
     if not _buyer_defaults_allowed_for_new_request(outcome):
@@ -1988,6 +2088,14 @@ def format_negotiation_first_message_result(outcome: NegotiationFirstMessageOutc
             "Result: browser_start_failed\n"
             "Browser could not start. No message was sent."
             f"{technical_line}"
+        )
+
+    if outcome.last_error == "approval_required":
+        return (
+            f"Task ID: {outcome.task_id}\n"
+            "Status: approval_required\n\n"
+            f"Chinese draft:\n{outcome.sent_message_zh or ''}\n\n"
+            f"No browser was opened. No message was sent. Use /send_1688_initial {outcome.task_id} to approve."
         )
 
     if outcome.status == "sent":

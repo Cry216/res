@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from urllib.parse import urlparse
 
 from app.browser.controller_1688 import Controller1688
-from app.browser.hello_1688 import send_1688_message_with_uc
 from app.core.config import settings
 from app.db.models import SupplierConversationMessage
 from app.services.local_owner_log_service import local_owner_log_service
@@ -385,6 +384,13 @@ class SupplierNegotiationService:
         request_text: str,
         planned_message: str | None = None,
     ) -> PreparedSupplierMessageResult:
+        return PreparedSupplierMessageResult(
+            supplier_url=supplier_url,
+            request_text=request_text,
+            generated_reply=planned_message or build_supplier_chinese_message(request_text),
+            blocked_reason="explicit_approval_required",
+            next_step="Direct legacy sending is disabled. Use the task draft and approval flow.",
+        )
         normalized_url = normalize_1688_url(supplier_url)
         if not normalized_url:
             return PreparedSupplierMessageResult(
@@ -455,13 +461,7 @@ class SupplierNegotiationService:
                 next_step="Отправка заблокирована safe_action_guard.",
             )
 
-        browser_result = await self._browser.send_message(
-            telegram_user_id=telegram_id,
-            supplier_url=normalized_url,
-            message_text=generated,
-            allow_send=True,
-            dry_run=False,
-        )
+        raise RuntimeError("legacy_supplier_send_disabled")
         if not browser_result.success:
             manual_required = getattr(browser_result, "status", None) == "manual_required"
             return PreparedSupplierMessageResult(
@@ -507,6 +507,13 @@ class SupplierNegotiationService:
         request_text: str,
         planned_message: str,
     ) -> PreparedSupplierMessageResult:
+        return PreparedSupplierMessageResult(
+            supplier_url=supplier_url,
+            request_text=request_text,
+            generated_reply=planned_message or build_supplier_chinese_message(request_text),
+            blocked_reason="explicit_approval_required",
+            next_step="Direct legacy sending is disabled. Use the task draft and approval flow.",
+        )
         normalized_url = normalize_1688_url(supplier_url)
         logger.info("[NEGOTIATE_1688_FIRST_CONTACT] AUTO_SEND_1688_MESSAGES=%s", settings.auto_send_1688_messages)
         logger.info(
@@ -598,12 +605,7 @@ class SupplierNegotiationService:
                 next_step="Отправка заблокирована safe_action_guard.",
             )
 
-        browser_result = await send_1688_message_with_uc(
-            url=normalized_url,
-            user_id=telegram_id,
-            message_text=generated,
-            allow_unverified_chat_send=allow_unverified_chat_send,
-        )
+        raise RuntimeError("legacy_first_contact_send_disabled")
         if browser_result.success and not getattr(browser_result, "message_sent", False):
             logger.info("[NEGOTIATE_1688_FIRST_CONTACT] failure_reason=chat_opened")
             return PreparedSupplierMessageResult(
@@ -690,6 +692,7 @@ class SupplierNegotiationService:
         return result
 
     async def approve_pending_send(self, *, telegram_id: int, username: str | None) -> SendApprovalResult:
+        return SendApprovalResult(False, "Нужен новый черновик и подтверждение через безопасный поток заявки.")
         state = self._state.get_state(telegram_id)
         if not state.pending_reply:
             return SendApprovalResult(False, "Нет готового ответа для отправки.")
@@ -706,13 +709,7 @@ class SupplierNegotiationService:
         if not guard.allowed:
             return SendApprovalResult(False, f"Не отправлено: {guard.reason}")
 
-        send_result = await self._browser.send_message(
-            telegram_user_id=telegram_id,
-            supplier_url=state.pending_supplier_url,
-            message_text=state.pending_reply,
-            allow_send=True,
-            dry_run=False,
-        )
+        raise RuntimeError("legacy_supplier_approval_send_disabled")
         if not send_result.success:
             return SendApprovalResult(False, f"Не удалось отправить в 1688: {send_result.error}")
 
@@ -739,6 +736,11 @@ class SupplierNegotiationService:
         username: str | None,
         result: SupplierChatResult,
     ) -> SupplierChatResult:
+        result.sent = False
+        result.approval_required = True
+        result.send_blocked_reason = "explicit_approval_required"
+        result.next_step = "Автоотправка отключена до внедрения безопасной политики."
+        return result
         state = self._state.get_state(telegram_id)
         supplier_key = result.supplier_id or result.supplier_url or "browser"
 
@@ -760,13 +762,7 @@ class SupplierNegotiationService:
             result.next_step = "Проверьте ответ и отправьте вручную."
             return result
 
-        send_result = await self._browser.send_message(
-            telegram_user_id=telegram_id,
-            supplier_url=result.supplier_url,
-            message_text=result.generated_reply,
-            allow_send=True,
-            dry_run=False,
-        )
+        raise RuntimeError("legacy_supplier_auto_send_disabled")
         if not send_result.success:
             result.send_blocked_reason = send_result.error
             result.next_step = "Проверьте ответ и отправьте вручную."

@@ -15,9 +15,9 @@ from app.bot.hello_1688 import router as hello_1688_router
 from app.bot.label_sorter import router as label_sorter_router
 from app.bot.negotiation_1688 import router as negotiation_1688_router
 from app.bot.supplier_chat import router as supplier_chat_router
-from app.browser.browser_session import browser_profile_root
 from app.core.config import settings, validate_bot_token
 from app.core.logging import configure_logging
+from app.db.session import init_db
 from app.services.watch_1688_reply_service import watch_1688_reply_service
 from src.handlers.negotiator import router as negotiator_router
 
@@ -54,7 +54,6 @@ def _log_instance_configuration() -> None:
     taskiq_queue_name = getenv("TASKIQ_QUEUE_NAME", "supplier-negotiations").strip() or "supplier-negotiations"
     logger.info("bot_instance_name=%s", settings.bot_instance_name)
     logger.info("database_url=%s", _sanitize_url_for_logging(settings.database_url))
-    logger.info("supplier_1688_profile_root=%s", browser_profile_root())
     logger.info("local_owner_log_db_path=%s", settings.local_owner_log_db_path)
     logger.info("exports_dir=%s", settings.exports_dir)
     logger.info("public_1688_auth_base_url=%s", public_auth_base_url or "<missing>")
@@ -71,12 +70,7 @@ async def main() -> None:
     configure_logging()
     bot_token = validate_bot_token(settings.bot_token)
     _log_instance_configuration()
-    try:
-        from app.db.session import init_db
-
-        await init_db()
-    except Exception:
-        pass
+    await init_db()
 
     bot = Bot(token=bot_token)
     me = await bot.get_me()

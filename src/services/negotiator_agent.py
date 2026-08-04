@@ -61,6 +61,19 @@ class SupplierNegotiatorAgent:
         resume_existing: bool = False,
         negotiation_prompt: str | None = None,
     ) -> NegotiationResult:
+        return NegotiationResult(
+            telegram_id=telegram_id,
+            product_url=product_url,
+            status="PENDING_HUMAN_REVIEW",
+            summary="Automatic supplier messaging is disabled until this legacy worker is migrated to the task approval flow.",
+            dialogue=[
+                DialogueMessage(
+                    direction="system",
+                    text="explicit_approval_required",
+                )
+            ],
+            error="explicit_approval_required",
+        )
         effective_criteria = _coerce_criteria(criteria) if criteria is not None else self._criteria
         dialogue: list[DialogueMessage] = []
         seen_texts: set[str] = set()
@@ -87,7 +100,7 @@ class SupplierNegotiatorAgent:
                     pending_supplier_reply = dialogue[-1].text
 
             if not dialogue:
-                await chat.send_message(FIRST_GREETING_ZH)
+                raise RuntimeError("legacy_autonomous_send_disabled")
                 seen_texts.add(FIRST_GREETING_ZH)
                 dialogue.append(DialogueMessage(direction="agent", text=FIRST_GREETING_ZH))
 
@@ -136,7 +149,7 @@ class SupplierNegotiatorAgent:
                         criteria=effective_criteria,
                     ):
                         stall_message = _soft_stall_message(evaluation)
-                        await chat.send_message(stall_message)
+                        raise RuntimeError("legacy_autonomous_send_disabled")
                         seen_texts.add(stall_message)
                         dialogue.append(
                             DialogueMessage(direction="agent", text=stall_message)
@@ -156,7 +169,7 @@ class SupplierNegotiatorAgent:
                             negotiation_prompt=negotiation_prompt,
                         )
 
-                await chat.send_message(next_question)
+                raise RuntimeError("legacy_autonomous_send_disabled")
                 seen_texts.add(next_question)
                 dialogue.append(DialogueMessage(direction="agent", text=next_question))
 

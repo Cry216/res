@@ -275,10 +275,9 @@ class Watch1688ReplyService:
             if not profile_lock.acquired:
                 skipped_count += 1
                 logger.info(
-                    "watch_1688_reply_check_skipped_locked task_id=%s telegram_user_id=%s profile_key=%s",
+                    "watch_1688_reply_check_skipped_locked task_id=%s telegram_user_id=%s",
                     task_id,
                     telegram_user_id,
-                    profile_lock.profile_key,
                 )
                 chrome_lease.release()
                 continue
@@ -615,71 +614,11 @@ class Watch1688ReplyService:
                 "needs_approval",
             )
 
-        try:
-            decision = self._auto_safety_service.evaluate_suggested_reply(
-                suggested_reply,
-                supplier_reply_text=outcome.original_text,
-                previous_outgoing_message=_latest_outgoing_message_for_auto(watch=watch, outcome=outcome),
-                supplier_messages=_supplier_messages_for_auto(watch=watch, outcome=outcome),
-                allow_ambiguous_followup=self.auto_send_ambiguous_followup,
-            )
-        except Exception as exc:
-            return (
-                format_watch_1688_needs_approval_notification(
-                    outcome,
-                    message=suggested_reply,
-                    reason=sanitize_error(exc) or "safety gate failed",
-                ),
-                "needs_approval",
-            )
-        if not bool(getattr(decision, "safe", False)):
-            return (
-                format_watch_1688_needs_approval_notification(
-                    outcome,
-                    message=suggested_reply,
-                    reason=_clean_text(getattr(decision, "reason", None)) or "safety gate blocked auto-send",
-                ),
-                "needs_approval",
-            )
-
-        try:
-            send_outcome = await self._send_reply_service.send_latest_pending_reply(
-                task_id=outcome.task_id,
-                telegram_user_id=telegram_user_id,
-                close_browser_after_send=self.close_browser_after_check,
-                is_auto_send=True,
-                from_watch_auto_path=True,
-            )
-        except Exception as exc:
-            return (
-                format_watch_1688_needs_approval_notification(
-                    outcome,
-                    message=suggested_reply,
-                    reason=sanitize_error(exc) or "send_failed",
-                ),
-                "needs_approval",
-            )
-        if send_outcome.sent is True and send_outcome.final_result == "sent":
-            message = (
-                _clean_text(send_outcome.message)
-                or _clean_text(send_outcome.outgoing_message_text)
-                or _clean_text(send_outcome.pending_reply_text)
-                or suggested_reply
-            )
-            return (
-                format_watch_1688_auto_sent_notification(
-                    outcome,
-                    message=message,
-                    reason=_clean_text(getattr(decision, "reason", None)),
-                ),
-                "auto_sent",
-            )
-
         return (
             format_watch_1688_needs_approval_notification(
                 outcome,
-                message=_clean_text(send_outcome.pending_reply_text) or suggested_reply,
-                reason=_auto_send_failed_reason(send_outcome),
+                message=suggested_reply,
+                reason="automatic sending is disabled until the safety classifier is implemented",
             ),
             "needs_approval",
         )

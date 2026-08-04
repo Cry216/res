@@ -5,7 +5,6 @@ import json
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -24,137 +23,39 @@ def _default_visible_automation_off(monkeypatch) -> None:
     monkeypatch.setattr(hello_module, "_browser_process_records", lambda: ())
 
 
-def test_run_hello_1688_wrapper_success(tmp_path: Path) -> None:
+def test_run_hello_1688_wrapper_fails_closed_without_browser_work(monkeypatch) -> None:
+    async def exploding_to_thread(*args, **kwargs):
+        raise AssertionError("deprecated wrapper must not start browser work")
+
     async def run() -> None:
-        fake_chat = MagicMock()
-        fake_chat.id = 456
-        mock_result = Hello1688Result(success=True, message_sent=True)
-        profile_path = tmp_path / "client_123"
-
-        with patch(
-            "app.browser.hello_1688.get_latest_supplier_chat",
-            AsyncMock(return_value=fake_chat),
-        ), patch(
-            "app.browser.hello_1688.update_supplier_chat_status",
-            AsyncMock(),
-        ) as mock_update_status, patch(
-            "app.browser.hello_1688._browser_profile_dir",
-            return_value=profile_path,
-        ), patch(
-            "app.browser.hello_1688.asyncio.to_thread",
-            AsyncMock(return_value=mock_result),
-        ) as mock_to_thread:
-            result = await run_hello_1688("https://detail.1688.com/offer/123.html", 123)
-
-        assert result.success is True
-        assert result.message_sent is True
-        mock_to_thread.assert_awaited_once_with(
-            hello_module._sync_run_hello_1688,
-            "https://detail.1688.com/offer/123.html",
-            str(profile_path),
-            hello_module.HELLO_MESSAGE,
-        )
-        mock_update_status.assert_awaited_once_with(chat_id=456, status="IN_PROGRESS")
-
-    asyncio.run(run())
-
-
-def test_run_hello_1688_wrapper_captcha(tmp_path: Path) -> None:
-    async def run() -> None:
-        fake_chat = MagicMock()
-        fake_chat.id = 456
-        mock_result = Hello1688Result(
-            success=False,
-            needs_auth=True,
-            error="captcha_or_login_detected",
-        )
-
-        with patch(
-            "app.browser.hello_1688.get_latest_supplier_chat",
-            AsyncMock(return_value=fake_chat),
-        ), patch(
-            "app.browser.hello_1688.update_supplier_chat_status",
-            AsyncMock(),
-        ) as mock_update_status, patch(
-            "app.browser.hello_1688._browser_profile_dir",
-            return_value=tmp_path / "client_123",
-        ), patch(
-            "app.browser.hello_1688.asyncio.to_thread",
-            AsyncMock(return_value=mock_result),
-        ):
-            result = await run_hello_1688("https://detail.1688.com/offer/123.html", 123)
+        monkeypatch.setattr(hello_module.asyncio, "to_thread", exploding_to_thread)
+        result = await run_hello_1688("https://detail.1688.com/offer/123.html", 123)
 
         assert result.success is False
-        assert result.needs_auth is True
-        mock_update_status.assert_awaited_once_with(chat_id=456, status="AUTH_REQUIRED")
+        assert result.message_sent is False
+        assert result.error == "explicit_approval_required"
+        assert result.final_result == "explicit_approval_required"
 
     asyncio.run(run())
 
 
-def test_run_hello_1688_wrapper_failure(tmp_path: Path) -> None:
-    async def run() -> None:
-        fake_chat = MagicMock()
-        fake_chat.id = 456
-        mock_result = Hello1688Result(success=False, error="chat_button_not_found")
-
-        with patch(
-            "app.browser.hello_1688.get_latest_supplier_chat",
-            AsyncMock(return_value=fake_chat),
-        ), patch(
-            "app.browser.hello_1688.update_supplier_chat_status",
-            AsyncMock(),
-        ) as mock_update_status, patch(
-            "app.browser.hello_1688._browser_profile_dir",
-            return_value=tmp_path / "client_123",
-        ), patch(
-            "app.browser.hello_1688.asyncio.to_thread",
-            AsyncMock(return_value=mock_result),
-        ):
-            result = await run_hello_1688("https://detail.1688.com/offer/123.html", 123)
-
-        assert result.success is False
-        assert result.error == "chat_button_not_found"
-        mock_update_status.assert_awaited_once_with(
-            chat_id=456,
-            status="FAILED",
-            error_message="chat_button_not_found",
-        )
-
-    asyncio.run(run())
-
-
-def test_legacy_hello_1688_notifies_profile_busy(monkeypatch) -> None:
+def test_registered_hello_1688_handler_fails_closed_without_sender(monkeypatch) -> None:
     import app.bot.hello_1688 as hello_bot_module
 
-    class FakeBot:
+    class FakeMessage:
         def __init__(self) -> None:
-            self.messages: list[tuple[int, str]] = []
+            self.answers: list[str] = []
 
-        async def send_message(self, chat_id: int, text: str) -> None:
-            self.messages.append((chat_id, text))
+        async def answer(self, text: str) -> None:
+            self.answers.append(text)
 
     async def run() -> None:
-        async def fake_run_hello_1688(*, url: str, user_id: int) -> Hello1688Result:
-            return Hello1688Result(success=False, error="browser_profile_busy", browser_profile_busy=True)
+        message = FakeMessage()
+        await hello_bot_module.hello_1688_handler(message)
 
-        bot = FakeBot()
-        monkeypatch.setattr(hello_bot_module, "run_hello_1688", fake_run_hello_1688)
-
-        await hello_bot_module._run_and_notify(
-            bot=bot,
-            chat_tg_id=555,
-            telegram_user_id=42,
-            url="https://detail.1688.com/offer/123.html",
-            chat_id=99,
-        )
-
-        assert bot.messages == [
-            (
-                555,
-                "Your 1688 browser profile is already open. Close the existing Chrome window for this bot profile, "
-                "then try again. No message was sent.",
-            )
-        ]
+        assert len(message.answers) == 1
+        assert "/new" in message.answers[0]
+        assert "прямая отправка" in message.answers[0]
 
     asyncio.run(run())
 

@@ -20,7 +20,6 @@ from urllib.parse import parse_qs, urljoin, urlparse
 
 from app.core import config as settings
 from app.core.config import ROOT_DIR
-from app.db.repositories import get_latest_supplier_chat, update_supplier_chat_status
 from app.services.browser_profile_lock import acquire_1688_browser_profile_lock
 
 try:
@@ -606,36 +605,13 @@ class FirstContactAutomationTimeout(Exception):
 
 
 async def run_hello_1688(url: str, user_id: int) -> Hello1688Result:
-    chat_id = None
-    try:
-        chat = await get_latest_supplier_chat(telegram_id=user_id)
-        if chat:
-            chat_id = chat.id
-
-        result = await send_1688_message_with_uc(url=url, user_id=user_id, message_text=HELLO_MESSAGE)
-
-        if chat_id:
-            if result.needs_auth:
-                await update_supplier_chat_status(chat_id=chat_id, status="AUTH_REQUIRED")
-            elif result.success:
-                await update_supplier_chat_status(chat_id=chat_id, status="IN_PROGRESS")
-            elif result.error:
-                await update_supplier_chat_status(
-                    chat_id=chat_id,
-                    status="FAILED",
-                    error_message=result.error,
-                )
-
-        return result
-    except Exception as exc:
-        logger.exception("run_hello_1688 raised exception")
-        if chat_id:
-            await update_supplier_chat_status(
-                chat_id=chat_id,
-                status="FAILED",
-                error_message=str(exc)[:500],
-            )
-        return Hello1688Result(success=False, error=str(exc)[:200])
+    del url, user_id
+    return Hello1688Result(
+        success=False,
+        message_sent=False,
+        error="explicit_approval_required",
+        final_result="explicit_approval_required",
+    )
 
 
 async def send_1688_message_with_uc(
@@ -1420,6 +1396,8 @@ def _sync_run_hello_1688(
 
     def finish(result: str, **kwargs: Any) -> Hello1688Result:
         _save_1688_send_audit(driver, final_result=result, visible_debug=visible_debug)
+        kwargs.update(_send_audit_result_fields(driver))
+        kwargs.setdefault("final_result", result)
         return _visible_1688_result(
             result,
             visible_debug=visible_debug,

@@ -25,6 +25,9 @@ class ProductMessageIdentity:
     offer_id: str | None
 
 
+SUPPORTED_1688_PRODUCT_HOSTS = frozenset({"detail.1688.com"})
+
+
 @dataclass(frozen=True, slots=True)
 class SupplierMessagePlan:
     send_allowed: bool
@@ -201,6 +204,34 @@ def extract_1688_offer_id(raw_url: str | None) -> str | None:
             return values[0]
 
     return None
+
+
+def parse_strict_1688_product_identity(raw_url: str | None) -> ProductMessageIdentity | None:
+    """Parse the canonical product target used by the irreversible send boundary."""
+
+    if not raw_url or raw_url != raw_url.strip():
+        return None
+    try:
+        parsed = urlparse(raw_url)
+        port = parsed.port
+    except (TypeError, ValueError):
+        return None
+    if parsed.scheme.casefold() != "https":
+        return None
+    if (parsed.hostname or "").casefold() not in SUPPORTED_1688_PRODUCT_HOSTS:
+        return None
+    if parsed.username is not None or parsed.password is not None or port is not None:
+        return None
+    if parsed.params or parsed.query or parsed.fragment:
+        return None
+    match = re.fullmatch(r"/offer/([0-9]+)\.html", parsed.path)
+    if match is None:
+        return None
+    offer_id = match.group(1)
+    canonical_url = f"https://detail.1688.com/offer/{offer_id}.html"
+    if raw_url != canonical_url:
+        return None
+    return ProductMessageIdentity(normalized_url=canonical_url, offer_id=offer_id)
 
 
 def _clean_instruction(instruction: str) -> str:

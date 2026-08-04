@@ -168,12 +168,16 @@ class FakeFirstContactSender:
             manual_required_reason=None,
         )
 
+
+async def _fake_saved_pending_draft(**kwargs: Any) -> dict[str, Any]:
+    return {"draft_revision": 1}
+
     async def send_message_for_url(self, **kwargs: Any) -> SimpleNamespace:
         self.generic_calls.append(kwargs)
         raise AssertionError("first contact must use UC first-contact sender")
 
 
-def test_first_message_service_sends_exactly_one_planned_message(monkeypatch) -> None:
+def test_first_message_service_creates_one_approval_required_draft(monkeypatch) -> None:
     first_message_module = pytest.importorskip("app.services.negotiation_1688_first_message_service")
     models = pytest.importorskip("app.db.models")
     NegotiationFirstMessageService = first_message_module.NegotiationFirstMessageService
@@ -182,6 +186,7 @@ def test_first_message_service_sends_exactly_one_planned_message(monkeypatch) ->
     async def run() -> None:
         created: list[dict[str, Any]] = []
         updates: list[dict[str, Any]] = []
+        pending_drafts: list[dict[str, Any]] = []
 
         async def fake_find_duplicate(**kwargs: Any):
             return None
@@ -193,10 +198,15 @@ def test_first_message_service_sends_exactly_one_planned_message(monkeypatch) ->
         async def fake_update_task(**kwargs: Any):
             updates.append(kwargs)
 
+        async def fake_save_pending(**kwargs: Any):
+            pending_drafts.append(kwargs)
+            return {"draft_revision": 1}
+
         sender = FakeSender()
         monkeypatch.setattr(first_message_module, "find_sent_negotiation_task_for_product", fake_find_duplicate)
         monkeypatch.setattr(first_message_module, "create_negotiation_task", fake_create_task)
         monkeypatch.setattr(first_message_module, "update_negotiation_task", fake_update_task)
+        monkeypatch.setattr(first_message_module, "save_pending_1688_reply_suggestion", fake_save_pending)
 
         outcome = await NegotiationFirstMessageService(sender=sender).send_first_message(
             telegram_id=42,
@@ -205,20 +215,22 @@ def test_first_message_service_sends_exactly_one_planned_message(monkeypatch) ->
             instruction="спроси цену за 100 штук, фото, упаковку",
         )
 
-        assert outcome.status == NegotiationTaskStatus.SENT.value
+        assert outcome.status == NegotiationTaskStatus.NEEDS_REVIEW.value
+        assert outcome.last_error == "approval_required"
         assert outcome.message_strategy == "single_message"
-        assert len(sender.calls) == 1
-        planned_message = sender.calls[0]["planned_message"]
+        assert sender.calls == []
+        assert len(pending_drafts) == 1
+        planned_message = pending_drafts[0]["suggested_reply_text"]
         assert planned_message == outcome.sent_message_zh
         assert "100" in planned_message
         assert "\n1." not in planned_message
         assert created[0]["product_url"] == "https://detail.1688.com/offer/123.html"
-        assert updates[0]["status"] == NegotiationTaskStatus.RUNNING
+        assert updates[-1]["status"] == NegotiationTaskStatus.NEEDS_REVIEW
 
     asyncio.run(run())
 
 
-def test_first_message_service_uses_first_contact_sender_when_available(monkeypatch) -> None:
+def test_first_message_service_does_not_use_legacy_first_contact_sender(monkeypatch) -> None:
     first_message_module = pytest.importorskip("app.services.negotiation_1688_first_message_service")
     models = pytest.importorskip("app.db.models")
     NegotiationFirstMessageService = first_message_module.NegotiationFirstMessageService
@@ -234,10 +246,14 @@ def test_first_message_service_uses_first_contact_sender_when_available(monkeypa
         async def fake_update_task(**kwargs: Any):
             return None
 
+        async def fake_save_pending(**kwargs: Any):
+            return {"draft_revision": 1}
+
         sender = FakeFirstContactSender()
         monkeypatch.setattr(first_message_module, "find_sent_negotiation_task_for_product", fake_find_duplicate)
         monkeypatch.setattr(first_message_module, "create_negotiation_task", fake_create_task)
         monkeypatch.setattr(first_message_module, "update_negotiation_task", fake_update_task)
+        monkeypatch.setattr(first_message_module, "save_pending_1688_reply_suggestion", fake_save_pending)
 
         outcome = await NegotiationFirstMessageService(sender=sender).send_first_message(
             telegram_id=42,
@@ -246,15 +262,15 @@ def test_first_message_service_uses_first_contact_sender_when_available(monkeypa
             instruction="ask discount for 30 pcs and shipping",
         )
 
-        assert outcome.status == NegotiationTaskStatus.SENT.value
-        assert len(sender.first_contact_calls) == 1
+        assert outcome.status == NegotiationTaskStatus.NEEDS_REVIEW.value
+        assert outcome.last_error == "approval_required"
+        assert sender.first_contact_calls == []
         assert sender.generic_calls == []
-        assert sender.first_contact_calls[0]["planned_message"] == outcome.sent_message_zh
 
     asyncio.run(run())
 
 
-def test_first_message_service_saves_chat_opened_without_marking_sent(monkeypatch) -> None:
+def test_first_message_service_does_not_open_chat_before_approval(monkeypatch) -> None:
     first_message_module = pytest.importorskip("app.services.negotiation_1688_first_message_service")
     models = pytest.importorskip("app.db.models")
     NegotiationFirstMessageService = first_message_module.NegotiationFirstMessageService
@@ -286,9 +302,13 @@ def test_first_message_service_saves_chat_opened_without_marking_sent(monkeypatc
         async def fake_update_task(**kwargs: Any):
             updates.append(kwargs)
 
+        async def fake_save_pending(**kwargs: Any):
+            return {"draft_revision": 1}
+
         monkeypatch.setattr(first_message_module, "find_sent_negotiation_task_for_product", fake_find_duplicate)
         monkeypatch.setattr(first_message_module, "create_negotiation_task", fake_create_task)
         monkeypatch.setattr(first_message_module, "update_negotiation_task", fake_update_task)
+        monkeypatch.setattr(first_message_module, "save_pending_1688_reply_suggestion", fake_save_pending)
 
         outcome = await NegotiationFirstMessageService(sender=ChatOpenedSender()).send_first_message(
             telegram_id=42,
@@ -298,15 +318,15 @@ def test_first_message_service_saves_chat_opened_without_marking_sent(monkeypatc
         )
 
         assert outcome.status == NegotiationTaskStatus.NEEDS_REVIEW.value
-        assert outcome.last_error == "chat_opened"
-        assert outcome.supplier_chat_url == "https://air.1688.com/chat"
+        assert outcome.last_error == "approval_required"
+        assert outcome.supplier_chat_url is None
         assert updates[-1]["status"] == NegotiationTaskStatus.NEEDS_REVIEW
-        assert updates[-1]["last_error"] == "chat_opened"
+        assert updates[-1]["last_error"] == "approval_required"
 
     asyncio.run(run())
 
 
-def test_first_message_service_keeps_login_required_as_last_error(monkeypatch) -> None:
+def test_first_message_service_does_not_reach_login_before_approval(monkeypatch) -> None:
     first_message_module = pytest.importorskip("app.services.negotiation_1688_first_message_service")
     models = pytest.importorskip("app.db.models")
     NegotiationFirstMessageService = first_message_module.NegotiationFirstMessageService
@@ -345,6 +365,11 @@ def test_first_message_service_keeps_login_required_as_last_error(monkeypatch) -
         monkeypatch.setattr(first_message_module, "find_sent_negotiation_task_for_product", fake_find_duplicate)
         monkeypatch.setattr(first_message_module, "create_negotiation_task", fake_create_task)
         monkeypatch.setattr(first_message_module, "update_negotiation_task", fake_update_task)
+        monkeypatch.setattr(
+            first_message_module,
+            "save_pending_1688_reply_suggestion",
+            _fake_saved_pending_draft,
+        )
 
         outcome = await NegotiationFirstMessageService(sender=LoginRequiredSender()).send_first_message(
             telegram_id=42,
@@ -354,9 +379,8 @@ def test_first_message_service_keeps_login_required_as_last_error(monkeypatch) -
         )
 
         assert outcome.status == NegotiationTaskStatus.NEEDS_REVIEW.value
-        assert outcome.last_error == "login_required"
-        assert updates[-1]["last_error"] == "login_required"
-        assert updates[-1]["supplier_chat_url"] == "https://login.1688.com/"
+        assert outcome.last_error == "approval_required"
+        assert updates[-1]["last_error"] == "approval_required"
 
     asyncio.run(run())
 
@@ -409,7 +433,7 @@ def test_first_message_service_duplicate_does_not_create_task_or_open_sender(mon
     asyncio.run(run())
 
 
-def test_first_message_service_force_duplicate_creates_new_task_and_sends(monkeypatch) -> None:
+def test_first_message_service_force_duplicate_creates_new_approval_draft(monkeypatch) -> None:
     first_message_module = pytest.importorskip("app.services.negotiation_1688_first_message_service")
     models = pytest.importorskip("app.db.models")
     NegotiationFirstMessageService = first_message_module.NegotiationFirstMessageService
@@ -436,6 +460,11 @@ def test_first_message_service_force_duplicate_creates_new_task_and_sends(monkey
         monkeypatch.setattr(first_message_module, "find_sent_negotiation_task_for_product", fake_find_duplicate)
         monkeypatch.setattr(first_message_module, "create_negotiation_task", fake_create_task)
         monkeypatch.setattr(first_message_module, "update_negotiation_task", fake_update_task)
+        monkeypatch.setattr(
+            first_message_module,
+            "save_pending_1688_reply_suggestion",
+            _fake_saved_pending_draft,
+        )
 
         outcome = await NegotiationFirstMessageService(sender=sender).send_first_message(
             telegram_id=42,
@@ -446,11 +475,12 @@ def test_first_message_service_force_duplicate_creates_new_task_and_sends(monkey
         )
 
         assert outcome.task_id == 323
-        assert outcome.status == NegotiationTaskStatus.SENT.value
+        assert outcome.status == NegotiationTaskStatus.NEEDS_REVIEW.value
+        assert outcome.last_error == "approval_required"
         assert outcome.duplicate_blocked is False
         assert outcome.duplicate_risk is True
         assert created
-        assert len(sender.calls) == 1
+        assert sender.calls == []
 
     asyncio.run(run())
 

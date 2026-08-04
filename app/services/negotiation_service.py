@@ -221,6 +221,16 @@ class NegotiationService:
             logger.warning("negotiation_task_missing task_id=%s", task_id)
             return
 
+        await self._finish(
+            task,
+            status=NegotiationTaskStatus.NEEDS_REVIEW,
+            reason="explicit_approval_required",
+            notify=notify,
+            action="1688_negotiation_direct_send_fenced",
+            safe_guard_result="explicit_approval_required",
+        )
+        return
+
         await self._audit(task, action="1688_negotiation_started", safe_guard_result="not_applicable")
 
         try:

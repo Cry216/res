@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import secrets
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -39,6 +41,11 @@ from app.db.session import AsyncSessionLocal
 from app.domain.models import ProductCandidate
 from app.domain.negotiation_memory import NegotiationMemory, merge_negotiation_memory, parse_negotiation_memory
 from app.schemas.product import CandidateProduct
+from app.services.negotiation_send_policy import (
+    AutonomyModeResolution,
+    normalize_autonomy_mode,
+    resolve_effective_autonomy_mode,
+)
 from app.services.security.sanitizer import metadata_to_json
 
 logger = logging.getLogger(__name__)
@@ -63,6 +70,34 @@ class Watch1688LimitReachedError(RuntimeError):
         self.decision = decision
 
 
+@dataclass(frozen=True, slots=True)
+class Pending1688SendApproval:
+    task_id: int
+    telegram_user_id: int
+    draft_revision: int
+    draft_hash: str
+    approval_token: str
+    expires_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class Pending1688SendClaim:
+    task_id: int
+    telegram_user_id: int
+    draft_revision: int
+    draft_hash: str
+    claim_token: str
+
+
+@dataclass(frozen=True, slots=True)
+class Pending1688ReconciliationItem:
+    task_id: int
+    telegram_user_id: int
+    draft_revision: int
+    claim_status: str
+    claimed_at: datetime | None
+
+
 async def get_or_create_user(
     telegram_id: int,
     username: str | None,
@@ -75,6 +110,76 @@ async def get_or_create_user(
             return user
 
     return await _get_or_create_user(session, telegram_id, username)
+
+
+async def get_effective_negotiation_autonomy_mode(
+    *,
+    telegram_user_id: int,
+    task_id: int | None = None,
+    session: AsyncSession | None = None,
+) -> AutonomyModeResolution | None:
+    if session is None:
+        async with AsyncSessionLocal() as local_session:
+            return await _get_effective_negotiation_autonomy_mode(
+                local_session,
+                telegram_user_id=telegram_user_id,
+                task_id=task_id,
+            )
+    return await _get_effective_negotiation_autonomy_mode(
+        session,
+        telegram_user_id=telegram_user_id,
+        task_id=task_id,
+    )
+
+
+async def set_user_negotiation_autonomy_mode(
+    *,
+    telegram_user_id: int,
+    mode: object,
+    username: str | None = None,
+    session: AsyncSession | None = None,
+) -> AutonomyModeResolution:
+    if session is None:
+        async with AsyncSessionLocal() as local_session:
+            resolution = await _set_user_negotiation_autonomy_mode(
+                local_session,
+                telegram_user_id=telegram_user_id,
+                mode=mode,
+                username=username,
+            )
+            await local_session.commit()
+            return resolution
+    return await _set_user_negotiation_autonomy_mode(
+        session,
+        telegram_user_id=telegram_user_id,
+        mode=mode,
+        username=username,
+    )
+
+
+async def set_task_negotiation_autonomy_mode_override(
+    *,
+    task_id: int,
+    telegram_user_id: int,
+    mode: object | None,
+    session: AsyncSession | None = None,
+) -> AutonomyModeResolution | None:
+    if session is None:
+        async with AsyncSessionLocal() as local_session:
+            resolution = await _set_task_negotiation_autonomy_mode_override(
+                local_session,
+                task_id=task_id,
+                telegram_user_id=telegram_user_id,
+                mode=mode,
+            )
+            await local_session.commit()
+            return resolution
+    return await _set_task_negotiation_autonomy_mode_override(
+        session,
+        task_id=task_id,
+        telegram_user_id=telegram_user_id,
+        mode=mode,
+    )
 
 
 def resolve_user_1688_profile_dir(telegram_user_id: int) -> str:
@@ -600,6 +705,60 @@ async def _get_or_create_user(session: AsyncSession, telegram_id: int, username:
     session.add(user)
     await session.flush()
     return user
+
+
+async def _get_effective_negotiation_autonomy_mode(
+    session: AsyncSession,
+    *,
+    telegram_user_id: int,
+    task_id: int | None,
+) -> AutonomyModeResolution | None:
+    task = None
+    if task_id is not None:
+        task = await session.get(NegotiationTask, task_id)
+        if task is None or int(task.telegram_user_id or 0) != int(telegram_user_id):
+            return None
+    result = await session.execute(select(User).where(User.telegram_id == telegram_user_id).limit(1))
+    user = result.scalar_one_or_none()
+    return resolve_effective_autonomy_mode(
+        user_default_mode=getattr(user, "negotiation_autonomy_mode", None),
+        task_override_mode=getattr(task, "autonomy_mode_override", None),
+    )
+
+
+async def _set_user_negotiation_autonomy_mode(
+    session: AsyncSession,
+    *,
+    telegram_user_id: int,
+    mode: object,
+    username: str | None,
+) -> AutonomyModeResolution:
+    user = await _get_or_create_user(session, telegram_user_id, username)
+    user.negotiation_autonomy_mode = normalize_autonomy_mode(mode)
+    await session.flush()
+    return resolve_effective_autonomy_mode(
+        user_default_mode=user.negotiation_autonomy_mode,
+        task_override_mode=None,
+    )
+
+
+async def _set_task_negotiation_autonomy_mode_override(
+    session: AsyncSession,
+    *,
+    task_id: int,
+    telegram_user_id: int,
+    mode: object | None,
+) -> AutonomyModeResolution | None:
+    task = await session.get(NegotiationTask, task_id)
+    if task is None or int(task.telegram_user_id or 0) != int(telegram_user_id):
+        return None
+    task.autonomy_mode_override = normalize_autonomy_mode(mode) if mode is not None else None
+    await session.flush()
+    return await _get_effective_negotiation_autonomy_mode(
+        session,
+        telegram_user_id=telegram_user_id,
+        task_id=task_id,
+    )
 
 
 async def _get_user_1688_session(session: AsyncSession, telegram_user_id: int) -> User1688Session | None:
@@ -1326,6 +1485,8 @@ async def save_pending_1688_reply_suggestion(
     supplier_message_hash: str | None,
     supplier_reply_text: str | None = None,
     supplier_messages: list[dict[str, Any]] | None = None,
+    draft_kind: str = "reply",
+    target_url: str | None = None,
     created_at: datetime | None = None,
     session: AsyncSession | None = None,
 ) -> dict[str, Any] | None:
@@ -1339,6 +1500,8 @@ async def save_pending_1688_reply_suggestion(
                 supplier_message_hash=supplier_message_hash,
                 supplier_reply_text=supplier_reply_text,
                 supplier_messages=supplier_messages,
+                draft_kind=draft_kind,
+                target_url=target_url,
                 created_at=created_at,
             )
             await local_session.commit()
@@ -1352,6 +1515,8 @@ async def save_pending_1688_reply_suggestion(
         supplier_message_hash=supplier_message_hash,
         supplier_reply_text=supplier_reply_text,
         supplier_messages=supplier_messages,
+        draft_kind=draft_kind,
+        target_url=target_url,
         created_at=created_at,
     )
 
@@ -1365,6 +1530,8 @@ async def _save_pending_1688_reply_suggestion(
     supplier_message_hash: str | None,
     supplier_reply_text: str | None,
     supplier_messages: list[dict[str, Any]] | None,
+    draft_kind: str,
+    target_url: str | None,
     created_at: datetime | None,
 ) -> dict[str, Any] | None:
     task = await session.get(NegotiationTask, task_id)
@@ -1380,11 +1547,28 @@ async def _save_pending_1688_reply_suggestion(
     if existing.get("sent") is True and existing_hash and existing_hash == new_hash:
         return existing
 
-    same_unsent_context = bool(existing) and existing.get("sent") is not True and existing_hash and existing_hash == new_hash
+    suggested_reply_text = str(suggested_reply_text or "")
+    normalized_kind = str(draft_kind or "reply").strip() or "reply"
+    normalized_target_url = str(target_url or "").strip() or None
+    existing_revision = _positive_int(getattr(task, "pending_draft_revision", None)) or _positive_int(existing.get("draft_revision"))
+    same_unsent_context = (
+        bool(existing)
+        and existing.get("sent") is not True
+        and existing_hash == new_hash
+        and str(existing.get("suggested_reply_text") or "") == suggested_reply_text
+        and str(existing.get("draft_kind") or "reply").strip() == normalized_kind
+        and (str(existing.get("target_url") or "").strip() or None) == normalized_target_url
+    )
+    draft_revision = existing_revision if same_unsent_context and existing_revision else existing_revision + 1
+    draft_hash = _pending_draft_hash(task_id=task.task_id, revision=draft_revision, text=suggested_reply_text)
     payload_created_at = existing.get("created_at") if same_unsent_context else now.isoformat()
     payload = {
         "task_id": task.task_id,
-        "suggested_reply_text": str(suggested_reply_text or "").strip(),
+        "suggested_reply_text": suggested_reply_text,
+        "draft_revision": draft_revision,
+        "draft_hash": draft_hash,
+        "draft_kind": normalized_kind,
+        "target_url": normalized_target_url,
         "supplier_message_hash": supplier_message_hash,
         "context_hash": supplier_message_hash,
         "supplier_reply_text": str(supplier_reply_text or "").strip() or None,
@@ -1394,12 +1578,19 @@ async def _save_pending_1688_reply_suggestion(
         "updated_at": now.isoformat(),
     }
     task.pending_suggested_reply_json = payload
+    task.pending_draft_revision = draft_revision
+    task.pending_draft_hash = draft_hash
+    task.pending_draft_sent_at = None
+    if not same_unsent_context:
+        task.pending_approval_token_hash = None
+        task.pending_approval_revision = None
+        task.pending_approval_expires_at = None
+        task.pending_approval_consumed_at = None
+        task.pending_send_claim_token = None
+        task.pending_send_claimed_at = None
+        task.pending_send_claim_status = None
     await session.flush()
-    logger.info(
-        "[NEGOTIATION_TASK] saved_pending_1688_reply task_id=%s supplier_message_hash=%s",
-        task.task_id,
-        supplier_message_hash,
-    )
+    logger.info("[NEGOTIATION_TASK] saved_pending_1688_reply task_id=%s", task.task_id)
     return payload
 
 
@@ -1439,12 +1630,330 @@ async def _get_pending_1688_reply_suggestion(
     return task, pending or None
 
 
+async def issue_pending_1688_send_approval(
+    *,
+    task_id: int,
+    telegram_user_id: int,
+    expires_in_seconds: int = 600,
+    session: AsyncSession | None = None,
+) -> Pending1688SendApproval | None:
+    if session is None:
+        async with AsyncSessionLocal() as local_session:
+            approval = await _issue_pending_1688_send_approval(
+                local_session,
+                task_id=task_id,
+                telegram_user_id=telegram_user_id,
+                expires_in_seconds=expires_in_seconds,
+            )
+            await local_session.commit()
+            return approval
+    return await _issue_pending_1688_send_approval(
+        session,
+        task_id=task_id,
+        telegram_user_id=telegram_user_id,
+        expires_in_seconds=expires_in_seconds,
+    )
+
+
+async def _issue_pending_1688_send_approval(
+    session: AsyncSession,
+    *,
+    task_id: int,
+    telegram_user_id: int,
+    expires_in_seconds: int,
+) -> Pending1688SendApproval | None:
+    task = await session.get(NegotiationTask, task_id)
+    pending = _coerce_json_object(getattr(task, "pending_suggested_reply_json", None)) if task else {}
+    if (
+        task is None
+        or int(task.telegram_user_id or 0) != int(telegram_user_id)
+        or not pending
+        or pending.get("sent") is True
+        or getattr(task, "pending_draft_sent_at", None) is not None
+        or getattr(task, "pending_send_claim_token", None)
+    ):
+        return None
+    draft_revision = _positive_int(getattr(task, "pending_draft_revision", None))
+    draft_hash = str(getattr(task, "pending_draft_hash", None) or "").strip()
+    exact_draft_text = str(pending.get("suggested_reply_text") or "")
+    exact_draft_hash = _pending_draft_hash(
+        task_id=task_id,
+        revision=draft_revision,
+        text=exact_draft_text,
+    )
+    if (
+        not draft_revision
+        or not draft_hash
+        or draft_hash != str(pending.get("draft_hash") or "").strip()
+        or draft_hash != exact_draft_hash
+    ):
+        return None
+
+    now = datetime.now(timezone.utc)
+    expires_at = now + timedelta(seconds=max(1, min(int(expires_in_seconds), 3600)))
+    token = secrets.token_urlsafe(24)
+    token_hash = _token_hash(token)
+    result = await session.execute(
+        update(NegotiationTask)
+        .where(
+            NegotiationTask.task_id == task_id,
+            NegotiationTask.telegram_user_id == telegram_user_id,
+            NegotiationTask.pending_draft_revision == draft_revision,
+            NegotiationTask.pending_draft_hash == draft_hash,
+            NegotiationTask.pending_draft_sent_at.is_(None),
+            NegotiationTask.pending_send_claim_token.is_(None),
+        )
+        .values(
+            pending_approval_token_hash=token_hash,
+            pending_approval_revision=draft_revision,
+            pending_approval_expires_at=expires_at,
+            pending_approval_consumed_at=None,
+        )
+    )
+    if int(result.rowcount or 0) != 1:
+        return None
+    await session.flush()
+    return Pending1688SendApproval(
+        task_id=task_id,
+        telegram_user_id=telegram_user_id,
+        draft_revision=draft_revision,
+        draft_hash=draft_hash,
+        approval_token=token,
+        expires_at=expires_at,
+    )
+
+
+async def claim_approved_pending_1688_send(
+    *,
+    task_id: int,
+    telegram_user_id: int,
+    draft_revision: int,
+    draft_hash: str,
+    approval_token: str,
+    session: AsyncSession | None = None,
+) -> Pending1688SendClaim | None:
+    if session is None:
+        async with AsyncSessionLocal() as local_session:
+            claim = await _claim_approved_pending_1688_send(
+                local_session,
+                task_id=task_id,
+                telegram_user_id=telegram_user_id,
+                draft_revision=draft_revision,
+                draft_hash=draft_hash,
+                approval_token=approval_token,
+            )
+            await local_session.commit()
+            return claim
+    return await _claim_approved_pending_1688_send(
+        session,
+        task_id=task_id,
+        telegram_user_id=telegram_user_id,
+        draft_revision=draft_revision,
+        draft_hash=draft_hash,
+        approval_token=approval_token,
+    )
+
+
+async def _claim_approved_pending_1688_send(
+    session: AsyncSession,
+    *,
+    task_id: int,
+    telegram_user_id: int,
+    draft_revision: int,
+    draft_hash: str,
+    approval_token: str,
+) -> Pending1688SendClaim | None:
+    now = datetime.now(timezone.utc)
+    claim_token = secrets.token_urlsafe(24)
+    result = await session.execute(
+        update(NegotiationTask)
+        .where(
+            NegotiationTask.task_id == task_id,
+            NegotiationTask.telegram_user_id == telegram_user_id,
+            NegotiationTask.pending_draft_revision == int(draft_revision),
+            NegotiationTask.pending_draft_hash == str(draft_hash or "").strip(),
+            NegotiationTask.pending_draft_sent_at.is_(None),
+            NegotiationTask.pending_approval_token_hash == _token_hash(approval_token),
+            NegotiationTask.pending_approval_revision == int(draft_revision),
+            NegotiationTask.pending_approval_expires_at.is_not(None),
+            NegotiationTask.pending_approval_expires_at >= now,
+            NegotiationTask.pending_approval_consumed_at.is_(None),
+            NegotiationTask.pending_send_claim_token.is_(None),
+        )
+        .values(
+            pending_send_claim_token=claim_token,
+            pending_send_claimed_at=now,
+            pending_send_claim_status="claimed",
+        )
+    )
+    if int(result.rowcount or 0) != 1:
+        return None
+    await session.flush()
+    return Pending1688SendClaim(
+        task_id=task_id,
+        telegram_user_id=telegram_user_id,
+        draft_revision=int(draft_revision),
+        draft_hash=str(draft_hash or "").strip(),
+        claim_token=claim_token,
+    )
+
+
+async def mark_pending_1688_send_reconciliation_required(
+    *,
+    task_id: int,
+    telegram_user_id: int,
+    claim_token: str,
+    session: AsyncSession | None = None,
+) -> bool:
+    if session is None:
+        async with AsyncSessionLocal() as local_session:
+            marked = await _mark_pending_1688_send_reconciliation_required(
+                local_session,
+                task_id=task_id,
+                telegram_user_id=telegram_user_id,
+                claim_token=claim_token,
+            )
+            await local_session.commit()
+            return marked
+    return await _mark_pending_1688_send_reconciliation_required(
+        session,
+        task_id=task_id,
+        telegram_user_id=telegram_user_id,
+        claim_token=claim_token,
+    )
+
+
+async def release_pending_1688_send_claim(
+    *,
+    task_id: int,
+    telegram_user_id: int,
+    claim_token: str,
+    session: AsyncSession | None = None,
+) -> bool:
+    if session is None:
+        async with AsyncSessionLocal() as local_session:
+            released = await _release_pending_1688_send_claim(
+                local_session,
+                task_id=task_id,
+                telegram_user_id=telegram_user_id,
+                claim_token=claim_token,
+            )
+            await local_session.commit()
+            return released
+    return await _release_pending_1688_send_claim(
+        session,
+        task_id=task_id,
+        telegram_user_id=telegram_user_id,
+        claim_token=claim_token,
+    )
+
+
+async def _release_pending_1688_send_claim(
+    session: AsyncSession,
+    *,
+    task_id: int,
+    telegram_user_id: int,
+    claim_token: str,
+) -> bool:
+    result = await session.execute(
+        update(NegotiationTask)
+        .where(
+            NegotiationTask.task_id == task_id,
+            NegotiationTask.telegram_user_id == telegram_user_id,
+            NegotiationTask.pending_send_claim_token == claim_token,
+            NegotiationTask.pending_send_claim_status == "claimed",
+            NegotiationTask.pending_draft_sent_at.is_(None),
+        )
+        .values(
+            pending_send_claim_token=None,
+            pending_send_claimed_at=None,
+            pending_send_claim_status="retryable",
+        )
+    )
+    await session.flush()
+    return bool(result.rowcount)
+
+
+async def list_unresolved_pending_1688_send_claims(
+    *,
+    telegram_user_id: int | None = None,
+    limit: int = 100,
+    session: AsyncSession | None = None,
+) -> list[Pending1688ReconciliationItem]:
+    if session is None:
+        async with AsyncSessionLocal() as local_session:
+            return await _list_unresolved_pending_1688_send_claims(
+                local_session,
+                telegram_user_id=telegram_user_id,
+                limit=limit,
+            )
+    return await _list_unresolved_pending_1688_send_claims(
+        session,
+        telegram_user_id=telegram_user_id,
+        limit=limit,
+    )
+
+
+async def _list_unresolved_pending_1688_send_claims(
+    session: AsyncSession,
+    *,
+    telegram_user_id: int | None,
+    limit: int,
+) -> list[Pending1688ReconciliationItem]:
+    statement = (
+        select(NegotiationTask)
+        .where(
+            NegotiationTask.pending_draft_sent_at.is_(None),
+            NegotiationTask.pending_send_claim_token.is_not(None),
+            NegotiationTask.pending_send_claim_status.in_(("claimed", "reconciliation_required")),
+        )
+        .order_by(NegotiationTask.pending_send_claimed_at.asc(), NegotiationTask.task_id.asc())
+        .limit(max(1, min(int(limit), 500)))
+    )
+    if telegram_user_id is not None:
+        statement = statement.where(NegotiationTask.telegram_user_id == int(telegram_user_id))
+    tasks = (await session.execute(statement)).scalars().all()
+    return [
+        Pending1688ReconciliationItem(
+            task_id=int(task.task_id),
+            telegram_user_id=int(task.telegram_user_id),
+            draft_revision=int(task.pending_draft_revision or 0),
+            claim_status=str(task.pending_send_claim_status or "claimed"),
+            claimed_at=task.pending_send_claimed_at,
+        )
+        for task in tasks
+    ]
+
+
+async def _mark_pending_1688_send_reconciliation_required(
+    session: AsyncSession,
+    *,
+    task_id: int,
+    telegram_user_id: int,
+    claim_token: str,
+) -> bool:
+    result = await session.execute(
+        update(NegotiationTask)
+        .where(
+            NegotiationTask.task_id == task_id,
+            NegotiationTask.telegram_user_id == telegram_user_id,
+            NegotiationTask.pending_send_claim_token == claim_token,
+            NegotiationTask.pending_draft_sent_at.is_(None),
+        )
+        .values(pending_send_claim_status="reconciliation_required")
+    )
+    await session.flush()
+    return bool(result.rowcount)
+
+
 async def mark_pending_1688_reply_sent(
     *,
     task_id: int,
     telegram_user_id: int,
     outgoing_message_hash: str,
     outgoing_message_text: str,
+    claim_token: str,
+    supplier_chat_url: str | None = None,
     sent_at: datetime | None = None,
     session: AsyncSession | None = None,
 ) -> dict[str, Any] | None:
@@ -1456,6 +1965,8 @@ async def mark_pending_1688_reply_sent(
                 telegram_user_id=telegram_user_id,
                 outgoing_message_hash=outgoing_message_hash,
                 outgoing_message_text=outgoing_message_text,
+                claim_token=claim_token,
+                supplier_chat_url=supplier_chat_url,
                 sent_at=sent_at,
             )
             await local_session.commit()
@@ -1467,6 +1978,8 @@ async def mark_pending_1688_reply_sent(
         telegram_user_id=telegram_user_id,
         outgoing_message_hash=outgoing_message_hash,
         outgoing_message_text=outgoing_message_text,
+        claim_token=claim_token,
+        supplier_chat_url=supplier_chat_url,
         sent_at=sent_at,
     )
 
@@ -1478,6 +1991,8 @@ async def _mark_pending_1688_reply_sent(
     telegram_user_id: int,
     outgoing_message_hash: str,
     outgoing_message_text: str,
+    claim_token: str,
+    supplier_chat_url: str | None,
     sent_at: datetime | None,
 ) -> dict[str, Any] | None:
     task = await session.get(NegotiationTask, task_id)
@@ -1485,17 +2000,21 @@ async def _mark_pending_1688_reply_sent(
         return None
     if int(task.telegram_user_id or 0) != int(telegram_user_id):
         return None
+    if str(getattr(task, "pending_send_claim_token", None) or "") != str(claim_token or ""):
+        return None
 
     pending = _coerce_json_object(task.pending_suggested_reply_json)
     if not pending or pending.get("sent") is True:
         return None
-    suggested_reply_text = str(pending.get("suggested_reply_text") or "").strip()
+    suggested_reply_text = str(pending.get("suggested_reply_text") or "")
     if not suggested_reply_text:
         return None
 
     now = sent_at or datetime.now(timezone.utc)
     sent_at_text = now.isoformat()
-    normalized_outgoing_text = str(outgoing_message_text or suggested_reply_text).strip()
+    normalized_outgoing_text = str(
+        suggested_reply_text if outgoing_message_text is None else outgoing_message_text
+    )
     normalized_outgoing_hash = str(outgoing_message_hash or "").strip()
     supplier_context_hash = str(pending.get("supplier_message_hash") or pending.get("context_hash") or "").strip()
 
@@ -1510,6 +2029,15 @@ async def _mark_pending_1688_reply_sent(
         }
     )
     task.pending_suggested_reply_json = payload
+    task.pending_draft_sent_at = now
+    task.pending_approval_consumed_at = now
+    task.pending_send_claim_token = None
+    task.pending_send_claimed_at = None
+    task.pending_send_claim_status = "sent"
+    if supplier_chat_url:
+        task.supplier_chat_url = str(supplier_chat_url).strip()
+    if str(pending.get("draft_kind") or "") == "initial_contact":
+        task.status = NegotiationTaskStatus.SENT.value
     if normalized_outgoing_text:
         task.sent_message_zh = normalized_outgoing_text
 
@@ -1534,11 +2062,7 @@ async def _mark_pending_1688_reply_sent(
     task.last_check_result_json = check_context
     task.last_check_at = now
     await session.flush()
-    logger.info(
-        "[NEGOTIATION_TASK] marked_pending_1688_reply_sent task_id=%s outgoing_message_hash=%s",
-        task.task_id,
-        normalized_outgoing_hash,
-    )
+    logger.info("[NEGOTIATION_TASK] marked_pending_1688_reply_sent task_id=%s", task.task_id)
     return payload
 
 
@@ -1847,11 +2371,11 @@ async def _set_1688_auto_mode(
     if task is None or int(task.telegram_user_id or 0) != int(telegram_user_id):
         return None
 
-    task.auto_1688_enabled = bool(enabled)
+    task.auto_1688_enabled = False
     if enabled:
-        task.auto_1688_paused_reason = None
-        task.auto_1688_paused_at = None
-        task.last_negotiation_status = None
+        task.auto_1688_paused_reason = "automatic_sending_disabled"
+        task.auto_1688_paused_at = datetime.now(timezone.utc)
+        task.last_negotiation_status = "approval_required"
     await session.flush()
     logger.info(
         "[NEGOTIATION_TASK] auto_1688_mode task_id=%s telegram_user_id=%s enabled=%s",
@@ -2667,6 +3191,23 @@ def _coerce_json_object(value: Any) -> dict[str, Any]:
             return {}
         return dict(loaded) if isinstance(loaded, dict) else {}
     return {}
+
+
+def _positive_int(value: object) -> int:
+    try:
+        normalized = int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    return normalized if normalized > 0 else 0
+
+
+def _pending_draft_hash(*, task_id: int, revision: int, text: str) -> str:
+    del task_id, revision
+    return hashlib.sha256(str(text or "").encode("utf-8")).hexdigest()
+
+
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
 
 
 def _normalize_telegram_user_id(value: int) -> int:
