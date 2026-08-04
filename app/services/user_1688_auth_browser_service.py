@@ -695,6 +695,7 @@ class _AuthBrowserRuntime:
     fresh_qr_navigation_in_progress: bool = False
     fresh_qr_last_requested_at: datetime | None = None
     cold_workspace_target: _ColdWorkspaceTarget | None = None
+    workspace_recovery_reload_attempted: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1106,9 +1107,11 @@ class User1688AuthBrowserBroker:
         email_otp_action: bool = False,
         allow_cold_verification: bool = False,
     ) -> _AuthPageInspection:
-        try:
+        async def inspect_with_existing_stabilization(
+            page: Any,
+        ) -> _AuthPageInspection:
             return await _inspect_auth_context_pages(
-                primary_page,
+                page,
                 auth_flow_started=auth_flow_started,
                 qr_scanned_seen=qr_scanned_seen,
                 sleep=self._sleep,
@@ -1120,6 +1123,30 @@ class User1688AuthBrowserBroker:
                     )
                 ),
             )
+
+        try:
+            inspection = await inspect_with_existing_stabilization(primary_page)
+            if _work_1688_workspace_recovery_reload_eligible(inspection):
+                recovery_result = await self._attempt_workspace_recovery_reload(
+                    runtime,
+                    inspection,
+                    allow_cold_verification=allow_cold_verification,
+                )
+                if recovery_result == "reloaded":
+                    inspection = await inspect_with_existing_stabilization(
+                        inspection.page
+                    )
+                    if _work_1688_workspace_recovery_reload_eligible(inspection):
+                        _log_auth_event(
+                            "workspace_recovery_reload_exhausted",
+                            runtime=runtime,
+                            **_workspace_recovery_reload_log_fields(
+                                inspection,
+                                reload_attempt_count_category="one",
+                                result_category="workspace_still_incomplete",
+                            ),
+                        )
+            return inspection
         except _AuthWorkspaceStabilizationStopped as exc:
             if email_otp_action:
                 raise AuthBrowserEmailOtpError(
@@ -1130,6 +1157,128 @@ class User1688AuthBrowserBroker:
                 "auth_session_not_current",
                 status=runtime.status,
             ) from exc
+
+    async def _attempt_workspace_recovery_reload(
+        self,
+        runtime: _AuthBrowserRuntime,
+        inspection: _AuthPageInspection,
+        *,
+        allow_cold_verification: bool,
+    ) -> Literal["reloaded", "failed", "suppressed"]:
+        _log_auth_event(
+            "workspace_recovery_reload_eligible",
+            runtime=runtime,
+            **_workspace_recovery_reload_log_fields(
+                inspection,
+                reload_attempt_count_category="none",
+                result_category="eligible",
+            ),
+        )
+        if not await self._workspace_stabilization_runtime_is_current(
+            runtime,
+            allow_cold_verification=allow_cold_verification,
+        ):
+            _log_auth_event(
+                "workspace_recovery_reload_suppressed",
+                runtime=runtime,
+                **_workspace_recovery_reload_log_fields(
+                    inspection,
+                    reload_attempt_count_category="none",
+                    reason_category="runtime_not_current",
+                    result_category="suppressed",
+                ),
+            )
+            return "suppressed"
+
+        recovery_page = inspection.page
+        suppression_reason = "runtime_or_page_not_current"
+        claimed = False
+        async with self._lock:
+            primary_page = runtime.page
+            runtime_matches = (
+                self._runtimes.get(runtime.auth_session_id) is runtime
+                and primary_page is not None
+                and not runtime.stopping
+                and runtime.status not in {"connected", "failed"}
+                and (
+                    allow_cold_verification
+                    or not runtime.cold_verification_requested
+                )
+            )
+            recovery_page_owned = bool(
+                runtime_matches
+                and _auth_page_is_live(recovery_page)
+                and any(
+                    _same_playwright_surface(candidate, recovery_page)
+                    for candidate in _live_auth_context_pages(primary_page)
+                )
+            )
+            if runtime.workspace_recovery_reload_attempted:
+                suppression_reason = "reload_already_attempted"
+            elif runtime_matches and recovery_page_owned:
+                runtime.workspace_recovery_reload_attempted = True
+                claimed = True
+
+        if not claimed:
+            _log_auth_event(
+                "workspace_recovery_reload_suppressed",
+                runtime=runtime,
+                **_workspace_recovery_reload_log_fields(
+                    inspection,
+                    reload_attempt_count_category=(
+                        "one"
+                        if runtime.workspace_recovery_reload_attempted
+                        else "none"
+                    ),
+                    reason_category=suppression_reason,
+                    result_category="suppressed",
+                ),
+            )
+            return "suppressed"
+
+        _log_auth_event(
+            "workspace_recovery_reload_started",
+            runtime=runtime,
+            **_workspace_recovery_reload_log_fields(
+                inspection,
+                reload_attempt_count_category="one",
+                result_category="started",
+            ),
+        )
+        try:
+            await _reload_workspace_page_once(recovery_page)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _log_auth_event(
+                "workspace_recovery_reload_failed",
+                runtime=runtime,
+                **_workspace_recovery_reload_log_fields(
+                    inspection,
+                    reload_attempt_count_category="one",
+                    reason_category="reload_exception",
+                    result_category="failed_closed",
+                ),
+            )
+            return "failed"
+
+        if not await self._workspace_stabilization_runtime_is_current(
+            runtime,
+            allow_cold_verification=allow_cold_verification,
+        ):
+            raise _AuthWorkspaceStabilizationStopped(
+                "auth session or runtime is no longer current"
+            )
+        _log_auth_event(
+            "workspace_recovery_reload_completed",
+            runtime=runtime,
+            **_workspace_recovery_reload_log_fields(
+                inspection,
+                reload_attempt_count_category="one",
+                result_category="reload_completed",
+            ),
+        )
+        return "reloaded"
 
     async def request_email_verification_code_for_session(
         self,
@@ -4000,6 +4149,80 @@ def _work_1688_workspace_shell_is_unconfirmed(
             or detection.rendering.buyer_workspace_title_heading_marker_count > 0
         )
     )
+
+
+def _work_1688_workspace_recovery_reload_eligible(
+    inspection: _AuthPageInspection,
+) -> bool:
+    detection = inspection.detection
+    rendering = detection.rendering
+    route_rule = _work_1688_buyer_workspace_route_rule(
+        getattr(inspection.page, "url", "")
+    )
+    return bool(
+        detection.status == "workspace_verification_pending"
+        and detection.reason == "work_1688_workspace_incomplete_or_unconfirmed"
+        and route_rule.accepted
+        and not route_rule.workspace_error
+        and route_rule.rule_category == detection.workspace_path_rule_category
+        and detection.url_host_category == "work_1688"
+        and detection.url_path_category == "buyer_workspace"
+        and rendering.buyer_workspace_title_heading_marker_count > 0
+        and rendering.document_ready_state == "complete"
+        and rendering.body_present
+        and rendering.visible_content_region in {"blank", "header_only", "unknown"}
+        and rendering.visible_body_text_length_bucket in {"empty", "very_low"}
+        and rendering.authenticated_account_avatar_marker_count == 0
+        and rendering.authenticated_navigation_marker_count == 0
+        and rendering.order_dashboard_marker_count == 0
+        and not detection.positive_evidence
+        and not detection.qr_scanned
+        and not inspection.qr_expired
+        and not detection.phone_confirmation_pending
+        and not detection.security_challenge_detected
+        and not detection.email_challenge_detected
+        and not detection.challenge_evidence
+        and not rendering.login_challenge_marker_categories
+    )
+
+
+def _workspace_recovery_reload_log_fields(
+    inspection: _AuthPageInspection,
+    *,
+    reload_attempt_count_category: str,
+    result_category: str,
+    reason_category: str | None = None,
+) -> dict[str, Any]:
+    detection = inspection.detection
+    rendering = detection.rendering
+    challenge_category = (
+        "qr_expired"
+        if inspection.qr_expired
+        else "security"
+        if detection.security_challenge_detected
+        else "email"
+        if detection.email_challenge_detected
+        else "phone_confirmation"
+        if detection.phone_confirmation_pending
+        else "login"
+        if rendering.login_challenge_marker_categories
+        else "none"
+    )
+    content_completeness_category = (
+        "complete"
+        if rendering.visible_content_region == "main_content_present"
+        and rendering.visible_body_text_length_bucket == "normal"
+        else "incomplete"
+    )
+    return {
+        "route_category": detection.workspace_path_rule_category,
+        "reason_category": reason_category or detection.reason,
+        "reload_attempt_count_category": reload_attempt_count_category,
+        "document_state_category": rendering.document_ready_state,
+        "content_completeness_category": content_completeness_category,
+        "challenge_category": challenge_category,
+        "result_category": result_category,
+    }
 
 
 def _cold_work_1688_workspace_shell_is_unconfirmed(
@@ -7039,6 +7262,20 @@ async def _reload_or_navigate_login(page: Any) -> str:
     await _navigate_to_login(page, _auth_login_url())
     await _show_qr_login(page)
     return "qr_refresh_fallback_navigation"
+
+
+async def _reload_workspace_page_once(page: Any) -> None:
+    if not _auth_page_is_live(page):
+        raise RuntimeError("workspace recovery page is not active")
+    reload_page = getattr(page, "reload", None)
+    if not callable(reload_page):
+        raise RuntimeError("workspace recovery reload is unavailable")
+    await reload_page(
+        wait_until="domcontentloaded",
+        timeout=_INITIAL_LOGIN_NAVIGATION_TIMEOUT_MS,
+    )
+    if not _auth_page_is_live(page):
+        raise RuntimeError("workspace recovery page changed during reload")
 
 
 async def _capture_screenshot(page: Any) -> bytes | None:
