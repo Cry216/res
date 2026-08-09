@@ -234,9 +234,16 @@ def _sync_diagnose_1688_chat_open_with_uc(
             result = _probe_result(final_result, task_id, requested_offer_id, diagnostic_id, error_category, browser_started, False, guard)
             return result
 
-        before_challenge = _classify_challenges(driver)
+        before_challenge_evidence: list[dict[str, Any]] = []
+        before_challenge = _classify_challenges(driver, evidence=before_challenge_evidence)
         if before_challenge:
-            record("challenge_before_click", {"challenge_categories": before_challenge})
+            record(
+                "challenge_before_click",
+                {
+                    "challenge_categories": before_challenge,
+                    "challenge_evidence": before_challenge_evidence,
+                },
+            )
             final_result = "challenge_detected"
             result = _probe_result(final_result, task_id, requested_offer_id, diagnostic_id, "", browser_started, False, guard)
             return result
@@ -477,7 +484,10 @@ def _snapshot_probe_dom(driver: Any) -> dict[str, Any]:
 
     exact_buttons: list[dict[str, Any]] = []
     frame_summaries: list[dict[str, Any]] = []
-    challenge_categories: set[str] = set()
+    # Challenge classification belongs to the production browser module.  This
+    # probe only records its category output; it must not maintain a looser
+    # text-based auth detector of its own.
+    challenge_categories = set(browser._visible_1688_challenge_categories(driver))
     visited: set[tuple[int, ...]] = set()
 
     def visit(frame_path: tuple[int, ...], depth: int) -> None:
@@ -494,7 +504,6 @@ def _snapshot_probe_dom(driver: Any) -> dict[str, Any]:
             return
         if not isinstance(raw, dict):
             return
-        challenge_categories.update(_safe_categories(raw.get("challenge_categories")))
         for candidate in raw.get("exact_buttons") or []:
             if not isinstance(candidate, dict):
                 continue
@@ -650,12 +659,14 @@ def _timeline_state(driver: Any, snapshot: dict[str, Any], requested_offer_id: s
     }
 
 
-def _classify_challenges(driver: Any) -> list[str]:
-    return [
-        category
-        for category in _snapshot_probe_dom(driver).get("challenge_categories") or []
-        if category != "version_selection_popup"
-    ]
+def _classify_challenges(
+    driver: Any,
+    *,
+    evidence: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    if evidence is None:
+        return browser._visible_1688_challenge_categories(driver)
+    return browser._visible_1688_challenge_categories(driver, evidence=evidence)
 
 
 def _snapshot_challenge_categories(snapshot: dict[str, Any]) -> list[str]:
@@ -947,19 +958,12 @@ const safeOuter = (el) => {
   const role = String(el && el.getAttribute && el.getAttribute('role') || '').replace(/[^a-zA-Z\-]/g, '').slice(0, 40);
   return `<${tag}${cls ? ` class="${cls}"` : ''}${role ? ` role="${role}"` : ''}>`;
 };
-const challenges = [
-  ['login_required', /login|\u767b\u5f55/iu], ['qr_login', /qr|\u626b\u7801/iu], ['captcha', /captcha|\u9a8c\u8bc1\u7801/iu],
-  ['slider', /slider|\u6ed1\u5757/iu], ['phone_sms_confirmation', /sms|\u624b\u673a|\u77ed\u4fe1/iu],
-  ['identity_verification', /identity|\u8eab\u4efd\u9a8c\u8bc1/iu], ['account_restriction', /restriction|\u9650\u5236/iu],
-  ['anti_bot_risk_control', /risk|\u98ce\u63a7|\u5b89\u5168\u9a8c\u8bc1/iu]
-];
-const challengeCategories = new Set(); const exactButtons = []; const roots = [];
+const exactButtons = []; const roots = [];
 function scanRoot(root, context) {
   if (!root || roots.includes(root)) return; roots.push(root);
   const nodes = root.querySelectorAll ? Array.from(root.querySelectorAll('*')) : [];
-  let rootText = '';
   for (const el of nodes) {
-    const text = textOf(el); if (text) rootText += ` ${text.slice(0, 400)}`;
+    const text = textOf(el);
     if (el.shadowRoot) scanRoot(el.shadowRoot, {kind: 'open_shadow_root', shadow_depth: context.shadow_depth + 1, path: [...context.path, nodes.indexOf(el)]});
     if (text !== exactText || !visible(el)) continue;
     const target = el.closest('button,a,[role="button"],input[type="button"],input[type="submit"]') || el;
@@ -968,15 +972,13 @@ function scanRoot(root, context) {
     const hit = atPoint === target ? 'self' : (atPoint && target.contains(atPoint) ? 'descendant' : (atPoint ? 'other' : 'none'));
     exactButtons.push({element: target, exact_text: exactText, root_context: context, tag: String(target.tagName || '').toLowerCase(), class_names: String(target.getAttribute('class') || ''), role: target.getAttribute('role') || '', displayed: visible(target), enabled: !target.disabled && target.getAttribute('aria-disabled') !== 'true', connected: target.isConnected, rect: {x: Math.round(rect.left), y: Math.round(rect.top), w: Math.round(rect.width), h: Math.round(rect.height)}, hit_test_category: hit, overlay_category: hit === 'other' ? 'intercepted' : 'none', outer_html_safe: safeOuter(target)});
   }
-  for (const [category, pattern] of challenges) if (pattern.test(rootText)) challengeCategories.add(category);
 }
 scanRoot(document, {kind: 'main_document', shadow_depth: 0, path: []});
-if (exactButtons.length) challengeCategories.add('version_selection_popup');
 const frames = Array.from(document.querySelectorAll('iframe,frame')).map((frame, index) => {
   let accessibility = 'inaccessible'; let origin_category = 'unknown';
   try { const url = new URL(frame.getAttribute('src') || '', location.href); origin_category = url.origin === location.origin ? 'same_origin' : (url.hostname.endsWith('.1688.com') ? '1688' : 'other'); if (frame.contentDocument) accessibility = url.origin === location.origin ? 'same_origin' : 'cross_origin'; } catch (_) {}
   return {index, accessibility, origin_category};
 });
 const embedded_chat_category = document.querySelector("iframe[src*='im.1688.com'],iframe[src*='def_cbu_web_im'],iframe[src*='cms-fusion-components-1688']") ? 'chat_frame' : (document.querySelector("[class*='chat'],[class*='wangwang'],[class*='im-']") ? 'chat_panel' : '');
-return {exact_buttons: exactButtons, popup_present: exactButtons.length > 0, challenge_categories: Array.from(challengeCategories), frames, embedded_chat_category, document_ready_state: document.readyState || 'unknown'};
+return {exact_buttons: exactButtons, popup_present: exactButtons.length > 0, frames, embedded_chat_category, document_ready_state: document.readyState || 'unknown'};
 """

@@ -100,24 +100,111 @@ _VISIBLE_1688_CHALLENGE_PRIORITY = (
     "account_restriction", "anti_bot_risk_control", "login_required", "qr_login",
 )
 _VISIBLE_1688_CHALLENGE_TRAVERSAL_SCRIPT = r"""
-const specs = arguments[0], maxRoots = 64, maxShadowDepth = 5, maxFrameDepth = 3;
-const found = new Set(), visited = new Set(); let roots = 0;
-const visible = (el) => { if (!el || !el.getBoundingClientRect) return false;
-  const s = getComputedStyle(el), r = el.getBoundingClientRect();
-  return s.display !== 'none' && s.visibility !== 'hidden' && Number(s.opacity || '1') !== 0 && r.width > 0 && r.height > 0; };
+const specs = arguments[0], includeEvidence = Boolean(arguments[1]), maxRoots = 64, maxShadowDepth = 5, maxFrameDepth = 3;
+const found = new Set(), visited = new Set(), evidence = []; let roots = 0;
+const styleOf = (el) => (el && el.ownerDocument && el.ownerDocument.defaultView
+  ? el.ownerDocument.defaultView.getComputedStyle(el) : getComputedStyle(el));
+const parentOrHost = (el) => {
+  if (el && el.parentElement) return el.parentElement;
+  const root = el && el.getRootNode ? el.getRootNode() : null;
+  return root && root.host ? root.host : null;
+};
+const visibility = (el) => {
+  if (!el || !el.isConnected || !el.getBoundingClientRect) return {ok: false};
+  let node = el; let ancestorHidden = false;
+  while (node) {
+    let style;
+    try { style = styleOf(node); } catch (_) { return {ok: false}; }
+    const hidden = Boolean(node.hidden || node.hasAttribute('hidden'));
+    const ariaHidden = String(node.getAttribute('aria-hidden') || '').toLowerCase() === 'true';
+    const inert = Boolean(node.inert || node.hasAttribute('inert'));
+    if (hidden || ariaHidden || inert || style.display === 'none' || style.visibility === 'hidden'
+        || style.visibility === 'collapse' || Number(style.opacity || '1') <= 0.01) {
+      ancestorHidden = ancestorHidden || node !== el;
+      return {ok: false, ancestorHidden, hidden, ariaHidden, inert, display: style.display,
+        computedVisibility: style.visibility, opacity: Number(style.opacity || '1')};
+    }
+    node = parentOrHost(node);
+  }
+  const rect = el.getBoundingClientRect();
+  const view = el.ownerDocument && el.ownerDocument.defaultView ? el.ownerDocument.defaultView : window;
+  const width = Math.max(0, rect.width || 0), height = Math.max(0, rect.height || 0);
+  const intersectionWidth = Math.max(0, Math.min(rect.right, view.innerWidth || 0) - Math.max(rect.left, 0));
+  const intersectionHeight = Math.max(0, Math.min(rect.bottom, view.innerHeight || 0) - Math.max(rect.top, 0));
+  const viewportIntersection = intersectionWidth >= Math.min(8, width) && intersectionHeight >= Math.min(8, height);
+  const style = styleOf(el);
+  return {ok: width >= 8 && height >= 8 && viewportIntersection, rect, display: style.display,
+    computedVisibility: style.visibility, opacity: Number(style.opacity || '1'), hidden: false,
+    ariaHidden: false, inert: false, ancestorHidden: false, viewportIntersection};
+};
+const matches = (el, selector) => { try { return Boolean(el && el.matches && el.matches(selector)); } catch (_) { return false; } };
+const contextContainer = (el) => {
+  const selector = "form,[role='dialog'],[aria-modal='true'],[class*='login'],[id*='login'],[class*='auth'],[id*='auth'],[class*='qrcode'],[id*='qrcode'],[class*='qr-login']";
+  let node = el;
+  while (node) {
+    if (matches(node, selector)) return node;
+    node = parentOrHost(node);
+  }
+  return el;
+};
+const hasVisibleDescendant = (container, selector, minSize = 8) => {
+  const candidates = [];
+  if (matches(container, selector)) candidates.push(container);
+  try { candidates.push(...Array.from(container.querySelectorAll(selector))); } catch (_) {}
+  return candidates.some((candidate) => {
+    const state = visibility(candidate);
+    return state.ok && state.rect.width >= minSize && state.rect.height >= minSize;
+  });
+};
+const hasContext = (category, el) => {
+  const container = contextContainer(el);
+  if (category === 'login_required') {
+    return hasVisibleDescendant(container,
+      "input[type='password'],input[type='text'],input[type='tel'],input[type='email'],input[name*='login'],input[name*='phone'],button[type='submit'],input[type='submit'],[role='button'][data-testid*='login']");
+  }
+  if (category === 'qr_login') {
+    return hasVisibleDescendant(container,
+      "img,canvas,svg,[class*='qr-code'],[class*='qrcode'],[data-testid*='qr']", 24);
+  }
+  return true;
+};
+const categoryOf = (value) => {
+  const normalized = String(value || '').toLowerCase();
+  if (/qr|qrcode/.test(normalized)) return 'qr';
+  if (/login|signin|auth/.test(normalized)) return 'auth';
+  if (/captcha|baxia|nc-/.test(normalized)) return 'captcha';
+  if (/risk|security|verify|identity|sms/.test(normalized)) return 'verification';
+  return normalized ? 'other' : '';
+};
+const remember = (category, selector, el, state, shadowDepth, frameDepth) => {
+  if (found.has(category)) return;
+  found.add(category);
+  const rect = state.rect || {left: 0, top: 0, width: 0, height: 0};
+  if (includeEvidence) evidence.push({category, selector_family: selector, tag: String(el.tagName || '').toLowerCase(),
+    id_category: categoryOf(el.getAttribute && el.getAttribute('id')), class_category: categoryOf(el.getAttribute && el.getAttribute('class')),
+    rect: {x: Math.round(rect.left || 0), y: Math.round(rect.top || 0), w: Math.round(rect.width || 0), h: Math.round(rect.height || 0)},
+    computed_display: state.display || '', computed_visibility: state.computedVisibility || '', computed_opacity: state.opacity || 0,
+    hidden: Boolean(state.hidden), aria_hidden: Boolean(state.ariaHidden), inert: Boolean(state.inert),
+    ancestor_hidden: Boolean(state.ancestorHidden), viewport_intersection: Boolean(state.viewportIntersection),
+    shadow_depth: shadowDepth, frame_depth: frameDepth});
+};
 function scan(root, shadowDepth, frameDepth) {
   if (!root || visited.has(root) || roots++ >= maxRoots || shadowDepth > maxShadowDepth || frameDepth > maxFrameDepth) return;
   visited.add(root);
   for (const [category, selectors] of specs) for (const selector of selectors) {
-    try { if (Array.from(root.querySelectorAll(selector)).some(visible)) found.add(category); } catch (_) {}
+    let candidates = []; try { candidates = Array.from(root.querySelectorAll(selector)); } catch (_) {}
+    for (const candidate of candidates) {
+      const state = visibility(candidate);
+      if (state.ok && hasContext(category, candidate)) remember(category, selector, candidate, state, shadowDepth, frameDepth);
+    }
   }
   let nodes = []; try { nodes = Array.from(root.querySelectorAll('*')); } catch (_) {}
   for (const node of nodes) if (node.shadowRoot) scan(node.shadowRoot, shadowDepth + 1, frameDepth);
   for (const frame of nodes.filter((node) => /^(iframe|frame)$/i.test(node.tagName || ''))) {
-    try { if (frame.contentDocument) scan(frame.contentDocument, shadowDepth, frameDepth + 1); } catch (_) {}
+    try { if (visibility(frame).ok && frame.contentDocument) scan(frame.contentDocument, shadowDepth, frameDepth + 1); } catch (_) {}
   }
 }
-scan(document, 0, 0); return Array.from(found);
+scan(document, 0, 0); return {categories: Array.from(found), evidence: includeEvidence ? evidence : []};
 """
 _READ_ONLY_LOGIN_UI_MARKERS = (
     "\u5bc6\u7801\u767b\u5f55",  # password login
@@ -4478,43 +4565,72 @@ def _needs_auth_or_manual_check(driver: Any) -> bool:
 
 
 def _visible_1688_challenge_category(driver: Any) -> str | None:
-    """Return only a visible, contextual auth/challenge surface category.
+    """Return the highest-priority visible, contextual auth/challenge category."""
+    categories = _visible_1688_challenge_categories(driver)
+    return categories[0] if categories else None
+
+
+def _visible_1688_challenge_categories(
+    driver: Any,
+    *,
+    evidence: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    """Return visible challenge categories in production priority order.
 
     This intentionally does not inspect arbitrary body text: incidental login/QR
-    words on an authenticated product page must never suppress technical retry.
+    words and dormant auth templates on an authenticated product page must never
+    suppress technical retry.  ``evidence`` is an opt-in, category-only
+    diagnostic sink; it never captures page text, HTML, credentials, or URLs.
     """
     current_url = (_safe_driver_current_url(driver) or "").lower()
     if _looks_like_auth_url(current_url):
-        return "login_required"
+        return ["login_required"]
 
     # One read-only, bounded traversal covers the main document, reachable open
     # shadows, and browser-accessible same-origin frames.  It returns category
-    # IDs only; no text, HTML, or account data is retained.
+    # IDs and optional safe geometry/visibility evidence only.
     try:
         specs = [(category, [selector for _by, selector in locators]) for category, locators in _VISIBLE_1688_CHALLENGE_LOCATORS]
-        observed = set(driver.execute_script(_VISIBLE_1688_CHALLENGE_TRAVERSAL_SCRIPT, specs) or ())
-        for category in _VISIBLE_1688_CHALLENGE_PRIORITY:
-            if category in observed:
-                logger.info("hello_1688_visible_challenge category=%s", category)
-                return category
+        raw = driver.execute_script(_VISIBLE_1688_CHALLENGE_TRAVERSAL_SCRIPT, specs, evidence is not None)
+        if isinstance(raw, dict):
+            observed = set(raw.get("categories") or ())
+            if evidence is not None:
+                safe_evidence = raw.get("evidence") or ()
+                evidence.extend(item for item in safe_evidence if isinstance(item, dict))
+            categories = [category for category in _VISIBLE_1688_CHALLENGE_PRIORITY if category in observed]
+            if categories:
+                logger.info("hello_1688_visible_challenge category=%s", categories[0])
+            return categories
+        else:
+            # Keep compatibility with narrow test doubles and older drivers that
+            # return a category list, while production uses the structured result.
+            observed = set(raw or ())
+        categories = [category for category in _VISIBLE_1688_CHALLENGE_PRIORITY if category in observed]
+        if categories:
+            logger.info("hello_1688_visible_challenge category=%s", categories[0])
+            return categories
     except (NoSuchWindowException, WebDriverException) as exc:
         if _is_window_closed_error(exc):
             raise
     except Exception:
         pass
 
+    observed: set[str] = set()
     for category, locators in _VISIBLE_1688_CHALLENGE_LOCATORS:
         for locator in locators:
             try:
                 if any(element.is_displayed() for element in driver.find_elements(*locator)):
-                    logger.info("hello_1688_visible_challenge category=%s", category)
-                    return category
+                    observed.add(category)
+                    break
             except (NoSuchWindowException, WebDriverException) as exc:
                 if _is_window_closed_error(exc):
                     raise
             except Exception:
                 continue
-    return None
+    categories = [category for category in _VISIBLE_1688_CHALLENGE_PRIORITY if category in observed]
+    if categories:
+        logger.info("hello_1688_visible_challenge category=%s", categories[0])
+    return categories
 
 
 def _wait_for_clickable(

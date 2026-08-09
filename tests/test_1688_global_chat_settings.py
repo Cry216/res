@@ -512,7 +512,7 @@ def test_no_send_probe_reaches_strict_chat_through_shared_helper_without_compose
         lambda *_args, **_kwargs: browser.ProductOpenResult(False, driver.current_url, "main", ("main",), True, "complete", True, True, True, 1),
     )
     monkeypatch.setattr(browser, "click_supplier_help_button_fast", lambda *_args, **_kwargs: browser.HelpButtonClickResult(True, True, 1, method="seller_card"))
-    monkeypatch.setattr(probe, "_classify_challenges", lambda _driver: [])
+    monkeypatch.setattr(probe, "_classify_challenges", lambda _driver, **_kwargs: [])
     monkeypatch.setattr(
         probe,
         "_snapshot_probe_dom",
@@ -613,7 +613,7 @@ def _run_no_send_probe_with_settings_outcome(
         "click_supplier_help_button_fast",
         lambda *_args, **_kwargs: browser.HelpButtonClickResult(True, True, 1, method="seller_card"),
     )
-    monkeypatch.setattr(probe, "_classify_challenges", lambda _driver: [])
+    monkeypatch.setattr(probe, "_classify_challenges", lambda _driver, **_kwargs: [])
     monkeypatch.setattr(
         probe,
         "_snapshot_probe_dom",

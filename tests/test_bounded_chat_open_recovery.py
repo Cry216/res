@@ -316,7 +316,7 @@ class _ChallengeDriver:
         return self.url
     def find_elements(self, _by, selector):
         return [_Element(True)] if selector in self.selectors else []
-    def execute_script(self, _script, _specs):
+    def execute_script(self, _script, _specs, _include_evidence=False):
         return getattr(self, "observed", [])
 
 
@@ -590,6 +590,37 @@ def test_shadow_and_same_origin_frame_probe_categories_use_stable_priority():
     assert browser._visible_1688_challenge_category(driver) == "captcha"
 
 
+def test_challenge_category_evidence_is_opt_in_and_contains_only_safe_metadata():
+    driver = _ChallengeDriver()
+    driver.observed = {
+        "categories": ["qr_login", "captcha"],
+        "evidence": [{
+            "category": "qr_login",
+            "selector_family": ".qrcode-login",
+            "tag": "div",
+            "id_category": "",
+            "class_category": "qr",
+            "rect": {"x": 10, "y": 20, "w": 64, "h": 64},
+            "computed_display": "block",
+            "computed_visibility": "visible",
+            "computed_opacity": 1,
+            "hidden": False,
+            "aria_hidden": False,
+            "inert": False,
+            "ancestor_hidden": False,
+            "viewport_intersection": True,
+            "shadow_depth": 0,
+            "frame_depth": 0,
+        }],
+    }
+    evidence: list[dict[str, object]] = []
+
+    assert browser._visible_1688_challenge_categories(driver, evidence=evidence) == ["captcha", "qr_login"]
+    assert evidence == driver.observed["evidence"]
+    assert "text" not in repr(evidence).casefold()
+    assert "html" not in repr(evidence).casefold()
+
+
 def test_shadow_frame_probe_hidden_incidental_or_cross_origin_failure_is_safe():
     driver = _ChallengeDriver()
     driver.observed = []
@@ -743,6 +774,9 @@ class _SyntheticChromeSession:
     def classify(self) -> str | None:
         return browser._visible_1688_challenge_category(self.driver)
 
+    def classify_categories(self, evidence: list[dict[str, object]] | None = None) -> list[str]:
+        return browser._visible_1688_challenge_categories(self.driver, evidence=evidence)
+
 
 @pytest.fixture
 def synthetic_chrome_session():
@@ -852,9 +886,9 @@ def _challenge_component(category: str, *, hidden: bool = False) -> str:
     if category == "anti_bot_risk_control":
         return f'<div class="risk-control" style="{style}">risk</div>'
     if category == "login_required":
-        return f'<form action="/login" style="{style}">login</form>'
+        return f'<form action="/login" style="{style}"><input type="text" name="login"><button type="submit">continue</button></form>'
     if category == "qr_login":
-        return f'<div class="qrcode-login" style="{style}">qr</div>'
+        return f'<div class="qrcode-login" style="{style}"><canvas style="display:block;width:64px;height:64px"></canvas></div>'
     raise AssertionError(f"unknown synthetic component: {category}")
 
 
@@ -947,6 +981,50 @@ def test_synthetic_chrome_smoke_and_main_document_classifier(synthetic_chrome_se
     assert session.classify() == "slider"
     session.load("<p>登录 扫码</p>")
     assert session.classify() is None
+
+
+def test_synthetic_login_qr_visibility_context_regressions(synthetic_chrome_session):
+    session = synthetic_chrome_session
+
+    # 1-6: authenticated product-page content and dormant auth fragments must
+    # never become a manual challenge solely because they exist in the DOM.
+    session.load('<main id="product">product</main><div class="qrcode-login" style="display:none"><canvas style="width:64px;height:64px"></canvas></div>')
+    assert session.classify() is None
+    session.load('<main id="product">product</main><form action="/login" style="display:none"><input type="text" name="login"><button type="submit">continue</button></form>')
+    assert session.classify() is None
+    session.load('<main id="product">product</main><form action="/login" style="position:absolute;left:-9999px;top:-9999px;width:64px;height:64px"><input type="text" name="login"><button type="submit">continue</button></form>')
+    assert session.classify() is None
+    session.load('<main id="product">product</main><div class="qrcode-login" aria-hidden="true"><canvas style="width:64px;height:64px"></canvas></div>')
+    assert session.classify() is None
+    session.load('<main id="product">product</main><div class="qrcode-login" style="width:0;height:0"><canvas style="width:64px;height:64px"></canvas></div>')
+    assert session.classify() is None
+    session.load('<main id="product">product</main><p>login to view account orders</p>')
+    assert session.classify() is None
+
+    # 7-10: real visible auth/security surfaces remain manual requirements.
+    session.load('<div role="dialog" aria-modal="true" class="qrcode-login" style="width:160px;height:160px"><canvas style="display:block;width:96px;height:96px"></canvas></div>')
+    evidence: list[dict[str, object]] = []
+    assert session.classify_categories(evidence) == ["qr_login"]
+    assert session.classify() == "qr_login"
+    assert evidence and evidence[0]["selector_family"] == ".qrcode-login"
+    assert set(evidence[0]) == {
+        "category", "selector_family", "tag", "id_category", "class_category", "rect",
+        "computed_display", "computed_visibility", "computed_opacity", "hidden", "aria_hidden",
+        "inert", "ancestor_hidden", "viewport_intersection", "shadow_depth", "frame_depth",
+    }
+    session.load('<form action="/login" style="width:180px;height:80px"><input type="tel" name="phone"><button type="submit">continue</button></form>')
+    assert session.classify() == "login_required"
+    session.load(_challenge_component("captcha"))
+    assert session.classify() == "captcha"
+    session.load(_challenge_component("slider"))
+    assert session.classify() == "slider"
+
+    # 11-12: the corrected semantics retain bounded open-shadow and same-origin
+    # frame traversal for real challenge UI.
+    _add_nested_shadow_root(session, depth=1, body=_challenge_component("qr_login"))
+    assert session.classify() == "qr_login"
+    _add_iframe_chain(session, depth=1, body=_challenge_component("login_required"))
+    assert session.classify() == "login_required"
 
 
 def test_synthetic_open_shadow_roots_use_real_production_traversal(synthetic_chrome_session):

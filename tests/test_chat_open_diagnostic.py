@@ -176,6 +176,26 @@ def test_challenge_categories_are_allowlisted_without_raw_content(category: str)
     assert probe._safe_categories([category, "private text", "token=secret"]) == {category}
 
 
+def test_probe_uses_the_production_challenge_classifier_without_legacy_text_matching(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = _SnapshotDriver({(): {"exact_buttons": [], "frames": []}})
+    calls: list[object] = []
+
+    def classify(shared_driver: object) -> list[str]:
+        calls.append(shared_driver)
+        return ["login_required"]
+
+    monkeypatch.setattr(probe.browser, "_visible_1688_challenge_categories", classify)
+
+    assert probe._classify_challenges(driver) == ["login_required"]
+    assert probe._snapshot_probe_dom(driver)["challenge_categories"] == ["login_required"]
+    assert calls == [driver, driver]
+    source = Path(probe.__file__).read_text(encoding="utf-8")
+    assert "const challenges =" not in source
+    assert "rootText" not in source
+
+
 def test_console_network_sanitization_drops_message_bodies_headers_and_queries() -> None:
     browser_entry = {
         "level": "SEVERE",
