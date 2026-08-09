@@ -38,6 +38,10 @@ from app.services.check_1688_reply_service import (
     PLATFORM_WAIT_NOTICE_NO_DETAILS_RU,
     check_1688_reply_service,
 )
+from app.services.chat_open_diagnostic_service import (
+    ChatOpenDiagnosticOutcome,
+    chat_open_diagnostic_service,
+)
 from app.services.heavy_job_guard import chrome_heavy_job_guard
 from app.services.watch_1688_reply_service import (
     format_watch_1688_command_result,
@@ -646,6 +650,36 @@ async def send_1688_initial_handler(message: Message) -> None:
         format_send_1688_reply_result(outcome),
         disable_web_page_preview=True,
     )
+
+
+@router.message(Command("diagnose_1688_chat"))
+async def diagnose_1688_chat_handler(message: Message) -> None:
+    task_id = _parse_task_id(_command_payload(message.text))
+    if task_id is None:
+        await message.answer("Format: /diagnose_1688_chat <task_id>")
+        return
+
+    telegram_id = _telegram_id(message)
+    if not local_owner_log_service.is_admin(telegram_id):
+        await message.answer("Access denied: admin only.")
+        return
+
+    chrome_lease = await chrome_heavy_job_guard.try_acquire(
+        chrome_job_type="owner_chat_open_diagnostic",
+        task_id=task_id,
+        user_id=telegram_id,
+    )
+    if chrome_lease is None:
+        await message.answer(CHROME_HEAVY_JOB_BUSY_MESSAGE)
+        return
+    try:
+        outcome = await chat_open_diagnostic_service.diagnose(
+            task_id=task_id,
+            telegram_user_id=telegram_id,
+        )
+    finally:
+        chrome_lease.release()
+    await message.answer(_format_chat_open_diagnostic_result(outcome), disable_web_page_preview=True)
 
 
 @router.message(Command("watch"))
@@ -1596,6 +1630,28 @@ def format_auto_1688_command_result(*, task_id: int, task: object | None, enable
         )
 
     return f"Task ID: {task_id}\nStatus: auto_disabled"
+
+
+def _format_chat_open_diagnostic_result(outcome: ChatOpenDiagnosticOutcome) -> str:
+    if outcome.final_result == "task_not_found":
+        return f"Task ID: {outcome.task_id}\nResult: task_not_found"
+    if outcome.final_result == "forbidden":
+        return f"Task ID: {outcome.task_id}\nResult: forbidden"
+    no_send_flags = outcome.no_send_flags or {}
+    no_send_intact = bool(no_send_flags.get("diagnostic_mode")) and not any(
+        value for key, value in no_send_flags.items() if key != "diagnostic_mode"
+    )
+    lines = [
+        f"Task ID: {outcome.task_id}",
+        f"Result: {outcome.final_result}",
+        f"No-send guard: {'intact' if no_send_intact else 'failed'}",
+        f"Browser closed: {'yes' if outcome.browser_closed else 'no'}",
+    ]
+    if outcome.diagnostic_id:
+        lines.append(f"Diagnostics: {outcome.diagnostic_id}")
+    if outcome.error:
+        lines.append(f"Error category: {outcome.error}")
+    return "\n".join(lines)
 
 
 def format_auto_1688_status(tasks: list[object], *, watched_task_ids: set[int] | None = None) -> str:
