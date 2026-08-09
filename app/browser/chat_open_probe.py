@@ -168,6 +168,7 @@ def _sync_diagnose_1688_chat_open_with_uc(
     final_result = "diagnostic_inconclusive"
     error_category = ""
     result: ChatOpenProbeResult | None = None
+    startup_failure_records: tuple[Any, ...] = ()
 
     def record(event: str, payload: dict[str, Any]) -> None:
         manifest["timeline"].append(
@@ -186,6 +187,11 @@ def _sync_diagnose_1688_chat_open_with_uc(
         )
         if startup.failure is not None:
             failure = startup.failure
+            startup_failure_records = tuple(
+                getattr(startup, "startup_attempt_records", ())
+                or getattr(failure, "startup_attempt_records", ())
+                or ()
+            )
             error_category = _safe_failure_category(getattr(failure, "final_result", ""))
             final_result = "diagnostic_failed"
             record("browser_start_failed", {"category": error_category})
@@ -308,6 +314,9 @@ def _sync_diagnose_1688_chat_open_with_uc(
         result = _probe_result(final_result, task_id, requested_offer_id, diagnostic_id, "", browser_started, False, guard)
         return result
     except Exception as exc:
+        attached_startup_records = tuple(getattr(exc, "_uc_startup_attempt_records", ()) or ())
+        if attached_startup_records:
+            startup_failure_records = attached_startup_records
         logger.info("chat_open_probe_failed category=%s", exc.__class__.__name__)
         final_result = "diagnostic_failed"
         error_category = _safe_exception_category(exc)
@@ -332,6 +341,14 @@ def _sync_diagnose_1688_chat_open_with_uc(
             result.error_category = error_category
             result.browser_closed = browser_closed
             result.no_send_flags = guard.snapshot()
+        if startup_failure_records:
+            manifest["browser_startup_file"] = "browser_startup.json"
+            manifest["browser_startup_written"] = _write_browser_startup_artifact(
+                artifact_dir / "browser_startup.json",
+                records=startup_failure_records,
+                final_result=final_result,
+                final_mapped_error=error_category,
+            )
         _write_json(artifact_dir / "dom_metadata.json", dom_metadata)
         _write_json(artifact_dir / "manifest.json", manifest)
 
@@ -378,6 +395,35 @@ def _create_artifact_dir(task_id: int) -> tuple[Path, str]:
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+
+
+def _write_browser_startup_artifact(
+    path: Path,
+    *,
+    records: tuple[Any, ...],
+    final_result: str,
+    final_mapped_error: str,
+) -> bool:
+    try:
+        attempts = [record.to_artifact_dict() for record in records]
+        _write_json(
+            path,
+            {
+                "schema_version": 1,
+                "capture_limit_bytes_per_attempt": browser.UC_STARTUP_OUTPUT_CAPTURE_LIMIT_BYTES,
+                "startup_output_capture": "unavailable_uc_popen_not_exposed",
+                "chrome_exit_observation": "unavailable_uc_popen_not_exposed",
+                "devtools_probe": "not_attempted_no_extra_wait",
+                "post_cleanup_process_count": "unavailable_no_extra_process_scan",
+                "attempts": attempts,
+                "final_result": "diagnostic_failed" if final_result == "diagnostic_failed" else "other",
+                "final_mapped_error": _safe_failure_category(final_mapped_error),
+            },
+        )
+        return True
+    except Exception as exc:
+        logger.info("chat_open_probe_browser_startup_telemetry_write_failed category=%s", exc.__class__.__name__)
+        return False
 
 
 def _safe_screenshot(driver: Any | None, path: Path, manifest: dict[str, Any], phase: str) -> None:

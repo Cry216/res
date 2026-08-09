@@ -439,6 +439,133 @@ def test_async_probe_releases_profile_lock_without_a_send_dependency(monkeypatch
     assert lease.released is True
 
 
+def test_startup_failure_writes_privacy_safe_attempt_artifact(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    records = (
+        hello.UcStartupAttemptRecord(
+            attempt_number=1,
+            attempt_name="primary_bot_options",
+            profile_identifier="profile_a1b2c3d4e5f6",
+            constructor_result="failure",
+            exception_type="SessionNotCreatedException",
+            exception_category="SessionNotCreatedException",
+            debug_address_known=True,
+            debug_host_category="loopback",
+            debug_port_known=True,
+            debug_port=58123,
+        ),
+        hello.UcStartupAttemptRecord(
+            attempt_number=2,
+            attempt_name="smoke_style_profile_fallback",
+            profile_identifier="profile_a1b2c3d4e5f6",
+            constructor_result="failure",
+            exception_type="SessionNotCreatedException",
+            exception_category="SessionNotCreatedException",
+        ),
+    )
+    failure = hello.UcStartupFailure(
+        final_result="browser_start_failed",
+        error="browser_start_failed",
+        reason="SessionNotCreatedException",
+        startup_attempts=("primary_bot_options", "smoke_style_profile_fallback"),
+        profile_dir="C:/private/client_9988776655",
+        startup_attempt_records=records,
+    )
+    monkeypatch.setattr(probe, "ROOT_DIR", tmp_path)
+    monkeypatch.setattr(hello, "_ensure_selenium_available", lambda: None)
+    monkeypatch.setattr(
+        hello,
+        "_start_uc_driver_with_startup_retry",
+        lambda *_args, **_kwargs: hello.UcStartupResult(
+            failure=failure,
+            startup_attempt_records=records,
+        ),
+    )
+
+    result = probe._sync_diagnose_1688_chat_open_with_uc(
+        "https://detail.1688.com/offer/994710929378.html",
+        "C:/private/client_9988776655",
+        6,
+        "994710929378",
+        timeline_seconds=0,
+    )
+
+    artifact_root = next((tmp_path / "data" / "diagnostics" / "chat_open_probe").iterdir())
+    startup_payload = json.loads((artifact_root / "browser_startup.json").read_text(encoding="utf-8"))
+    manifest = json.loads((artifact_root / "manifest.json").read_text(encoding="utf-8"))
+    assert result.final_result == "diagnostic_failed"
+    assert result.browser_started is False
+    assert result.browser_closed is True
+    assert result.no_send_flags == probe.NoSendGuard().snapshot()
+    assert len(startup_payload["attempts"]) == 2
+    assert startup_payload["capture_limit_bytes_per_attempt"] == 16 * 1024
+    assert startup_payload["startup_output_capture"] == "unavailable_uc_popen_not_exposed"
+    assert startup_payload["devtools_probe"] == "not_attempted_no_extra_wait"
+    assert startup_payload["final_result"] == "diagnostic_failed"
+    assert startup_payload["final_mapped_error"] == "browser_start_failed"
+    assert manifest["browser_startup_written"] is True
+    rendered = json.dumps(startup_payload, ensure_ascii=False)
+    assert "C:/private" not in rendered
+    assert "9988776655" not in rendered
+
+
+def test_startup_telemetry_write_failure_preserves_diagnostic_result(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    record = hello.UcStartupAttemptRecord(
+        attempt_number=1,
+        attempt_name="primary_bot_options",
+        profile_identifier="profile_a1b2c3d4e5f6",
+        constructor_result="failure",
+    )
+    failure = hello.UcStartupFailure(
+        final_result="browser_start_failed",
+        error="browser_start_failed",
+        reason="browser_start_failed",
+        startup_attempts=("primary_bot_options",),
+        profile_dir="masked",
+        startup_attempt_records=(record,),
+    )
+    original_write_json = probe._write_json
+
+    def write_json(path: Path, payload: dict) -> None:
+        if path.name == "browser_startup.json":
+            raise OSError("synthetic telemetry write failure")
+        original_write_json(path, payload)
+
+    monkeypatch.setattr(probe, "ROOT_DIR", tmp_path)
+    monkeypatch.setattr(probe, "_write_json", write_json)
+    monkeypatch.setattr(hello, "_ensure_selenium_available", lambda: None)
+    monkeypatch.setattr(
+        hello,
+        "_start_uc_driver_with_startup_retry",
+        lambda *_args, **_kwargs: hello.UcStartupResult(
+            failure=failure,
+            startup_attempt_records=(record,),
+        ),
+    )
+
+    result = probe._sync_diagnose_1688_chat_open_with_uc(
+        "https://detail.1688.com/offer/994710929378.html",
+        "masked",
+        6,
+        "994710929378",
+        timeline_seconds=0,
+    )
+
+    artifact_root = next((tmp_path / "data" / "diagnostics" / "chat_open_probe").iterdir())
+    manifest = json.loads((artifact_root / "manifest.json").read_text(encoding="utf-8"))
+    assert result.final_result == "diagnostic_failed"
+    assert result.error_category == "browser_start_failed"
+    assert result.browser_closed is True
+    assert result.no_send_flags == probe.NoSendGuard().snapshot()
+    assert manifest["browser_startup_written"] is False
+    assert not (artifact_root / "browser_startup.json").exists()
+
+
 def test_diagnostic_command_rejects_non_admin_before_service(monkeypatch: pytest.MonkeyPatch) -> None:
     import app.bot.negotiation_1688 as bot
 

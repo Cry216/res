@@ -13,6 +13,7 @@ import signal
 import subprocess
 import time
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from os import getenv
 from pathlib import Path
 from typing import Any
@@ -282,6 +283,12 @@ UC_PROFILE_LOCK_FILE_NAMES = (
     "SingletonSocket",
     "lockfile",
 )
+UC_STARTUP_SINGLETON_FILE_NAMES = (
+    "SingletonLock",
+    "SingletonCookie",
+    "SingletonSocket",
+)
+UC_STARTUP_OUTPUT_CAPTURE_LIMIT_BYTES = 16 * 1024
 INPUT_LOCATE_TIMEOUT_SECONDS = INPUT_SEARCH_TIMEOUT_SECONDS
 INPUT_INSERT_TIMEOUT_SECONDS = MESSAGE_INSERT_TIMEOUT_SECONDS
 SEND_BUTTON_LOCATE_TIMEOUT_SECONDS = SEND_BUTTON_TIMEOUT_SECONDS
@@ -606,6 +613,108 @@ class HelpButtonClickResult:
 
 
 @dataclass(frozen=True, slots=True)
+class UcStartupAttemptRecord:
+    attempt_number: int = 0
+    attempt_name: str = ""
+    startup_started_at: str = ""
+    startup_elapsed_ms: int = 0
+    chrome_binary_category: str = "unknown"
+    chrome_major: int | None = None
+    driver_major: int | None = None
+    uc_version: str = "unavailable"
+    selenium_version: str = "unavailable"
+    version_main: int | None = None
+    use_subprocess: bool = False
+    display_present: bool = False
+    profile_category: str = "exact_user_profile"
+    profile_identifier: str = ""
+    debug_address_known: bool = False
+    debug_host_category: str = "unknown"
+    debug_port_known: bool = False
+    debug_port: int | None = None
+    chrome_pid_known: bool = False
+    chrome_pid: int | None = None
+    chrome_process_observation_available: bool = False
+    chrome_process_seen: bool = False
+    chrome_process_lifetime_ms: int | None = None
+    devtools_probe_attempted: bool = False
+    devtools_reachable: bool = False
+    constructor_result: str = "unknown"
+    exception_type: str = ""
+    exception_category: str = ""
+    chrome_exit_known: bool = False
+    chrome_exit_code: int | None = None
+    startup_output_available: bool = False
+    startup_output_bytes_captured: int = 0
+    startup_output_truncated: bool = False
+    startup_output_excerpt: str = ""
+    singleton_observation_available: bool = False
+    singleton_lock_seen: bool = False
+    singleton_cookie_seen: bool = False
+    singleton_socket_seen: bool = False
+    cleanup_invoked: bool = False
+    cleanup_killed_processes: int = 0
+    cleanup_singletons_removed: tuple[str, ...] = ()
+    before_cleanup_exact_profile_process_count: int | None = None
+    after_cleanup_exact_profile_process_count: int | None = None
+    singleton_lock_present_after_cleanup: bool | None = None
+    singleton_cookie_present_after_cleanup: bool | None = None
+    singleton_socket_present_after_cleanup: bool | None = None
+
+    def to_artifact_dict(self) -> dict[str, Any]:
+        """Return the explicit privacy-reviewed JSON surface for one attempt."""
+
+        return {
+            "attempt_number": self.attempt_number,
+            "attempt_name": self.attempt_name,
+            "startup_started_at": self.startup_started_at,
+            "startup_elapsed_ms": self.startup_elapsed_ms,
+            "chrome_binary_category": self.chrome_binary_category,
+            "chrome_major": self.chrome_major,
+            "driver_major": self.driver_major,
+            "uc_version": self.uc_version,
+            "selenium_version": self.selenium_version,
+            "version_main": self.version_main,
+            "use_subprocess": self.use_subprocess,
+            "display_present": self.display_present,
+            "profile_category": self.profile_category,
+            "profile_identifier": self.profile_identifier,
+            "debug_address_known": self.debug_address_known,
+            "debug_host_category": self.debug_host_category,
+            "debug_port_known": self.debug_port_known,
+            "debug_port": self.debug_port,
+            "chrome_pid_known": self.chrome_pid_known,
+            "chrome_pid": self.chrome_pid,
+            "chrome_process_observation_available": self.chrome_process_observation_available,
+            "chrome_process_seen": self.chrome_process_seen,
+            "chrome_process_lifetime_ms": self.chrome_process_lifetime_ms,
+            "devtools_probe_attempted": self.devtools_probe_attempted,
+            "devtools_reachable": self.devtools_reachable,
+            "constructor_result": self.constructor_result,
+            "exception_type": self.exception_type,
+            "exception_category": self.exception_category,
+            "chrome_exit_known": self.chrome_exit_known,
+            "chrome_exit_code": self.chrome_exit_code,
+            "startup_output_available": self.startup_output_available,
+            "startup_output_bytes_captured": self.startup_output_bytes_captured,
+            "startup_output_truncated": self.startup_output_truncated,
+            "startup_output_excerpt": self.startup_output_excerpt,
+            "singleton_observation_available": self.singleton_observation_available,
+            "singleton_lock_seen": self.singleton_lock_seen,
+            "singleton_cookie_seen": self.singleton_cookie_seen,
+            "singleton_socket_seen": self.singleton_socket_seen,
+            "cleanup_invoked": self.cleanup_invoked,
+            "cleanup_killed_processes": self.cleanup_killed_processes,
+            "cleanup_singletons_removed": list(self.cleanup_singletons_removed),
+            "before_cleanup_exact_profile_process_count": self.before_cleanup_exact_profile_process_count,
+            "after_cleanup_exact_profile_process_count": self.after_cleanup_exact_profile_process_count,
+            "singleton_lock_present_after_cleanup": self.singleton_lock_present_after_cleanup,
+            "singleton_cookie_present_after_cleanup": self.singleton_cookie_present_after_cleanup,
+            "singleton_socket_present_after_cleanup": self.singleton_socket_present_after_cleanup,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class UcStartupFailure:
     final_result: str
     error: str
@@ -623,6 +732,7 @@ class UcStartupFailure:
     cleanup_attempted: bool = False
     cleanup_killed_process_count: int = 0
     cleanup_killed_process_ids: tuple[int, ...] = ()
+    startup_attempt_records: tuple[UcStartupAttemptRecord, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -654,6 +764,7 @@ class BrowserStartupCleanupResult:
 class UcStartupResult:
     driver: Any | None = None
     failure: UcStartupFailure | None = None
+    startup_attempt_records: tuple[UcStartupAttemptRecord, ...] = ()
 
 
 class FirstContactAutomationTimeout(Exception):
@@ -2025,6 +2136,295 @@ def _uc_headless_enabled(visible_debug: bool) -> bool:
     return _env_bool("HEADLESS_1688_AUTOMATION", _env_bool("NEGOTIATOR_BROWSER_HEADLESS", False))
 
 
+def _masked_uc_profile_identifier(profile_dir: Path) -> str:
+    try:
+        normalized = _normalized_user_data_dir_for_compare(profile_dir)
+    except Exception:
+        normalized = str(profile_dir)
+    return f"profile_{hashlib.sha256(normalized.encode('utf-8', errors='replace')).hexdigest()[:12]}"
+
+
+def _uc_startup_singleton_presence(profile_dir: Path) -> tuple[bool, dict[str, bool]]:
+    presence: dict[str, bool] = {}
+    available = True
+    for name in UC_STARTUP_SINGLETON_FILE_NAMES:
+        candidate = profile_dir / name
+        try:
+            presence[name] = bool(candidate.exists() or candidate.is_symlink())
+        except Exception:
+            available = False
+            presence[name] = False
+    return available, presence
+
+
+def _uc_startup_binary_category(binary: Any) -> str:
+    name = re.split(r"[\\/]", str(binary or "").casefold())[-1]
+    if "google-chrome" in name or "google chrome" in name:
+        return "google_chrome"
+    if "chromium" in name:
+        return "chromium"
+    if "brave" in name:
+        return "brave"
+    if "msedge" in name or "edge" in name:
+        return "edge"
+    if "chrome" in name:
+        return "chrome"
+    return "unknown" if not name else "other"
+
+
+def _uc_startup_major(version_text: Any) -> int | None:
+    match = re.search(r"(?<!\d)(\d{2,3})(?:\.\d+)+", str(version_text or ""))
+    if not match:
+        return None
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
+
+
+def _uc_startup_module_version(module: Any) -> str:
+    value = str(getattr(module, "__version__", "") or "").strip()
+    return value[:64] if value else "unavailable"
+
+
+def _uc_debug_address_evidence(options: Any) -> tuple[bool, str, bool, int | None]:
+    try:
+        raw_address = str(getattr(options, "debugger_address", "") or "").strip()
+    except Exception:
+        raw_address = ""
+    if not raw_address or ":" not in raw_address:
+        return False, "unknown", False, None
+    host, raw_port = raw_address.rsplit(":", 1)
+    host = host.strip("[]").casefold()
+    if host in {"127.0.0.1", "localhost", "::1"}:
+        host_category = "loopback"
+    elif host:
+        host_category = "other"
+    else:
+        host_category = "unknown"
+    try:
+        port = int(raw_port)
+    except ValueError:
+        port = None
+    if port is None or not 1 <= port <= 65535:
+        return True, host_category, False, None
+    return True, host_category, True, port
+
+
+def _redact_uc_startup_output(value: str, *, profile_dir: Path | None = None) -> str:
+    text = str(value or "")
+    if profile_dir is not None:
+        profile_values = {
+            str(profile_dir),
+            str(profile_dir).replace("\\", "/"),
+            str(profile_dir).replace("/", "\\"),
+        }
+        for profile_value in sorted((item for item in profile_values if item), key=len, reverse=True):
+            text = re.sub(re.escape(profile_value), "<profile_redacted>", text, flags=re.IGNORECASE)
+    safe_lines: list[str] = []
+    for line in text.splitlines():
+        folded = line.casefold()
+        if "--user-data-dir" in folded and ("--remote-debugging" in folded or "chrome" in folded):
+            safe_lines.append("<browser_command_line_redacted>")
+        else:
+            safe_lines.append(line)
+    text = "\n".join(safe_lines)
+    text = re.sub(r"https?://[^\s\"'<>]+", "<url_redacted>", text, flags=re.IGNORECASE)
+    text = re.sub(
+        r"(?im)\b(authorization|proxy-authorization|cookie|set-cookie)\s*:\s*[^\r\n]+",
+        lambda match: f"{match.group(1)}: <redacted>",
+        text,
+    )
+    text = re.sub(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+", "Bearer <redacted>", text)
+    text = re.sub(
+        r"(?i)\b(token|access_token|refresh_token|auth_token|password|passwd|proxy_password|cookie)\b"
+        r"\s*[:=]\s*([^\s,;]+)",
+        lambda match: f"{match.group(1)}=<redacted>",
+        text,
+    )
+    text = re.sub(r"(?i)\bclient[_-]\d+\b", "client_<masked>", text)
+    text = re.sub(r"(?<!\d)\d{8,}(?!\d)", "<id_redacted>", text)
+    return text
+
+
+def _bounded_redacted_uc_startup_output(
+    raw_output: str | bytes | None,
+    *,
+    profile_dir: Path | None = None,
+) -> dict[str, Any]:
+    if raw_output is None:
+        return {"available": False, "bytes_captured": 0, "truncated": False, "excerpt": ""}
+    decoded = raw_output.decode("utf-8", errors="replace") if isinstance(raw_output, bytes) else str(raw_output)
+    redacted = _redact_uc_startup_output(decoded, profile_dir=profile_dir)
+    encoded = redacted.encode("utf-8", errors="replace")
+    truncated = len(encoded) > UC_STARTUP_OUTPUT_CAPTURE_LIMIT_BYTES
+    retained = encoded[-UC_STARTUP_OUTPUT_CAPTURE_LIMIT_BYTES:]
+    return {
+        "available": True,
+        "bytes_captured": len(retained),
+        "truncated": truncated,
+        "excerpt": retained.decode("utf-8", errors="ignore"),
+    }
+
+
+def _new_uc_startup_attempt_record(
+    *,
+    attempt_number: int,
+    attempt_name: str,
+    profile_dir: Path,
+    startup_kwargs: dict[str, Any],
+    environment: dict[str, Any] | None,
+) -> tuple[float, UcStartupAttemptRecord]:
+    try:
+        started_monotonic = time.monotonic()
+    except Exception:
+        started_monotonic = 0.0
+    try:
+        selenium_module = __import__("selenium")
+    except Exception:
+        selenium_module = None
+    safe_environment = environment if isinstance(environment, dict) else {}
+    version_main = startup_kwargs.get("version_main")
+    try:
+        configured_driver_major = int(version_main) if version_main is not None else None
+    except (TypeError, ValueError):
+        configured_driver_major = None
+    try:
+        record = UcStartupAttemptRecord(
+            attempt_number=int(attempt_number),
+            attempt_name=str(attempt_name)[:80],
+            startup_started_at=datetime.now(timezone.utc).isoformat(),
+            chrome_binary_category=_uc_startup_binary_category(safe_environment.get("chrome_binary")),
+            chrome_major=_uc_startup_major(safe_environment.get("chrome_version")),
+            driver_major=configured_driver_major,
+            uc_version=_uc_startup_module_version(uc),
+            selenium_version=_uc_startup_module_version(selenium_module),
+            version_main=configured_driver_major,
+            use_subprocess=startup_kwargs.get("use_subprocess") is True,
+            display_present=bool(safe_environment.get("display_set", bool(getenv("DISPLAY", "").strip()))),
+            profile_identifier=_masked_uc_profile_identifier(profile_dir),
+        )
+    except Exception:
+        record = UcStartupAttemptRecord(
+            attempt_number=int(attempt_number),
+            attempt_name=str(attempt_name)[:80],
+            startup_started_at="unavailable",
+        )
+    return started_monotonic, record
+
+
+def _uc_startup_elapsed_ms(started_monotonic: float) -> int:
+    try:
+        return max(0, int((time.monotonic() - started_monotonic) * 1000))
+    except Exception:
+        return 0
+
+
+def _complete_uc_startup_attempt_record(
+    record: UcStartupAttemptRecord,
+    *,
+    started_monotonic: float,
+    options: Any,
+    profile_dir: Path,
+    constructor_result: str,
+    exc: BaseException | None = None,
+    driver: Any | None = None,
+    singleton_before: tuple[bool, dict[str, bool]] | None = None,
+    singleton_after: tuple[bool, dict[str, bool]] | None = None,
+    cleanup_invoked: bool = False,
+    cleanup_result: BrowserStartupCleanupResult | None = None,
+    removed_lock_files: tuple[str, ...] = (),
+    constructor_elapsed_ms: int | None = None,
+) -> UcStartupAttemptRecord:
+    try:
+        elapsed_ms = (
+            max(0, int(constructor_elapsed_ms))
+            if constructor_elapsed_ms is not None
+            else max(0, int((time.monotonic() - started_monotonic) * 1000))
+        )
+        debug_known, debug_host_category, debug_port_known, debug_port = _uc_debug_address_evidence(options)
+        raw_pid = getattr(driver, "browser_pid", None) if driver is not None else None
+        try:
+            chrome_pid = int(raw_pid) if raw_pid is not None and int(raw_pid) > 0 else None
+        except (TypeError, ValueError):
+            chrome_pid = None
+        driver_major = record.driver_major
+        if driver_major is None and driver is not None:
+            try:
+                raw_driver_major = getattr(getattr(driver, "patcher", None), "version_main", None)
+                driver_major = int(raw_driver_major) if raw_driver_major is not None else None
+            except (TypeError, ValueError):
+                driver_major = None
+        before_available, before_presence = singleton_before or _uc_startup_singleton_presence(profile_dir)
+        after_available, after_presence = singleton_after or (False, {})
+        cleanup = cleanup_result or BrowserStartupCleanupResult(attempted=cleanup_invoked)
+        before_process_count = len(cleanup.matching_profile_processes) if cleanup_invoked and cleanup_result is not None else None
+        removed_singletons = tuple(
+            sorted(
+                {
+                    re.split(r"[\\/]", str(path))[-1]
+                    for path in removed_lock_files
+                    if re.split(r"[\\/]", str(path))[-1] in UC_STARTUP_SINGLETON_FILE_NAMES
+                }
+            )
+        )
+        output = _bounded_redacted_uc_startup_output(None, profile_dir=profile_dir)
+        return replace(
+            record,
+            startup_elapsed_ms=elapsed_ms,
+            driver_major=driver_major,
+            debug_address_known=debug_known,
+            debug_host_category=debug_host_category,
+            debug_port_known=debug_port_known,
+            debug_port=debug_port,
+            chrome_pid_known=chrome_pid is not None,
+            chrome_pid=chrome_pid,
+            chrome_process_observation_available=bool(chrome_pid is not None or before_process_count is not None),
+            chrome_process_seen=bool(chrome_pid is not None or (before_process_count or 0) > 0),
+            chrome_process_lifetime_ms=None,
+            constructor_result=constructor_result,
+            exception_type=exc.__class__.__name__ if exc is not None else "",
+            exception_category=_uc_startup_error_name(exc) if exc is not None else "",
+            startup_output_available=bool(output["available"]),
+            startup_output_bytes_captured=int(output["bytes_captured"]),
+            startup_output_truncated=bool(output["truncated"]),
+            startup_output_excerpt=str(output["excerpt"]),
+            singleton_observation_available=before_available,
+            singleton_lock_seen=bool(before_presence.get("SingletonLock")),
+            singleton_cookie_seen=bool(before_presence.get("SingletonCookie")),
+            singleton_socket_seen=bool(before_presence.get("SingletonSocket")),
+            cleanup_invoked=cleanup_invoked,
+            cleanup_killed_processes=len(cleanup.killed_process_ids),
+            cleanup_singletons_removed=removed_singletons,
+            before_cleanup_exact_profile_process_count=before_process_count,
+            after_cleanup_exact_profile_process_count=None,
+            singleton_lock_present_after_cleanup=bool(after_presence.get("SingletonLock")) if after_available else None,
+            singleton_cookie_present_after_cleanup=bool(after_presence.get("SingletonCookie")) if after_available else None,
+            singleton_socket_present_after_cleanup=bool(after_presence.get("SingletonSocket")) if after_available else None,
+        )
+    except Exception:
+        logger.info("1688_uc_startup_telemetry_finalize_failed category=observer_error")
+        return record
+
+
+def _attach_uc_startup_attempt_records(
+    exc: BaseException,
+    records: tuple[UcStartupAttemptRecord, ...],
+) -> None:
+    try:
+        setattr(exc, "_uc_startup_attempt_records", records)
+    except Exception:
+        pass
+
+
+def _privacy_safe_uc_startup_exception_message(exc: BaseException, profile_dir: Path) -> str:
+    try:
+        evidence = _bounded_redacted_uc_startup_output(str(exc or ""), profile_dir=profile_dir)
+        return str(evidence["excerpt"])[:1000]
+    except Exception:
+        return exc.__class__.__name__
+
+
 def _start_uc_driver_with_startup_retry(
     profile_dir: str,
     *,
@@ -2123,11 +2523,12 @@ def _start_uc_driver_with_startup_retry(
 
     attempted_names: list[str] = []
     startup_errors: dict[str, str] = {}
+    attempt_records: list[UcStartupAttemptRecord] = []
     cleanup_killed_process_ids = list(cleanup_result.killed_process_ids)
     cleanup_removed_lock_files = list(cleanup_result.removed_lock_files)
     for index, (attempt_name, options, kwargs) in enumerate(attempts, start=1):
         attempted_names.append(attempt_name)
-        _log_uc_startup_diagnostics(
+        startup_environment = _log_uc_startup_diagnostics(
             startup_context=startup_context,
             attempt_name=attempt_name,
             options=options,
@@ -2139,38 +2540,101 @@ def _start_uc_driver_with_startup_retry(
             version_main_invalid_value=version_main_invalid_value,
             visible_debug=visible_debug,
         )
+        observation_started, attempt_record = _new_uc_startup_attempt_record(
+            attempt_number=index,
+            attempt_name=attempt_name,
+            profile_dir=profile_path,
+            startup_kwargs=kwargs,
+            environment=startup_environment,
+        )
         try:
             driver = uc.Chrome(**kwargs)
+        except asyncio.CancelledError as exc:
+            constructor_elapsed_ms = _uc_startup_elapsed_ms(observation_started)
+            attempt_records.append(
+                _complete_uc_startup_attempt_record(
+                    attempt_record,
+                    started_monotonic=observation_started,
+                    options=options,
+                    profile_dir=profile_path,
+                    constructor_result="failure",
+                    exc=exc,
+                    constructor_elapsed_ms=constructor_elapsed_ms,
+                )
+            )
+            _attach_uc_startup_attempt_records(exc, tuple(attempt_records))
+            raise
         except Exception as exc:
+            constructor_elapsed_ms = _uc_startup_elapsed_ms(observation_started)
             version_mismatch = _is_browser_version_mismatch_error(exc)
             startup_error = _uc_startup_error_name(exc)
+            singleton_before = _uc_startup_singleton_presence(profile_path)
             startup_errors[attempt_name] = startup_error
             logger.warning(
                 "1688_uc_startup_failed context=%s attempt=%s error=%s message=%s",
                 startup_context,
                 attempt_name,
                 startup_error,
-                _compact_exception_message(exc),
+                _privacy_safe_uc_startup_exception_message(exc, profile_path),
             )
             _visible_1688_log(f"uc_startup_failed_attempt={attempt_name}", enabled=visible_debug)
             _visible_1688_log(f"uc_startup_failure_error={startup_error}", enabled=visible_debug)
-            attempt_cleanup = _cleanup_stale_uc_profile_processes(
-                profile_path,
-                startup_context=startup_context,
-                visible_debug=visible_debug,
-                exclude_process_ids=tuple(cleanup_killed_process_ids),
-            )
-            for process_id in attempt_cleanup.killed_process_ids:
-                if process_id not in cleanup_killed_process_ids:
-                    cleanup_killed_process_ids.append(process_id)
-            for lock_file in _remove_profile_lock_files(profile_path, profile_directory):
-                if lock_file not in cleanup_removed_lock_files:
-                    cleanup_removed_lock_files.append(lock_file)
+            attempt_cleanup: BrowserStartupCleanupResult | None = None
+            removed_attempt_lock_files: tuple[str, ...] = ()
+            try:
+                attempt_cleanup = _cleanup_stale_uc_profile_processes(
+                    profile_path,
+                    startup_context=startup_context,
+                    visible_debug=visible_debug,
+                    exclude_process_ids=tuple(cleanup_killed_process_ids),
+                )
+                for process_id in attempt_cleanup.killed_process_ids:
+                    if process_id not in cleanup_killed_process_ids:
+                        cleanup_killed_process_ids.append(process_id)
+                removed_attempt_lock_files = _remove_profile_lock_files(profile_path, profile_directory)
+                for lock_file in removed_attempt_lock_files:
+                    if lock_file not in cleanup_removed_lock_files:
+                        cleanup_removed_lock_files.append(lock_file)
+            except BaseException as cleanup_exc:
+                attempt_records.append(
+                    _complete_uc_startup_attempt_record(
+                        attempt_record,
+                        started_monotonic=observation_started,
+                        options=options,
+                        profile_dir=profile_path,
+                        constructor_result="failure",
+                        exc=exc,
+                        singleton_before=singleton_before,
+                        singleton_after=_uc_startup_singleton_presence(profile_path),
+                        cleanup_invoked=True,
+                        cleanup_result=attempt_cleanup,
+                        removed_lock_files=removed_attempt_lock_files,
+                        constructor_elapsed_ms=constructor_elapsed_ms,
+                    )
+                )
+                _attach_uc_startup_attempt_records(cleanup_exc, tuple(attempt_records))
+                raise
             cleanup_result = BrowserStartupCleanupResult(
                 attempted=True,
                 killed_process_ids=tuple(cleanup_killed_process_ids),
                 matching_profile_processes=attempt_cleanup.matching_profile_processes,
                 removed_lock_files=tuple(cleanup_removed_lock_files),
+            )
+            attempt_records.append(
+                _complete_uc_startup_attempt_record(
+                    attempt_record,
+                    started_monotonic=observation_started,
+                    options=options,
+                    profile_dir=profile_path,
+                    constructor_result="failure",
+                    exc=exc,
+                    singleton_before=singleton_before,
+                    singleton_after=_uc_startup_singleton_presence(profile_path),
+                    cleanup_invoked=True,
+                    cleanup_result=attempt_cleanup,
+                    removed_lock_files=removed_attempt_lock_files,
+                    constructor_elapsed_ms=constructor_elapsed_ms,
+                )
             )
             logger.info(
                 "browser_cleanup_removed_lock_files context=%s files=%s",
@@ -2178,6 +2642,7 @@ def _start_uc_driver_with_startup_retry(
                 json.dumps(list(cleanup_result.removed_lock_files), ensure_ascii=False),
             )
             if version_mismatch:
+                _attach_uc_startup_attempt_records(exc, tuple(attempt_records))
                 raise
             if index < len(attempts):
                 _visible_1688_log("uc_startup_retrying=true", enabled=visible_debug)
@@ -2188,6 +2653,7 @@ def _start_uc_driver_with_startup_retry(
                 profile_dir=profile_path,
                 busy_state=profile_busy,
                 cleanup_result=cleanup_result,
+                startup_attempt_records=tuple(attempt_records),
             )
             _log_uc_startup_final_diagnostics(
                 startup_attempts=failure.startup_attempts,
@@ -2203,7 +2669,17 @@ def _start_uc_driver_with_startup_retry(
             )
             _visible_1688_log("product_opened=false", enabled=visible_debug)
             _visible_1688_log("no_message_sent=true", enabled=visible_debug)
-            return UcStartupResult(failure=failure)
+            return UcStartupResult(failure=failure, startup_attempt_records=tuple(attempt_records))
+        attempt_records.append(
+            _complete_uc_startup_attempt_record(
+                attempt_record,
+                started_monotonic=observation_started,
+                options=options,
+                profile_dir=profile_path,
+                constructor_result="success",
+                driver=driver,
+            )
+        )
         fallback_started_driver = attempt_name == "smoke_style_profile_fallback"
         _log_uc_startup_final_diagnostics(
             startup_attempts=tuple(attempted_names),
@@ -2218,7 +2694,7 @@ def _start_uc_driver_with_startup_retry(
         )
         logger.info("1688_uc_startup_succeeded context=%s attempt=%s", startup_context, attempt_name)
         _visible_1688_log(f"uc_startup_succeeded_attempt={attempt_name}", enabled=visible_debug)
-        return UcStartupResult(driver=driver)
+        return UcStartupResult(driver=driver, startup_attempt_records=tuple(attempt_records))
 
     return UcStartupResult(
         failure=UcStartupFailure(
@@ -2234,7 +2710,9 @@ def _start_uc_driver_with_startup_retry(
             cleanup_attempted=cleanup_result.attempted,
             cleanup_killed_process_count=len(cleanup_result.killed_process_ids),
             cleanup_killed_process_ids=cleanup_result.killed_process_ids,
-        )
+            startup_attempt_records=tuple(attempt_records),
+        ),
+        startup_attempt_records=tuple(attempt_records),
     )
 
 
@@ -2290,7 +2768,7 @@ def _log_uc_startup_diagnostics(
     version_main_source: str,
     version_main_invalid_value: str | None,
     visible_debug: bool,
-) -> None:
+) -> dict[str, Any]:
     arguments = _chrome_options_arguments(options)
     profile_lock_files = busy_state.profile_dir_lock_files
     environment = _browser_startup_environment_diagnostics(profile_dir, options)
@@ -2384,6 +2862,7 @@ def _log_uc_startup_diagnostics(
         enabled=visible_debug,
     )
     _visible_1688_log(f"chrome_version={environment['chrome_version']}", enabled=visible_debug)
+    return environment
 
 
 def _log_uc_startup_final_diagnostics(
@@ -3082,6 +3561,7 @@ def _build_uc_startup_failure(
     profile_dir: Path,
     busy_state: BrowserProfileBusyState,
     cleanup_result: BrowserStartupCleanupResult | None = None,
+    startup_attempt_records: tuple[UcStartupAttemptRecord, ...] = (),
 ) -> UcStartupFailure:
     primary_error = startup_errors.get("primary_bot_options")
     fallback_error = startup_errors.get("smoke_style_profile_fallback")
@@ -3104,6 +3584,7 @@ def _build_uc_startup_failure(
         cleanup_attempted=cleanup.attempted,
         cleanup_killed_process_count=len(cleanup.killed_process_ids),
         cleanup_killed_process_ids=cleanup.killed_process_ids,
+        startup_attempt_records=startup_attempt_records,
     )
 
 
