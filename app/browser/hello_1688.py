@@ -84,6 +84,40 @@ CAPTCHA_OR_LOGIN_LOCATORS = (
     (By.CSS_SELECTOR, ".baxia-dialog"),
     (By.CSS_SELECTOR, ".nc-container"),
 )
+_VISIBLE_1688_CHALLENGE_LOCATORS = (
+    ("captcha", ((By.CSS_SELECTOR, "#baxia-dialog-content"), (By.CSS_SELECTOR, ".baxia-dialog"))),
+    ("slider", ((By.CSS_SELECTOR, ".nc-container"), (By.CSS_SELECTOR, ".nc_wrapper"))),
+    ("phone_sms_confirmation", ((By.CSS_SELECTOR, "[data-testid*='sms']"), (By.CSS_SELECTOR, ".sms-login"))),
+    ("qr_login", ((By.CSS_SELECTOR, ".qrcode-login"), (By.CSS_SELECTOR, "[class*='qr-login']"))),
+    ("identity_verification", ((By.CSS_SELECTOR, "[class*='identity-verify']"),)),
+    ("account_restriction", ((By.CSS_SELECTOR, "[class*='account-restriction']"),)),
+    ("anti_bot_risk_control", ((By.CSS_SELECTOR, "[class*='risk-control']"), (By.CSS_SELECTOR, "[class*='security-verify']"))),
+    ("login_required", ((By.CSS_SELECTOR, "form[action*='login']"), (By.CSS_SELECTOR, "#fm-login-id"))),
+)
+_VISIBLE_1688_CHALLENGE_PRIORITY = (
+    "captcha", "slider", "phone_sms_confirmation", "identity_verification",
+    "account_restriction", "anti_bot_risk_control", "login_required", "qr_login",
+)
+_VISIBLE_1688_CHALLENGE_TRAVERSAL_SCRIPT = r"""
+const specs = arguments[0], maxRoots = 64, maxShadowDepth = 5, maxFrameDepth = 3;
+const found = new Set(), visited = new Set(); let roots = 0;
+const visible = (el) => { if (!el || !el.getBoundingClientRect) return false;
+  const s = getComputedStyle(el), r = el.getBoundingClientRect();
+  return s.display !== 'none' && s.visibility !== 'hidden' && Number(s.opacity || '1') !== 0 && r.width > 0 && r.height > 0; };
+function scan(root, shadowDepth, frameDepth) {
+  if (!root || visited.has(root) || roots++ >= maxRoots || shadowDepth > maxShadowDepth || frameDepth > maxFrameDepth) return;
+  visited.add(root);
+  for (const [category, selectors] of specs) for (const selector of selectors) {
+    try { if (Array.from(root.querySelectorAll(selector)).some(visible)) found.add(category); } catch (_) {}
+  }
+  let nodes = []; try { nodes = Array.from(root.querySelectorAll('*')); } catch (_) {}
+  for (const node of nodes) if (node.shadowRoot) scan(node.shadowRoot, shadowDepth + 1, frameDepth);
+  for (const frame of nodes.filter((node) => /^(iframe|frame)$/i.test(node.tagName || ''))) {
+    try { if (frame.contentDocument) scan(frame.contentDocument, shadowDepth, frameDepth + 1); } catch (_) {}
+  }
+}
+scan(document, 0, 0); return Array.from(found);
+"""
 _READ_ONLY_LOGIN_UI_MARKERS = (
     "\u5bc6\u7801\u767b\u5f55",  # password login
     "\u77ed\u4fe1\u767b\u5f55",  # SMS login
@@ -641,7 +675,7 @@ async def send_1688_message_with_uc(
         args = (url, profile_path, message_text)
         if allow_unverified_chat_send is not None:
             args += (allow_unverified_chat_send,)
-        worker = asyncio.create_task(asyncio.to_thread(_sync_run_hello_1688, *args))
+        worker = asyncio.create_task(asyncio.to_thread(_sync_run_hello_1688_with_bounded_recovery, *args))
         return await _await_first_contact_browser_worker(worker)
     finally:
         lease.release()
@@ -666,6 +700,109 @@ async def _await_first_contact_browser_worker(
     if cancelled:
         raise asyncio.CancelledError
     return result
+
+
+_PRE_SEND_CHAT_OPEN_RECOVERY_RESULTS = frozenset(
+    {
+        "chat_open_failed",
+        "chat_button_not_found",
+        "help_button_not_found",
+        "web_version_popup_button_not_found",
+        "wrong_help_click",
+        "window_closed",
+        "product_not_usable",
+        "browser_session_died_before_product_open",
+    }
+)
+
+
+def _sync_run_hello_1688_with_bounded_recovery(
+    url: str,
+    profile_dir: str,
+    message_text: str = HELLO_MESSAGE,
+    allow_unverified_chat_send: bool | None = None,
+) -> Hello1688Result:
+    """Run at most two first-contact attempts under the caller's one profile lease.
+
+    The retry boundary is deliberately before text insertion.  It never retries a
+    login/manual state or an outcome that carries any send-side evidence.
+    """
+    first = _sync_run_hello_1688(url, profile_dir, message_text, allow_unverified_chat_send)
+    _log_bounded_chat_open_recovery_attempt(1, first, retry_started=False)
+    if not _is_safe_pre_send_chat_open_recovery(first):
+        return first
+
+    cleanup = _cleanup_1688_browser_lifecycle(
+        None,
+        profile_dir,
+        cleanup_context="first_contact_bounded_chat_open_recovery",
+        visible_debug=False,
+    )
+    busy = _browser_profile_busy_state(Path(profile_dir).expanduser(), getenv("SUPPLIER_1688_PROFILE_DIRECTORY", "").strip())
+    cleanup_complete = not busy.browser_profile_busy
+    logger.info(
+        "first_contact_bounded_recovery_cleanup attempted=%s complete=%s killed=%s",
+        str(bool(cleanup.attempted)).lower(),
+        str(cleanup_complete).lower(),
+        len(cleanup.killed_process_ids),
+    )
+    if not cleanup_complete:
+        return Hello1688Result(
+            success=False,
+            error="browser_cleanup_incomplete",
+            final_result="browser_cleanup_incomplete",
+            user_data_dir=str(profile_dir),
+            profile_dir_lock_files=busy.profile_dir_lock_files,
+            matching_profile_process_count=busy.matching_profile_process_count,
+            browser_profile_busy=True,
+            cleanup_attempted=True,
+            cleanup_killed_process_count=len(cleanup.killed_process_ids),
+            cleanup_killed_process_ids=cleanup.killed_process_ids,
+        )
+
+    time.sleep(0.25)
+    second = _sync_run_hello_1688(url, profile_dir, message_text, allow_unverified_chat_send)
+    _log_bounded_chat_open_recovery_attempt(2, second, retry_started=True)
+    if _is_safe_pre_send_chat_open_recovery(second):
+        return Hello1688Result(
+            success=False,
+            error="retry_exhausted",
+            final_result="chat_open_failed",
+            user_data_dir=second.user_data_dir,
+        )
+    return second
+
+
+def _is_safe_pre_send_chat_open_recovery(result: Hello1688Result) -> bool:
+    """Fail closed unless the result proves the send boundary was never reached."""
+    return bool(
+        not result.success
+        and result.final_result in _PRE_SEND_CHAT_OPEN_RECOVERY_RESULTS
+        and not result.inserted_text
+        and not result.send_clicked
+        and not result.message_sent
+        and not result.outgoing_message_hash
+        and not result.outgoing_message_text
+        and result.send_verified_by in {"", "none"}
+    )
+
+
+def _log_bounded_chat_open_recovery_attempt(
+    attempt_number: int,
+    result: Hello1688Result,
+    *,
+    retry_started: bool,
+) -> None:
+    logger.info(
+        "first_contact_bounded_recovery attempt=%s result=%s retry_started=%s "
+        "message_inserted=%s send_clicked=%s message_sent=%s",
+        attempt_number,
+        result.final_result or result.error or "unknown",
+        str(retry_started).lower(),
+        str(bool(result.inserted_text)).lower(),
+        str(bool(result.send_clicked)).lower(),
+        str(bool(result.message_sent)).lower(),
+    )
 
 
 async def send_saved_1688_chat_message_with_uc(
@@ -3821,21 +3958,47 @@ def _is_browser_version_mismatch_error(exc: BaseException) -> bool:
 
 
 def _needs_auth_or_manual_check(driver: Any) -> bool:
+    return _visible_1688_challenge_category(driver) is not None
+
+
+def _visible_1688_challenge_category(driver: Any) -> str | None:
+    """Return only a visible, contextual auth/challenge surface category.
+
+    This intentionally does not inspect arbitrary body text: incidental login/QR
+    words on an authenticated product page must never suppress technical retry.
+    """
     current_url = (_safe_driver_current_url(driver) or "").lower()
     if _looks_like_auth_url(current_url):
-        return True
+        return "login_required"
 
-    for locator in CAPTCHA_OR_LOGIN_LOCATORS:
-        try:
-            for element in driver.find_elements(*locator):
-                if element.is_displayed():
-                    logger.info("hello_1688_manual_check_detected locator=%s", locator)
-                    return True
-        except (NoSuchWindowException, WebDriverException) as exc:
-            if _is_window_closed_error(exc):
-                raise
-            continue
-    return False
+    # One read-only, bounded traversal covers the main document, reachable open
+    # shadows, and browser-accessible same-origin frames.  It returns category
+    # IDs only; no text, HTML, or account data is retained.
+    try:
+        specs = [(category, [selector for _by, selector in locators]) for category, locators in _VISIBLE_1688_CHALLENGE_LOCATORS]
+        observed = set(driver.execute_script(_VISIBLE_1688_CHALLENGE_TRAVERSAL_SCRIPT, specs) or ())
+        for category in _VISIBLE_1688_CHALLENGE_PRIORITY:
+            if category in observed:
+                logger.info("hello_1688_visible_challenge category=%s", category)
+                return category
+    except (NoSuchWindowException, WebDriverException) as exc:
+        if _is_window_closed_error(exc):
+            raise
+    except Exception:
+        pass
+
+    for category, locators in _VISIBLE_1688_CHALLENGE_LOCATORS:
+        for locator in locators:
+            try:
+                if any(element.is_displayed() for element in driver.find_elements(*locator)):
+                    logger.info("hello_1688_visible_challenge category=%s", category)
+                    return category
+            except (NoSuchWindowException, WebDriverException) as exc:
+                if _is_window_closed_error(exc):
+                    raise
+            except Exception:
+                continue
+    return None
 
 
 def _wait_for_clickable(
