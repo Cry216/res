@@ -936,9 +936,8 @@ def test_post_click_product_handle_is_not_accepted_as_chat(
     assert fake_driver.send_button.clicked is False
     assert "[VISIBLE_1688] post_click_poll_started=true" in output
     assert "[VISIBLE_1688] post_click_all_handles=['main']" in output
-    assert "[VISIBLE_1688] post_click_handle_url=https://detail.1688.com/offer/625516168777.html" in output
-    assert "[VISIBLE_1688] post_click_handle_url=chrome://new-tab-page/" not in output
-    assert "[VISIBLE_1688] post_click_handle_is_valid_chat=false" in output
+    assert "host_category=detail_1688 path_category=product_offer strict_chat_verified=false" in output
+    assert "host_category=blank" not in output
     assert "[VISIBLE_1688] selected_chat_handle=" in output
     assert "[VISIBLE_1688] selected_chat_url=" in output
     assert "[VISIBLE_1688] selected_chat_url=https://detail.1688.com/offer/625516168777.html" not in output
@@ -978,9 +977,8 @@ def test_post_click_delayed_new_air_chat_tab_is_accepted(
     assert result.supplier_chat_url == chat_url
     assert fake_driver.sent_messages == ["planned Chinese message"]
     assert "[VISIBLE_1688] post_click_poll_started=true" in output
-    assert "[VISIBLE_1688] post_click_handle_url=https://detail.1688.com/offer/625516168777.html" in output
-    assert f"[VISIBLE_1688] post_click_handle_url={chat_url}" in output
-    assert "[VISIBLE_1688] post_click_handle_is_valid_chat=true" in output
+    assert "host_category=detail_1688 path_category=product_offer strict_chat_verified=false" in output
+    assert "host_category=air_1688 path_category=def_cbu_web_im_core strict_chat_verified=true" in output
     assert "[VISIBLE_1688] selected_chat_handle=chat" in output
     assert f"[VISIBLE_1688] selected_chat_url={chat_url}" in output
     assert "[VISIBLE_1688] selected_chat_matches_offer_id=true" in output
@@ -990,7 +988,7 @@ def test_post_click_delayed_new_air_chat_tab_is_accepted(
     hello_module._OPEN_MANUAL_AUTH_DRIVERS.clear()
 
 
-def test_post_click_web_version_popup_clicks_web_version_and_retries_help_once(
+def test_post_click_unrecognized_web_version_popup_fails_closed_without_legacy_click(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -1007,29 +1005,19 @@ def test_post_click_web_version_popup_clicks_web_version_and_retries_help_once(
     )
 
     output = capsys.readouterr().out
-    assert result.success is True
-    assert result.message_sent is True
-    assert result.supplier_chat_url == chat_url
-    assert fake_driver.web_version_button_click_count == 1
-    assert fake_driver.web_version_button_clicks == ["\u4f18\u5148\u4f7f\u7528\u7f51\u9875\u7248"]
-    assert fake_driver.chat_button.click_count == 2
-    assert fake_driver.sent_messages == ["planned Chinese message"]
-    assert "[VISIBLE_1688] web_version_popup_text_sample=" in output
-    assert "[VISIBLE_1688] web_version_popup_detected=true" in output
-    assert "[VISIBLE_1688] web_version_button_candidates=" in output
-    assert "[VISIBLE_1688] web_version_button_clicked=true" in output
-    assert "[VISIBLE_1688] web_version_button_text=\u4f18\u5148\u4f7f\u7528\u7f51\u9875\u7248" in output
-    assert "[VISIBLE_1688] web_version_retry_help_click=true" in output
-    assert "[VISIBLE_1688] web_version_retry_help_clicked=true" in output
-    assert "[VISIBLE_1688] web_version_retry_chat_click_result=clicked" in output
-    assert "[VISIBLE_1688] selected_chat_handle=chat" in output
-    assert f"[VISIBLE_1688] selected_chat_url={chat_url}" in output
-    assert "[VISIBLE_1688] selected_chat_matches_offer_id=true" in output
-    assert "[VISIBLE_1688] final_result=sent" in output
+    assert result.success is False
+    assert result.error == "chat_settings_unknown"
+    assert fake_driver.web_version_button_click_count == 0
+    assert fake_driver.web_version_button_clicks == []
+    assert fake_driver.chat_button.click_count == 1
+    assert fake_driver.sent_messages == []
+    assert "web_version_popup_detected=" not in output
+    assert "web_version_retry_help_click=true" not in output
+    assert "[VISIBLE_1688] final_result=chat_settings_unknown" in output
     hello_module._OPEN_MANUAL_AUTH_DRIVERS.clear()
 
 
-def test_post_click_web_version_popup_two_buttons_clicks_right_web_button(
+def test_post_click_unrecognized_two_button_popup_never_uses_legacy_right_button(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -1052,19 +1040,18 @@ def test_post_click_web_version_popup_two_buttons_clicks_right_web_button(
     )
 
     output = capsys.readouterr().out
-    assert result.success is True
-    assert result.supplier_chat_url == chat_url
-    assert fake_driver.web_version_button_clicks == [right_web_text]
+    assert result.success is False
+    assert result.error == "chat_settings_unknown"
+    assert fake_driver.web_version_button_clicks == []
     assert left_client_text not in fake_driver.web_version_button_clicks
-    assert fake_driver.chat_button.click_count == 2
-    assert "[VISIBLE_1688] web_version_popup_detected=true" in output
-    assert "[VISIBLE_1688] web_version_button_text=\u7f51\u9875\u7248" in output
-    assert "[VISIBLE_1688] web_version_retry_chat_click_result=clicked" in output
-    assert "[VISIBLE_1688] final_result=sent" in output
+    assert right_web_text not in fake_driver.web_version_button_clicks
+    assert fake_driver.chat_button.click_count == 1
+    assert "web_version_popup_detected=" not in output
+    assert "[VISIBLE_1688] final_result=chat_settings_unknown" in output
     hello_module._OPEN_MANUAL_AUTH_DRIVERS.clear()
 
 
-def test_post_click_exact_popup_web_button_outside_supplier_region_is_clicked(
+def test_post_click_exact_legacy_popup_button_outside_modal_is_never_clicked(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -1085,19 +1072,17 @@ def test_post_click_exact_popup_web_button_outside_supplier_region_is_clicked(
     )
 
     output = capsys.readouterr().out
-    assert result.success is True
-    assert fake_driver.web_version_button_clicks == ["\u4f18\u5148\u4f7f\u7528\u7f51\u9875\u7248"]
-    assert fake_driver.chat_button.click_count == 2
-    assert "[VISIBLE_1688] web_version_exact_button_found=true" in output
-    assert "[VISIBLE_1688] web_version_exact_button_box={\"bottom\": 136, \"centerX\": 1072, \"centerY\": 121, \"h\": 30, \"right\": 1124, \"w\": 105, \"x\": 1019, \"y\": 106}" in output
-    assert "[VISIBLE_1688] web_version_exact_button_click_verified=true" in output
-    assert "[VISIBLE_1688] web_version_exact_button_click_method=selenium" in output
-    assert "outside_supplier_region" not in output
-    assert "[VISIBLE_1688] final_result=sent" in output
+    assert result.success is False
+    assert result.error == "chat_settings_unknown"
+    assert fake_driver.web_version_button_clicks == []
+    assert fake_driver.chat_button.click_count == 1
+    assert "web_version_exact_button_found=" not in output
+    assert "web_version_exact_button_click_method=" not in output
+    assert "[VISIBLE_1688] final_result=chat_settings_unknown" in output
     hello_module._OPEN_MANUAL_AUTH_DRIVERS.clear()
 
 
-def test_post_click_exact_popup_web_button_cdp_clicks_center_when_element_clicks_fail(
+def test_post_click_exact_popup_web_button_never_uses_coordinates_when_element_clicks_fail(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -1121,13 +1106,16 @@ def test_post_click_exact_popup_web_button_cdp_clicks_center_when_element_clicks
     )
 
     output = capsys.readouterr().out
-    assert result.success is True
-    assert fake_driver.web_version_coordinate_fallback_points == [(1071.5, 121.0)]
-    assert fake_driver.web_version_button_clicks == ["\u4f18\u5148\u4f7f\u7528\u7f51\u9875\u7248"]
-    assert fake_driver.chat_button.click_count == 2
-    assert "[VISIBLE_1688] web_version_exact_button_click_method=cdp" in output
-    assert "[VISIBLE_1688] web_version_exact_button_click_verified=true" in output
-    assert "[VISIBLE_1688] final_result=sent" in output
+    assert result.success is False
+    assert result.error == "chat_settings_unknown"
+    assert fake_driver.web_version_coordinate_fallback_attempt_count == 0
+    assert fake_driver.web_version_coordinate_fallback_click_count == 0
+    assert fake_driver.web_version_coordinate_fallback_points == []
+    assert fake_driver.chat_button.click_count == 1
+    assert fake_driver.sent_messages == []
+    assert "web_version_exact_button_click_method=" not in output
+    assert "web_version_coordinate_fallback_attempted=" not in output
+    assert "[VISIBLE_1688] final_result=chat_settings_unknown" in output
     hello_module._OPEN_MANUAL_AUTH_DRIVERS.clear()
 
 
@@ -1153,16 +1141,16 @@ def test_post_click_client_popup_button_is_never_clicked(
 
     output = capsys.readouterr().out
     assert result.success is False
-    assert result.error == "chat_open_failed"
+    assert result.error == "chat_settings_unknown"
     assert fake_driver.web_version_button_click_count == 0
     assert fake_driver.web_version_button_clicks == []
-    assert "[VISIBLE_1688] web_version_exact_button_found=false" in output
-    assert "[VISIBLE_1688] web_version_client_button_rejected_count=1" in output
-    assert "[VISIBLE_1688] final_result=chat_open_failed" in output
+    assert "web_version_exact_button_found=" not in output
+    assert "web_version_client_button_rejected_count=" not in output
+    assert "[VISIBLE_1688] final_result=chat_settings_unknown" in output
     hello_module._OPEN_MANUAL_AUTH_DRIVERS.clear()
 
 
-def test_post_click_web_version_coordinate_fallback_clicks_visible_popup_and_retries_help_once(
+def test_post_click_web_version_never_uses_coordinate_fallback_when_dom_detection_fails(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -1189,46 +1177,17 @@ def test_post_click_web_version_coordinate_fallback_clicks_visible_popup_and_ret
     )
 
     output = capsys.readouterr().out
-    assert result.success is True
-    assert result.message_sent is True
-    assert result.supplier_chat_url == chat_url
-    expected_points = [
-        (490.0, 145.0),
-        (490.0, 155.0),
-        (490.0, 165.0),
-        (490.0, 175.0),
-        (515.0, 145.0),
-        (515.0, 155.0),
-        (515.0, 165.0),
-    ]
-    assert fake_driver.web_version_coordinate_fallback_attempt_count == len(expected_points)
-    assert fake_driver.web_version_coordinate_fallback_click_count == 1
-    assert fake_driver.web_version_coordinate_fallback_points == expected_points
-    assert all(x > 400.0 for x, _ in fake_driver.web_version_coordinate_fallback_points)
-    assert {y for _, y in fake_driver.web_version_coordinate_fallback_points} == {145.0, 155.0, 165.0, 175.0}
-    assert 210.0 not in {y for _, y in fake_driver.web_version_coordinate_fallback_points}
-    assert fake_driver.web_version_button_click_count == 1
-    assert fake_driver.web_version_button_clicks == ["\u4f18\u5148\u4f7f\u7528\u7f51\u9875\u7248"]
-    assert fake_driver.chat_button.click_count == 2
-    assert fake_driver.sent_messages == ["planned Chinese message"]
-    assert "[VISIBLE_1688] web_version_popup_detected=false" in output
-    assert "[VISIBLE_1688] web_version_button_clicked=false" in output
-    assert "[VISIBLE_1688] web_version_coordinate_fallback_attempted=true" in output
-    assert "[VISIBLE_1688] web_version_coordinate_fallback_x=515" in output
-    assert "[VISIBLE_1688] web_version_coordinate_fallback_y=165" in output
-    assert "[VISIBLE_1688] web_version_coordinate_raw_click_attempted=true" in output
-    assert "[VISIBLE_1688] web_version_coordinate_raw_click_points=[[490, 145], [490, 155]" in output
-    assert "[VISIBLE_1688] web_version_coordinate_raw_click_used_x=515" in output
-    assert "[VISIBLE_1688] web_version_coordinate_raw_click_used_y=165" in output
-    assert "[VISIBLE_1688] web_version_coordinate_raw_click_success=true" in output
-    assert "[VISIBLE_1688] web_version_coordinate_element_text=\u4f18\u5148\u4f7f\u7528\u7f51\u9875\u7248" in output
-    assert "[VISIBLE_1688] web_version_coordinate_element_class=module-od-row" in output
-    assert "[VISIBLE_1688] web_version_coordinate_element_tag=div" in output
-    assert "[VISIBLE_1688] web_version_coordinate_fallback_clicked=true" in output
-    assert "[VISIBLE_1688] web_version_coordinate_retry_help_click=true" in output
-    assert "[VISIBLE_1688] web_version_coordinate_retry_chat_click_result=clicked" in output
-    assert f"[VISIBLE_1688] selected_chat_url={chat_url}" in output
-    assert "[VISIBLE_1688] final_result=sent" in output
+    assert result.success is False
+    assert result.error == "chat_settings_unknown"
+    assert fake_driver.web_version_coordinate_fallback_attempt_count == 0
+    assert fake_driver.web_version_coordinate_fallback_click_count == 0
+    assert fake_driver.web_version_coordinate_fallback_points == []
+    assert fake_driver.web_version_button_click_count == 0
+    assert fake_driver.chat_button.click_count == 1
+    assert fake_driver.sent_messages == []
+    assert "web_version_popup_detected=" not in output
+    assert "web_version_coordinate_fallback_attempted=" not in output
+    assert "[VISIBLE_1688] final_result=chat_settings_unknown" in output
     hello_module._OPEN_MANUAL_AUTH_DRIVERS.clear()
 
 
@@ -1259,21 +1218,16 @@ def test_post_click_web_version_coordinate_fallback_rejects_underlying_product_t
 
     output = capsys.readouterr().out
     assert result.success is False
-    assert result.error == "chat_open_failed"
+    assert result.error == "chat_settings_unknown"
     assert fake_driver.web_version_coordinate_fallback_attempt_count == 0
     assert fake_driver.web_version_coordinate_fallback_click_count == 0
     assert fake_driver.web_version_coordinate_fallback_points == []
     assert fake_driver.web_version_button_click_count == 0
     assert fake_driver.chat_button.click_count == 1
     assert fake_driver.sent_messages == []
-    assert "[VISIBLE_1688] web_version_coordinate_raw_click_attempted=false" in output
-    assert "[VISIBLE_1688] web_version_coordinate_raw_click_success=false" in output
-    assert "[VISIBLE_1688] web_version_coordinate_click_rejected_underlying_text=300+\u4eba\u5df2\u52a0\u8d2d" in output
-    assert "[VISIBLE_1688] coordinate_fallback_rejected_reason=price_or_currency_under_point" in output
-    assert "[VISIBLE_1688] web_version_coordinate_fallback_clicked=false" in output
-    assert "[VISIBLE_1688] web_version_coordinate_fallback_reason=price_or_currency_under_point" in output
-    assert "[VISIBLE_1688] web_version_coordinate_retry_help_click=false" in output
-    assert "[VISIBLE_1688] final_result=chat_open_failed" in output
+    assert "web_version_coordinate_raw_click_attempted=" not in output
+    assert "web_version_coordinate_fallback_attempted=" not in output
+    assert "[VISIBLE_1688] final_result=chat_settings_unknown" in output
     hello_module._OPEN_MANUAL_AUTH_DRIVERS.clear()
 
 
@@ -1304,20 +1258,15 @@ def test_post_click_web_version_coordinate_fallback_rejects_currency_price_under
 
     output = capsys.readouterr().out
     assert result.success is False
-    assert result.error == "chat_open_failed"
+    assert result.error == "chat_settings_unknown"
     assert fake_driver.web_version_coordinate_fallback_attempt_count == 0
     assert fake_driver.web_version_coordinate_fallback_click_count == 0
     assert fake_driver.web_version_coordinate_fallback_points == []
     assert fake_driver.web_version_button_click_count == 0
     assert fake_driver.sent_messages == []
-    assert "[VISIBLE_1688] web_version_coordinate_element_text=35" in output
-    assert "[VISIBLE_1688] web_version_coordinate_element_class=currency" in output
-    assert "[VISIBLE_1688] web_version_coordinate_element_tag=span" in output
-    assert "[VISIBLE_1688] web_version_coordinate_raw_click_attempted=false" in output
-    assert "[VISIBLE_1688] coordinate_fallback_rejected_reason=price_or_currency_under_point" in output
-    assert "[VISIBLE_1688] web_version_coordinate_fallback_clicked=false" in output
-    assert "[VISIBLE_1688] web_version_coordinate_fallback_reason=price_or_currency_under_point" in output
-    assert "[VISIBLE_1688] final_result=chat_open_failed" in output
+    assert "web_version_coordinate_fallback_attempted=" not in output
+    assert "web_version_coordinate_raw_click_attempted=" not in output
+    assert "[VISIBLE_1688] final_result=chat_settings_unknown" in output
     hello_module._OPEN_MANUAL_AUTH_DRIVERS.clear()
 
 
@@ -1359,14 +1308,13 @@ def test_post_click_web_version_coordinate_fallback_rejects_product_under_point_
 
     output = capsys.readouterr().out
     assert result.success is False
-    assert result.error == "chat_open_failed"
+    assert result.error == "chat_settings_unknown"
     assert fake_driver.web_version_coordinate_fallback_attempt_count == 0
     assert fake_driver.web_version_coordinate_fallback_click_count == 0
     assert fake_driver.web_version_coordinate_fallback_points == []
-    assert "[VISIBLE_1688] web_version_coordinate_raw_click_attempted=false" in output
-    assert "[VISIBLE_1688] coordinate_fallback_rejected_reason=price_or_currency_under_point" in output
-    assert "[VISIBLE_1688] web_version_coordinate_fallback_reason=price_or_currency_under_point" in output
-    assert "[VISIBLE_1688] final_result=chat_open_failed" in output
+    assert "web_version_coordinate_fallback_attempted=" not in output
+    assert "web_version_coordinate_raw_click_attempted=" not in output
+    assert "[VISIBLE_1688] final_result=chat_settings_unknown" in output
     hello_module._OPEN_MANUAL_AUTH_DRIVERS.clear()
 
 
@@ -1395,9 +1343,8 @@ def test_post_click_web_version_coordinate_fallback_does_not_run_when_chat_alrea
     assert result.supplier_chat_url == chat_url
     assert fake_driver.web_version_coordinate_fallback_attempt_count == 0
     assert fake_driver.chat_button.click_count == 1
-    assert "[VISIBLE_1688] web_version_coordinate_fallback_attempted=false" in output
-    assert "[VISIBLE_1688] web_version_coordinate_fallback_clicked=false" in output
-    assert "[VISIBLE_1688] web_version_coordinate_retry_chat_click_result=not_attempted" in output
+    assert "web_version_coordinate_fallback_attempted=" not in output
+    assert "web_version_coordinate_fallback_clicked=" not in output
     assert f"[VISIBLE_1688] selected_chat_url={chat_url}" in output
     assert "[VISIBLE_1688] final_result=sent" in output
     hello_module._OPEN_MANUAL_AUTH_DRIVERS.clear()
@@ -1429,51 +1376,19 @@ def test_post_click_web_version_popup_without_safe_button_records_reason(
 
     output = capsys.readouterr().out
     assert result.success is False
-    assert result.error == "chat_open_failed"
+    assert result.error == "chat_settings_unknown"
     assert fake_driver.web_version_button_click_count == 0
     assert fake_driver.web_version_button_clicks == []
-    expected_points = [
-        (490.0, 145.0),
-        (490.0, 155.0),
-        (490.0, 165.0),
-        (490.0, 175.0),
-        (515.0, 145.0),
-        (515.0, 155.0),
-        (515.0, 165.0),
-        (515.0, 175.0),
-        (535.0, 145.0),
-        (535.0, 155.0),
-        (535.0, 165.0),
-        (535.0, 175.0),
-    ]
-    assert fake_driver.web_version_coordinate_fallback_attempt_count == len(expected_points)
+    assert fake_driver.web_version_coordinate_fallback_attempt_count == 0
     assert fake_driver.web_version_coordinate_fallback_click_count == 0
-    assert fake_driver.web_version_coordinate_fallback_points == expected_points
-    assert all(x > 400.0 for x, _ in fake_driver.web_version_coordinate_fallback_points)
-    assert {y for _, y in fake_driver.web_version_coordinate_fallback_points} == {145.0, 155.0, 165.0, 175.0}
-    assert 210.0 not in {y for _, y in fake_driver.web_version_coordinate_fallback_points}
+    assert fake_driver.web_version_coordinate_fallback_points == []
     assert fake_driver.chat_button.click_count == 1
     assert fake_driver.sent_messages == []
-    assert "[VISIBLE_1688] web_version_popup_detected=false" in output
-    assert "[VISIBLE_1688] web_version_exact_button_found=false" in output
-    assert "[VISIBLE_1688] web_version_button_clicked=false" in output
-    assert "[VISIBLE_1688] web_version_coordinate_fallback_attempted=true" in output
-    assert "[VISIBLE_1688] web_version_coordinate_fallback_x=535" in output
-    assert "[VISIBLE_1688] web_version_coordinate_fallback_y=175" in output
-    assert "[VISIBLE_1688] web_version_coordinate_raw_click_attempted=true" in output
-    assert "[VISIBLE_1688] web_version_coordinate_raw_click_points=[[490, 145], [490, 155]" in output
-    assert "[VISIBLE_1688] web_version_coordinate_raw_click_used_x=535" in output
-    assert "[VISIBLE_1688] web_version_coordinate_raw_click_used_y=175" in output
-    assert "[VISIBLE_1688] web_version_coordinate_raw_click_success=false" in output
-    assert "[VISIBLE_1688] web_version_coordinate_element_text=" in output
-    assert "[VISIBLE_1688] web_version_coordinate_element_class=" in output
-    assert "[VISIBLE_1688] web_version_coordinate_element_tag=" in output
-    assert "[VISIBLE_1688] web_version_coordinate_fallback_clicked=false" in output
-    assert "[VISIBLE_1688] web_version_coordinate_fallback_reason=web_version_coordinate_fallback_failed" in output
-    assert "[VISIBLE_1688] web_version_coordinate_fallback_failed=true" in output
-    assert "[VISIBLE_1688] web_version_coordinate_retry_help_click=false" in output
-    assert "[VISIBLE_1688] web_version_coordinate_retry_chat_click_result=not_attempted" in output
-    assert "[VISIBLE_1688] final_result=chat_open_failed" in output
+    assert "web_version_popup_detected=" not in output
+    assert "web_version_exact_button_found=" not in output
+    assert "web_version_coordinate_fallback_attempted=" not in output
+    assert "web_version_coordinate_raw_click_attempted=" not in output
+    assert "[VISIBLE_1688] final_result=chat_settings_unknown" in output
     hello_module._OPEN_MANUAL_AUTH_DRIVERS.clear()
 
 
@@ -1504,8 +1419,7 @@ def test_post_click_existing_air_chat_tab_is_accepted_when_reused(
     assert fake_driver.switched_to == "old_chat"
     assert fake_driver.sent_messages == ["planned Chinese message"]
     assert "[VISIBLE_1688] post_click_all_handles=['main', 'old_chat']" in output
-    assert f"[VISIBLE_1688] post_click_handle_url={chat_url}" in output
-    assert "[VISIBLE_1688] post_click_handle_is_valid_chat=true" in output
+    assert "host_category=air_1688 path_category=def_cbu_web_im strict_chat_verified=true" in output
     assert "[VISIBLE_1688] selected_chat_handle=old_chat" in output
     assert f"[VISIBLE_1688] selected_chat_url={chat_url}" in output
     assert "[VISIBLE_1688] selected_chat_matches_offer_id=true" in output
@@ -1538,8 +1452,7 @@ def test_post_click_air_chat_tab_with_wrong_offer_is_rejected(
     assert result.error == "chat_open_failed"
     assert fake_driver.chat_input.clicked is False
     assert fake_driver.send_button.clicked is False
-    assert f"[VISIBLE_1688] post_click_handle_url={wrong_chat_url}" in output
-    assert "[VISIBLE_1688] post_click_handle_is_valid_chat=false" in output
+    assert "host_category=air_1688 path_category=def_cbu_web_im strict_chat_verified=false" in output
     assert "[VISIBLE_1688] selected_chat_handle=chat" not in output
     assert f"[VISIBLE_1688] selected_chat_url={wrong_chat_url}" not in output
     assert "[VISIBLE_1688] selected_chat_handle=" in output
@@ -3636,8 +3549,7 @@ def test_sync_run_hello_1688_uses_floating_customer_service_fallback(
     assert "[VISIBLE_1688] chat_click_result=clicked" in output
     assert "[VISIBLE_1688] window_handles_before_click=['main']" in output
     assert "[VISIBLE_1688] window_handles_after_click=['main', 'chat']" in output
-    assert f"[VISIBLE_1688] inspected_window_handle_url={expected_chat_url}" in output
-    assert "[VISIBLE_1688] inspected_window_handle_title=1688 chat" in output
+    assert "host_category=air_1688 path_category=def_cbu_web_im strict_chat_verified=true" in output
     assert "[VISIBLE_1688] switched_to_chat_window=true" in output
     assert "[VISIBLE_1688] chat_page_detected=true" in output
     assert "[VISIBLE_1688] final_result=chat_opened" in output
@@ -5026,6 +4938,14 @@ class FakeDriver:
                 "domAccessible": True,
                 "usable": self.product_usable_indicator,
                 "reason": "test_indicator",
+            }
+        if "visible_1688_chat_settings_modal_snapshot" in script:
+            return {
+                "modalCount": 0,
+                "visibleModalCount": 1 if self.web_version_popup_visible else 0,
+                "optionCount": 0,
+                "confirmCount": 0,
+                "disabledConfirmCount": 0,
             }
         if "arguments[0].click();" in script and isinstance(element, FakeElement):
             element.click()

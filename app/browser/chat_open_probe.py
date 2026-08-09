@@ -235,6 +235,7 @@ def _sync_diagnose_1688_chat_open_with_uc(
             result = _probe_result(final_result, task_id, requested_offer_id, diagnostic_id, "", browser_started, False, guard)
             return result
 
+        handles_before_help = set(browser._safe_window_handles(driver) or [])
         help_result = browser.click_supplier_help_button_fast(
             driver,
             visible_debug=False,
@@ -260,26 +261,41 @@ def _sync_diagnose_1688_chat_open_with_uc(
         record("pre_click_state", _timeline_state(driver, pre_snapshot, requested_offer_id))
         _safe_screenshot(driver, artifact_dir / "pre_click.png", manifest, "pre_click")
 
-        exact_button = _first_exact_button(pre_snapshot)
-        if exact_button is None:
-            challenge = _snapshot_challenge_categories(pre_snapshot)
-            final_result = "challenge_detected" if challenge else "diagnostic_inconclusive"
-            error_category = "exact_web_chat_button_not_found" if not challenge else ""
-            result = _probe_result(final_result, task_id, requested_offer_id, diagnostic_id, error_category, browser_started, False, guard)
-            return result
-
-        click_dispatched = _ordinary_click(exact_button.get("element"))
+        settings_result = browser.complete_1688_chat_settings_modal(
+            driver,
+            handles_before=handles_before_help,
+            requested_offer_id=requested_offer_id,
+            product_tab_handle=product_open.product_tab_handle,
+            existing_chat_tab_handles=tuple(getattr(tab_cleanup, "existing_chat_tab_handles", ()) or ()),
+            visible_debug=False,
+            detect_timeout_seconds=min(browser.CHAT_WEB_VERSION_POPUP_TIMEOUT_SECONDS, max(0.0, timeline_seconds)),
+            transition_timeout_seconds=max(0.0, timeline_seconds),
+        )
         record(
-            "exact_web_chat_click",
+            "chat_settings_modal",
             {
-                "click_dispatched": click_dispatched,
-                "root_context": _safe_root_context(exact_button),
+                "status": _safe_failure_category(settings_result.status),
+                "seen": bool(settings_result.modal_seen),
+                "web_option_selected": bool(settings_result.web_option_selected),
+                "confirm_clicked": bool(settings_result.confirm_clicked),
+                "strict_chat_verified": bool(settings_result.strict_chat_verified),
             },
         )
-        if not click_dispatched:
-            final_result = "popup_click_no_effect"
-            error_category = "selenium_click_failed"
-            return _probe_result(final_result, task_id, requested_offer_id, diagnostic_id, error_category, browser_started, False, guard)
+        if settings_result.strict_chat_verified:
+            final_result = "chat_target_verified"
+            error_category = ""
+            result = _probe_result(final_result, task_id, requested_offer_id, diagnostic_id, error_category, browser_started, False, guard)
+            return result
+        if settings_result.status in {"login_required", "manual_action_required"}:
+            final_result = "challenge_detected"
+            error_category = ""
+            result = _probe_result(final_result, task_id, requested_offer_id, diagnostic_id, error_category, browser_started, False, guard)
+            return result
+        if settings_result.status != "not_present":
+            final_result = "diagnostic_inconclusive"
+            error_category = _safe_failure_category(settings_result.status)
+            result = _probe_result(final_result, task_id, requested_offer_id, diagnostic_id, error_category, browser_started, False, guard)
+            return result
 
         final_result = _observe_post_click(
             driver,
@@ -838,6 +854,20 @@ def _safe_failure_category(value: Any) -> str:
     if text in {"browser_profile_busy", "browser_start_failed", "browser_version_mismatch"}:
         return text
     if text in {"help_button_not_found", "chat_button_not_found", "wrong_product_tab", "window_closed"}:
+        return text
+    if text in {
+        "strict_chat_verified",
+        "chat_settings_modal_ambiguous",
+        "chat_settings_unknown",
+        "chat_settings_snapshot_failed",
+        "chat_settings_web_option_not_found",
+        "chat_settings_web_option_ambiguous",
+        "chat_settings_web_option_click_failed",
+        "chat_settings_web_option_selection_not_verified",
+        "chat_settings_confirm_not_found",
+        "chat_settings_confirm_ambiguous",
+        "confirm_no_effect",
+    }:
         return text
     return "" if not text else "other"
 

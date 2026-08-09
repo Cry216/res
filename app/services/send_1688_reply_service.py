@@ -194,7 +194,13 @@ class Send1688ReplyService:
             )
 
         auth_session = await self._auth_loader(telegram_user_id)
-        if str(getattr(auth_session, "auth_status", "") or "") != User1688AuthStatus.CONNECTED.value:
+        # CONNECTED proves the reusable Buyer Workspace auth/profile state. It
+        # is not evidence that a supplier chat for this offer can be opened;
+        # that capability is established later by the strict browser target.
+        buyer_workspace_connected = (
+            str(getattr(auth_session, "auth_status", "") or "") == User1688AuthStatus.CONNECTED.value
+        )
+        if not buyer_workspace_connected:
             return Send1688ReplyOutcome(
                 task_id=task_id,
                 task=task,
@@ -204,7 +210,6 @@ class Send1688ReplyService:
                 pending_reply_text=pending_reply_text,
                 pending_reply_hash=pending_reply_hash,
             )
-
         mode_resolution = await self._mode_loader(
             telegram_user_id=telegram_user_id,
             task_id=task_id,

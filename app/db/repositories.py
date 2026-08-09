@@ -1487,6 +1487,7 @@ async def save_pending_1688_reply_suggestion(
     supplier_messages: list[dict[str, Any]] | None = None,
     draft_kind: str = "reply",
     target_url: str | None = None,
+    source_provenance: dict[str, Any] | None = None,
     created_at: datetime | None = None,
     session: AsyncSession | None = None,
 ) -> dict[str, Any] | None:
@@ -1502,6 +1503,7 @@ async def save_pending_1688_reply_suggestion(
                 supplier_messages=supplier_messages,
                 draft_kind=draft_kind,
                 target_url=target_url,
+                source_provenance=source_provenance,
                 created_at=created_at,
             )
             await local_session.commit()
@@ -1517,6 +1519,7 @@ async def save_pending_1688_reply_suggestion(
         supplier_messages=supplier_messages,
         draft_kind=draft_kind,
         target_url=target_url,
+        source_provenance=source_provenance,
         created_at=created_at,
     )
 
@@ -1532,6 +1535,7 @@ async def _save_pending_1688_reply_suggestion(
     supplier_messages: list[dict[str, Any]] | None,
     draft_kind: str,
     target_url: str | None,
+    source_provenance: dict[str, Any] | None,
     created_at: datetime | None,
 ) -> dict[str, Any] | None:
     task = await session.get(NegotiationTask, task_id)
@@ -1577,6 +1581,8 @@ async def _save_pending_1688_reply_suggestion(
         "created_at": payload_created_at,
         "updated_at": now.isoformat(),
     }
+    if source_provenance:
+        payload["source_provenance"] = dict(source_provenance)
     task.pending_suggested_reply_json = payload
     task.pending_draft_revision = draft_revision
     task.pending_draft_hash = draft_hash

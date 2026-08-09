@@ -334,7 +334,7 @@ def test_service_passes_only_url_user_task_and_numeric_offer_to_probe() -> None:
     assert calls == [{"product_url": "https://detail.1688.com/offer/994710929378.html", "user_id": 7, "task_id": 9, "requested_offer_id": "994710929378"}]
 
 
-def test_sync_probe_writes_no_send_manifest_and_closes_browser(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_sync_probe_snapshot_failure_never_uses_legacy_click_and_closes_browser(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     element = _ProbeElement()
 
     class Driver(_SnapshotDriver):
@@ -393,14 +393,16 @@ def test_sync_probe_writes_no_send_manifest_and_closes_browser(monkeypatch: pyte
 
     manifest = next((tmp_path / "data" / "diagnostics" / "chat_open_probe").glob("*/manifest.json"))
     payload = json.loads(manifest.read_text(encoding="utf-8"))
-    assert result.final_result == "popup_click_effect_observed"
+    assert result.final_result == "diagnostic_inconclusive"
+    assert result.error_category == "chat_settings_snapshot_failed"
     assert result.browser_closed is True
     assert driver.quit_called is True
     assert payload["no_send_before_browser_launch"] == probe.NoSendGuard().snapshot()
     assert payload["no_send_finally"] == probe.NoSendGuard().snapshot()
     assert payload["screenshots"]["pre_click"]["saved"] is True
     assert payload["screenshots"]["post_click"]["saved"] is True
-    assert element.clicked is True
+    assert element.clicked is False
+    assert all(event["event"] != "exact_web_chat_click" for event in payload["timeline"])
 
 
 def test_async_probe_releases_profile_lock_without_a_send_dependency(monkeypatch: pytest.MonkeyPatch) -> None:

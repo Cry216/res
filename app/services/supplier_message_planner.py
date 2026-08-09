@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Literal
-from urllib.parse import parse_qs, urlparse
+from typing import Any, Literal
+from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from app.services.supplier_chat.browser_diagnostics_service import normalize_1688_url
 
@@ -23,6 +23,7 @@ MAX_FIRST_CONTACT_CHARS = 280
 class ProductMessageIdentity:
     normalized_url: str
     offer_id: str | None
+    source_provenance: dict[str, Any] | None = None
 
 
 SUPPORTED_1688_PRODUCT_HOSTS = frozenset({"detail.1688.com"})
@@ -185,7 +186,56 @@ def normalize_product_identity(raw_url: str) -> ProductMessageIdentity | None:
     if offer_id:
         normalized = f"https://detail.1688.com/offer/{offer_id}.html"
 
-    return ProductMessageIdentity(normalized_url=normalized, offer_id=offer_id)
+    return ProductMessageIdentity(
+        normalized_url=normalized,
+        offer_id=offer_id,
+        source_provenance=_sanitized_1688_source_provenance(raw_url, offer_id=offer_id),
+    )
+
+
+def _sanitized_1688_source_provenance(raw_url: str, *, offer_id: str | None) -> dict[str, Any] | None:
+    """Preserve allowlisted discovery context without changing send identity."""
+
+    try:
+        parsed = urlparse(str(raw_url or "").strip())
+    except ValueError:
+        return None
+    if parsed.scheme.casefold() != "https" or (parsed.hostname or "").casefold() != "detail.1688.com":
+        return None
+    path_match = re.fullmatch(r"/offer/(\d+)\.html/?", parsed.path)
+    if not path_match or not offer_id or path_match.group(1) != offer_id:
+        return None
+
+    query = parse_qs(parsed.query, keep_blank_values=False)
+    allowed_query: list[tuple[str, str]] = []
+    raw_offer_id = next(iter(query.get("offerId") or ()), "")
+    if raw_offer_id == offer_id:
+        allowed_query.append(("offerId", offer_id))
+
+    source_context = ""
+    raw_spm = next(iter(query.get("spm") or ()), "")[:200]
+    if (
+        re.fullmatch(r"[A-Za-z0-9._/-]+", raw_spm)
+        and (raw_spm == "1688global.home" or raw_spm.startswith("1688global.home/"))
+    ):
+        source_context = "1688global.home"
+        allowed_query.append(("spm", raw_spm))
+
+    sanitized_raw_source_url = urlunparse(
+        (
+            "https",
+            "detail.1688.com",
+            f"/offer/{offer_id}.html",
+            "",
+            urlencode(allowed_query, safe="/.") if allowed_query else "",
+            "",
+        )
+    )
+    return {
+        "raw_source_url": sanitized_raw_source_url,
+        "global_origin": source_context == "1688global.home",
+        "source_context": source_context or "detail.1688.com",
+    }
 
 
 def extract_1688_offer_id(raw_url: str | None) -> str | None:

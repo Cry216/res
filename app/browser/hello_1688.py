@@ -452,6 +452,28 @@ class WebVersionPopupClickResult:
 
 
 @dataclass(frozen=True, slots=True)
+class ChatSettingsModalCompletionResult:
+    status: str
+    modal_seen: bool = False
+    web_option_found: bool = False
+    web_option_selected: bool = False
+    confirm_found: bool = False
+    confirm_clicked: bool = False
+    strict_chat_verified: bool = False
+    switched_to_chat_window: bool = False
+    challenge_category: str = ""
+    confirm_effect: str = "not_attempted"
+
+
+@dataclass(frozen=True, slots=True)
+class KnownAiInquiryOnboardingResult:
+    status: str
+    modal_seen: bool = False
+    dismissal_clicked: bool = False
+    challenge_category: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class WebVersionCoordinateFallbackResult:
     attempted: bool
     clicked: bool = False
@@ -705,6 +727,8 @@ async def _await_first_contact_browser_worker(
 _PRE_SEND_CHAT_OPEN_RECOVERY_RESULTS = frozenset(
     {
         "chat_open_failed",
+        "chat_settings_confirm_not_found",
+        "confirm_no_effect",
         "chat_button_not_found",
         "help_button_not_found",
         "web_version_popup_button_not_found",
@@ -1814,6 +1838,16 @@ def _sync_run_hello_1688(
                     "wrong_help_click",
                     "manual_action_required",
                     "web_version_popup_button_not_found",
+                    "chat_settings_modal_ambiguous",
+                    "chat_settings_unknown",
+                    "chat_settings_snapshot_failed",
+                    "chat_settings_web_option_not_found",
+                    "chat_settings_web_option_ambiguous",
+                    "chat_settings_web_option_click_failed",
+                    "chat_settings_web_option_selection_not_verified",
+                    "chat_settings_confirm_not_found",
+                    "chat_settings_confirm_ambiguous",
+                    "confirm_no_effect",
                 }
                 else "chat_open_failed"
             )
@@ -3092,8 +3126,9 @@ def _visible_1688_log(message: str, *, enabled: bool = False) -> None:
     if not enabled:
         return
     line = f"[VISIBLE_1688] {message}"
+    # Keep one production emission path. systemd/journald captures stdout, and
+    # logging the same line as well produced two indistinguishable records.
     print(line, flush=True)
-    logger.info(line)
 
 
 def _visible_1688_result(
@@ -5493,6 +5528,408 @@ def _mark_help_button_candidate_rejected(candidate: dict[str, Any], reason: str)
     return rejected
 
 
+_CHAT_SETTINGS_MODAL_SNAPSHOT_SCRIPT = r"""
+/* visible_1688_chat_settings_modal_snapshot */
+const settingsMarkers = [
+  "\u804a\u5929\u8bbe\u7f6e", "\u804a\u5929\u65b9\u5f0f", "\u9009\u62e9\u804a\u5929",
+  "\u54a8\u8be2\u8bbe\u7f6e", "chat settings", "chat method", "chat preference"
+];
+const webMarkers = [
+  "1688\u7f51\u9875\u7248\u804a\u5929", "\u4f18\u5148\u4f7f\u7528\u7f51\u9875\u7248",
+  "\u4f7f\u7528\u7f51\u9875\u7248", "\u7f51\u9875\u72481688\u804a\u5929",
+  "web version of 1688 chat", "1688 web chat", "\u0432\u0435\u0431-\u0432\u0435\u0440\u0441\u0438\u044f \u0447\u0430\u0442\u0430 1688"
+];
+const confirmTexts = [
+  "\u786e\u8ba4", "\u786e\u5b9a", "\u786e\u8ba4\u4f7f\u7528", "confirm", "\u043f\u043e\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u044c"
+];
+const normalize = (value) => String(value || "").replace(/\s+/g, " ").trim().toLowerCase();
+const compact = (value) => normalize(value).replace(/[\s:：!！.。?？_-]+/g, "");
+const textOf = (el) => normalize(el && (el.innerText || el.textContent || el.getAttribute("aria-label") || el.getAttribute("title") || el.value));
+const classOf = (el) => { const raw = el && (el.className || el.getAttribute("class") || ""); return typeof raw === "string" ? raw : String(raw && (raw.baseVal || raw.animVal) || ""); };
+const visible = (el) => { if (!el || !el.getBoundingClientRect) return false; const s = getComputedStyle(el), r = el.getBoundingClientRect(); return s.display !== "none" && s.visibility !== "hidden" && Number(s.opacity || "1") !== 0 && r.width > 0 && r.height > 0; };
+const enabled = (el) => Boolean(el && !el.disabled && el.getAttribute("aria-disabled") !== "true" && !/(^|\s)(disabled|is-disabled)(\s|$)/i.test(classOf(el)));
+const selected = (el) => { if (!el) return false; const inputs = [el, ...Array.from(el.querySelectorAll ? el.querySelectorAll("input[type='radio'],input[type='checkbox'],[role='radio']") : [])]; return inputs.some((node) => Boolean(node.checked) || node.getAttribute("aria-checked") === "true" || node.getAttribute("aria-selected") === "true" || node.getAttribute("data-selected") === "true" || /(^|\s)(selected|checked|active|is-selected)(\s|$)/i.test(classOf(node))); };
+const hasAny = (text, markers) => markers.some((marker) => text.includes(normalize(marker)));
+const hasSettingsContext = (text) => hasAny(text, settingsMarkers) || (text.includes("\u043d\u0430\u0441\u0442\u0440\u043e\u0439") && text.includes("\u0447\u0430\u0442"));
+const roots = [document];
+for (let index = 0; index < roots.length && roots.length < 64; index += 1) {
+  let nodes = []; try { nodes = Array.from(roots[index].querySelectorAll("*")); } catch (_) {}
+  for (const node of nodes) if (node.shadowRoot && !roots.includes(node.shadowRoot)) roots.push(node.shadowRoot);
+}
+const modalSelector = "[role='dialog'],[aria-modal='true'],[class*='dialog'],[class*='Dialog'],[class*='modal'],[class*='Modal'],[class*='popup'],[class*='Popup']";
+const rawVisibleModals = [], rawModals = [];
+for (const root of roots) {
+  let nodes = []; try { nodes = Array.from(root.querySelectorAll(modalSelector)); } catch (_) {}
+  for (const modal of nodes) {
+    if (!visible(modal)) continue;
+    rawVisibleModals.push(modal);
+    const text = textOf(modal);
+    if (hasSettingsContext(text) && hasAny(text, webMarkers)) rawModals.push(modal);
+  }
+}
+rawVisibleModals.sort((a, b) => { const ar = a.getBoundingClientRect(), br = b.getBoundingClientRect(); return ar.width * ar.height - br.width * br.height; });
+const visibleModals = [];
+for (const modal of rawVisibleModals) if (!visibleModals.some((chosen) => modal.contains(chosen))) visibleModals.push(modal);
+rawModals.sort((a, b) => { const ar = a.getBoundingClientRect(), br = b.getBoundingClientRect(); return ar.width * ar.height - br.width * br.height; });
+const modals = [];
+for (const modal of rawModals) if (!modals.some((chosen) => modal.contains(chosen))) modals.push(modal);
+if (modals.length !== 1) return {modalCount: modals.length, visibleModalCount: visibleModals.length, optionCount: 0, confirmCount: 0, disabledConfirmCount: 0};
+const modal = modals[0];
+const optionTargets = [];
+for (const el of Array.from(modal.querySelectorAll("button,label,[role='radio'],[role='button'],input[type='radio'],[class*='option'],[class*='Option'],[class*='radio'],[class*='Radio']"))) {
+  if (!visible(el) || !hasAny(textOf(el), webMarkers)) continue;
+  const target = el.closest && el.closest("label,button,[role='radio'],[role='button'],input[type='radio'],[class*='option'],[class*='Option']") || el;
+  if (!modal.contains(target) || !visible(target) || !enabled(target) || optionTargets.includes(target)) continue;
+  optionTargets.push(target);
+}
+const confirmTargets = [], disabledConfirmTargets = [];
+for (const el of Array.from(modal.querySelectorAll("button,[role='button'],input[type='button'],input[type='submit'],[class*='btn'],[class*='Button']"))) {
+  if (!visible(el)) continue;
+  const value = compact(textOf(el));
+  if (!confirmTexts.some((marker) => value === compact(marker))) continue;
+  const bucket = enabled(el) ? confirmTargets : disabledConfirmTargets;
+  if (!bucket.includes(el)) bucket.push(el);
+}
+const option = optionTargets.length === 1 ? optionTargets[0] : null;
+return {
+  modalCount: 1,
+  visibleModalCount: visibleModals.length,
+  optionCount: optionTargets.length,
+  optionElement: option,
+  optionSelected: selected(option),
+  confirmCount: confirmTargets.length,
+  disabledConfirmCount: disabledConfirmTargets.length,
+  confirmElement: confirmTargets.length === 1 ? confirmTargets[0] : null,
+  stateSignature: option ? [classOf(option), option.getAttribute("aria-checked") || "", option.getAttribute("aria-selected") || "", String(Boolean(option.checked))].join("|") : ""
+};
+"""
+
+
+def _snapshot_1688_chat_settings_modal(driver: Any) -> dict[str, Any] | None:
+    try:
+        value = driver.execute_script(_CHAT_SETTINGS_MODAL_SNAPSHOT_SCRIPT)
+    except (NoSuchWindowException, WebDriverException) as exc:
+        if _is_window_closed_error(exc):
+            raise
+        logger.debug("hello_1688_chat_settings_snapshot_failed", exc_info=True)
+        return None
+    except Exception:
+        logger.debug("hello_1688_chat_settings_snapshot_failed", exc_info=True)
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _validated_chat_settings_snapshot_counts(snapshot: dict[str, Any]) -> dict[str, int] | None:
+    counts: dict[str, int] = {}
+    for key in ("modalCount", "visibleModalCount", "optionCount", "confirmCount", "disabledConfirmCount"):
+        value = snapshot.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or int(value) != value or value < 0:
+            return None
+        counts[key] = int(value)
+    if counts["modalCount"] > counts["visibleModalCount"]:
+        return None
+    return counts
+
+
+def _click_known_modal_control_once(element: Any) -> bool:
+    if element is None:
+        return False
+    try:
+        element.click()
+        return True
+    except (NoSuchWindowException, WebDriverException) as exc:
+        if _is_window_closed_error(exc):
+            raise
+        logger.info("hello_1688_known_modal_control_click_failed category=webdriver")
+    except Exception:
+        logger.info("hello_1688_known_modal_control_click_failed category=unknown")
+    return False
+
+
+def _chat_settings_challenge_result(
+    category: str,
+    *,
+    modal_seen: bool,
+    web_option_found: bool = False,
+    web_option_selected: bool = False,
+) -> ChatSettingsModalCompletionResult:
+    return ChatSettingsModalCompletionResult(
+        status="login_required" if category == "login_required" else "manual_action_required",
+        modal_seen=modal_seen,
+        web_option_found=web_option_found,
+        web_option_selected=web_option_selected,
+        challenge_category=category,
+        confirm_effect="challenge",
+    )
+
+
+def complete_1688_chat_settings_modal(
+    driver: Any,
+    *,
+    handles_before: set[str] | None,
+    requested_offer_id: str | None,
+    product_tab_handle: str | None,
+    existing_chat_tab_handles: tuple[str, ...] = (),
+    visible_debug: bool = False,
+    flow_deadline: float | None = None,
+    detect_timeout_seconds: float = CHAT_WEB_VERSION_POPUP_TIMEOUT_SECONDS,
+    transition_timeout_seconds: float = CHAT_TAB_DISCOVERY_TIMEOUT_SECONDS,
+) -> ChatSettingsModalCompletionResult:
+    """Complete only the contextual 1688 chat-settings modal, once, fail closed."""
+
+    detect_deadline = time.monotonic() + _bounded_timeout(detect_timeout_seconds, flow_deadline)
+    snapshot: dict[str, Any] | None = None
+    snapshot_counts: dict[str, int] | None = None
+    while time.monotonic() <= detect_deadline:
+        _raise_if_total_timeout(flow_deadline)
+        snapshot = _snapshot_1688_chat_settings_modal(driver)
+        snapshot_counts = (
+            _validated_chat_settings_snapshot_counts(snapshot)
+            if snapshot is not None
+            else None
+        )
+        challenge = _visible_1688_challenge_category(driver)
+        if challenge:
+            return _chat_settings_challenge_result(
+                challenge,
+                modal_seen=bool(snapshot_counts and snapshot_counts["visibleModalCount"]),
+            )
+        if _is_strict_post_click_air_chat_url(_safe_driver_current_url(driver), requested_offer_id):
+            return ChatSettingsModalCompletionResult(status="strict_chat_verified", strict_chat_verified=True, confirm_effect="air_chat")
+        if snapshot is None:
+            break
+        if snapshot_counts is None:
+            break
+        if snapshot_counts["modalCount"] or snapshot_counts["visibleModalCount"]:
+            break
+        _sleep_until_poll_or_deadline(min(detect_deadline, time.monotonic() + FAST_SEARCH_POLL_SECONDS))
+
+    if snapshot is None:
+        return ChatSettingsModalCompletionResult(status="chat_settings_snapshot_failed")
+    if snapshot_counts is None:
+        return ChatSettingsModalCompletionResult(status="chat_settings_unknown")
+
+    modal_count = snapshot_counts["modalCount"]
+    visible_modal_count = snapshot_counts["visibleModalCount"]
+    _visible_1688_log(f"chat_settings_seen={str(modal_count > 0).lower()}", enabled=visible_debug)
+    if modal_count == 0:
+        if visible_modal_count:
+            return ChatSettingsModalCompletionResult(status="chat_settings_unknown", modal_seen=True)
+        return ChatSettingsModalCompletionResult(status="not_present")
+    if modal_count != 1 or visible_modal_count != 1:
+        return ChatSettingsModalCompletionResult(status="chat_settings_modal_ambiguous", modal_seen=True)
+
+    option_count = snapshot_counts["optionCount"]
+    option_found = option_count == 1
+    _visible_1688_log(f"web_option_found={str(option_found).lower()}", enabled=visible_debug)
+    if option_count == 0:
+        return ChatSettingsModalCompletionResult(status="chat_settings_web_option_not_found", modal_seen=True)
+    if option_count != 1:
+        return ChatSettingsModalCompletionResult(status="chat_settings_web_option_ambiguous", modal_seen=True)
+
+    option_selected = bool(snapshot.get("optionSelected"))
+    if not option_selected:
+        signature_before = str(snapshot.get("stateSignature") or "")
+        if not _click_known_modal_control_once(snapshot.get("optionElement")):
+            return ChatSettingsModalCompletionResult(status="chat_settings_web_option_click_failed", modal_seen=True, web_option_found=True)
+        verify_deadline = time.monotonic() + _bounded_timeout(1.5, flow_deadline)
+        while time.monotonic() <= verify_deadline:
+            _raise_if_total_timeout(flow_deadline)
+            verified_snapshot = _snapshot_1688_chat_settings_modal(driver)
+            if verified_snapshot is None:
+                return ChatSettingsModalCompletionResult(status="chat_settings_snapshot_failed", modal_seen=True, web_option_found=True)
+            verified_counts = _validated_chat_settings_snapshot_counts(verified_snapshot)
+            if verified_counts is None:
+                return ChatSettingsModalCompletionResult(status="chat_settings_unknown", modal_seen=True, web_option_found=True)
+            if verified_counts["modalCount"] == 1 and verified_counts["visibleModalCount"] == 1:
+                signature_after = str(verified_snapshot.get("stateSignature") or "")
+                if bool(verified_snapshot.get("optionSelected")) or signature_after != signature_before:
+                    option_selected = True
+                    snapshot = verified_snapshot
+                    break
+            _sleep_until_poll_or_deadline(min(verify_deadline, time.monotonic() + FAST_SEARCH_POLL_SECONDS))
+    _visible_1688_log(f"web_option_selected={str(option_selected).lower()}", enabled=visible_debug)
+    if not option_selected:
+        return ChatSettingsModalCompletionResult(status="chat_settings_web_option_selection_not_verified", modal_seen=True, web_option_found=True)
+
+    snapshot = _snapshot_1688_chat_settings_modal(driver)
+    if snapshot is None:
+        return ChatSettingsModalCompletionResult(status="chat_settings_snapshot_failed", modal_seen=True, web_option_found=True, web_option_selected=True)
+    snapshot_counts = _validated_chat_settings_snapshot_counts(snapshot)
+    if snapshot_counts is None:
+        return ChatSettingsModalCompletionResult(status="chat_settings_unknown", modal_seen=True, web_option_found=True, web_option_selected=True)
+    modal_count = snapshot_counts["modalCount"]
+    visible_modal_count = snapshot_counts["visibleModalCount"]
+    if modal_count != 1 or visible_modal_count != 1:
+        status = (
+            "chat_settings_modal_ambiguous"
+            if modal_count > 1 or visible_modal_count > 1
+            else "chat_settings_confirm_not_found"
+        )
+        return ChatSettingsModalCompletionResult(status=status, modal_seen=True, web_option_found=True, web_option_selected=True)
+    confirm_count = snapshot_counts["confirmCount"]
+    confirm_found = confirm_count == 1
+    _visible_1688_log(f"confirm_found={str(confirm_found).lower()}", enabled=visible_debug)
+    if confirm_count == 0:
+        return ChatSettingsModalCompletionResult(status="chat_settings_confirm_not_found", modal_seen=True, web_option_found=True, web_option_selected=True)
+    if confirm_count != 1:
+        return ChatSettingsModalCompletionResult(status="chat_settings_confirm_ambiguous", modal_seen=True, web_option_found=True, web_option_selected=True)
+
+    challenge = _visible_1688_challenge_category(driver)
+    if challenge:
+        return _chat_settings_challenge_result(challenge, modal_seen=True, web_option_found=True, web_option_selected=True)
+    if not _click_known_modal_control_once(snapshot.get("confirmElement")):
+        return ChatSettingsModalCompletionResult(status="confirm_no_effect", modal_seen=True, web_option_found=True, web_option_selected=True, confirm_found=True, confirm_effect="no_effect")
+    _visible_1688_log("confirm_clicked=true", enabled=visible_debug)
+
+    switched = _switch_to_newest_alive_or_chat_window(
+        driver,
+        set(handles_before or ()),
+        requested_offer_id=requested_offer_id,
+        visible_debug=visible_debug,
+        timeout_seconds=_bounded_timeout(transition_timeout_seconds, flow_deadline),
+        product_tab_handle=product_tab_handle,
+        existing_chat_tab_handles=existing_chat_tab_handles,
+    )
+    challenge = _visible_1688_challenge_category(driver)
+    if challenge:
+        result = _chat_settings_challenge_result(challenge, modal_seen=True, web_option_found=True, web_option_selected=True)
+        return replace(result, confirm_found=True, confirm_clicked=True)
+    strict_chat_verified = _is_strict_post_click_air_chat_url(_safe_driver_current_url(driver), requested_offer_id)
+    effect = "air_chat" if strict_chat_verified else ("no_effect" if _looks_like_product_url(_safe_driver_current_url(driver) or "") else "timeout")
+    _visible_1688_log(f"confirm_effect={effect}", enabled=visible_debug)
+    _update_1688_send_audit(
+        driver,
+        chat_settings_seen=True,
+        web_option_found=True,
+        web_option_selected=True,
+        confirm_found=True,
+        confirm_clicked=True,
+        confirm_effect=effect,
+        supplier_chat_capability_verified=strict_chat_verified,
+    )
+    return ChatSettingsModalCompletionResult(
+        status="completed" if strict_chat_verified else "confirm_no_effect",
+        modal_seen=True,
+        web_option_found=True,
+        web_option_selected=True,
+        confirm_found=True,
+        confirm_clicked=True,
+        strict_chat_verified=strict_chat_verified,
+        switched_to_chat_window=switched,
+        confirm_effect=effect,
+    )
+
+
+_KNOWN_AI_INQUIRY_ONBOARDING_SNAPSHOT_SCRIPT = r"""
+/* visible_1688_known_ai_inquiry_onboarding_snapshot */
+const normalize = (value) => String(value || "").replace(/\s+/g, " ").trim().toLowerCase();
+const compact = (value) => normalize(value).replace(/[\s:：!！.。?？_-]+/g, "");
+const textOf = (el) => normalize(el && (el.innerText || el.textContent || el.getAttribute("aria-label") || el.getAttribute("title") || el.value));
+const classOf = (el) => { const raw = el && (el.className || el.getAttribute("class") || ""); return typeof raw === "string" ? raw : String(raw && (raw.baseVal || raw.animVal) || ""); };
+const visible = (el) => { if (!el || !el.getBoundingClientRect) return false; const s = getComputedStyle(el), r = el.getBoundingClientRect(); return s.display !== "none" && s.visibility !== "hidden" && Number(s.opacity || "1") !== 0 && r.width > 0 && r.height > 0; };
+const enabled = (el) => Boolean(el && !el.disabled && el.getAttribute("aria-disabled") !== "true" && !/(^|\s)(disabled|is-disabled)(\s|$)/i.test(classOf(el)));
+const acknowledgementTexts = ["\u77e5\u9053\u4e86", "\u6211\u77e5\u9053\u4e86", "\u043f\u043e\u043d\u044f\u043b", "\u043f\u043e\u043d\u044f\u0442\u043d\u043e"];
+const closeTexts = ["close", "\u5173\u95ed", "\u0437\u0430\u043a\u0440\u044b\u0442\u044c", "x", "\u00d7"];
+const roots = [document];
+for (let index = 0; index < roots.length && roots.length < 64; index += 1) {
+  let nodes = []; try { nodes = Array.from(roots[index].querySelectorAll("*")); } catch (_) {}
+  for (const node of nodes) if (node.shadowRoot && !roots.includes(node.shadowRoot)) roots.push(node.shadowRoot);
+}
+const selector = "[role='dialog'],[aria-modal='true'],[class*='dialog'],[class*='Dialog'],[class*='modal'],[class*='Modal'],[class*='popup'],[class*='Popup']";
+const rawModals = [];
+for (const root of roots) {
+  let nodes = []; try { nodes = Array.from(root.querySelectorAll(selector)); } catch (_) {}
+  for (const modal of nodes) {
+    if (!visible(modal)) continue;
+    const text = textOf(modal);
+    if (text.includes("ai\u8be2\u76d8") && text.includes("\u529f\u80fd\u4e0a\u65b0")) rawModals.push(modal);
+  }
+}
+rawModals.sort((a, b) => { const ar = a.getBoundingClientRect(), br = b.getBoundingClientRect(); return ar.width * ar.height - br.width * br.height; });
+const modals = [];
+for (const modal of rawModals) if (!modals.some((chosen) => modal.contains(chosen))) modals.push(modal);
+if (modals.length !== 1) return {modalCount: modals.length, acknowledgementCount: 0, closeCount: 0};
+const modal = modals[0], acknowledgements = [], closes = [];
+for (const el of Array.from(modal.querySelectorAll("button,[role='button'],input[type='button'],[class*='close'],[class*='Close']"))) {
+  if (!visible(el) || !enabled(el)) continue;
+  const text = compact(textOf(el));
+  if (acknowledgementTexts.some((marker) => text === compact(marker))) acknowledgements.push(el);
+  const semanticClose = compact(el.getAttribute("aria-label") || el.getAttribute("title") || textOf(el));
+  if (closeTexts.some((marker) => semanticClose === compact(marker)) || /(^|[-_\s])(close)([-_\s]|$)/i.test(classOf(el))) closes.push(el);
+}
+const dismissal = acknowledgements.length === 1 ? acknowledgements[0] : (acknowledgements.length === 0 && closes.length === 1 ? closes[0] : null);
+return {modalCount: 1, acknowledgementCount: acknowledgements.length, closeCount: closes.length, dismissalElement: dismissal};
+"""
+
+
+def _snapshot_known_1688_ai_inquiry_onboarding(driver: Any) -> dict[str, Any] | None:
+    try:
+        value = driver.execute_script(_KNOWN_AI_INQUIRY_ONBOARDING_SNAPSHOT_SCRIPT)
+    except (NoSuchWindowException, WebDriverException) as exc:
+        if _is_window_closed_error(exc):
+            raise
+        logger.debug("hello_1688_ai_onboarding_snapshot_failed", exc_info=True)
+        return None
+    except Exception:
+        logger.debug("hello_1688_ai_onboarding_snapshot_failed", exc_info=True)
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def dismiss_known_1688_ai_inquiry_onboarding_if_present(
+    driver: Any,
+    *,
+    visible_debug: bool = False,
+    flow_deadline: float | None = None,
+    verify_timeout_seconds: float = 1.5,
+) -> KnownAiInquiryOnboardingResult:
+    snapshot = _snapshot_known_1688_ai_inquiry_onboarding(driver)
+    modal_count = _safe_int(snapshot.get("modalCount") if snapshot else 0)
+    if modal_count == 0:
+        return KnownAiInquiryOnboardingResult(status="not_present")
+    if modal_count != 1:
+        return KnownAiInquiryOnboardingResult(status="manual_action_required", modal_seen=True)
+
+    challenge = _visible_1688_challenge_category(driver)
+    if challenge:
+        return KnownAiInquiryOnboardingResult(
+            status="login_required" if challenge == "login_required" else "manual_action_required",
+            modal_seen=True,
+            challenge_category=challenge,
+        )
+
+    acknowledgement_count = _safe_int(snapshot.get("acknowledgementCount"))
+    close_count = _safe_int(snapshot.get("closeCount"))
+    ambiguous = acknowledgement_count > 1 or (acknowledgement_count == 0 and close_count > 1)
+    if ambiguous or snapshot.get("dismissalElement") is None:
+        return KnownAiInquiryOnboardingResult(status="manual_action_required", modal_seen=True)
+    if not _click_known_modal_control_once(snapshot.get("dismissalElement")):
+        return KnownAiInquiryOnboardingResult(status="onboarding_dismiss_failed", modal_seen=True)
+
+    deadline = time.monotonic() + _bounded_timeout(verify_timeout_seconds, flow_deadline)
+    while time.monotonic() <= deadline:
+        _raise_if_total_timeout(flow_deadline)
+        challenge = _visible_1688_challenge_category(driver)
+        if challenge:
+            return KnownAiInquiryOnboardingResult(
+                status="login_required" if challenge == "login_required" else "manual_action_required",
+                modal_seen=True,
+                dismissal_clicked=True,
+                challenge_category=challenge,
+            )
+        after = _snapshot_known_1688_ai_inquiry_onboarding(driver)
+        if _safe_int(after.get("modalCount") if after else 0) == 0:
+            _visible_1688_log("ai_inquiry_onboarding_dismissed=true", enabled=visible_debug)
+            return KnownAiInquiryOnboardingResult(status="dismissed", modal_seen=True, dismissal_clicked=True)
+        _sleep_until_poll_or_deadline(min(deadline, time.monotonic() + FAST_SEARCH_POLL_SECONDS))
+    return KnownAiInquiryOnboardingResult(
+        status="onboarding_dismiss_failed",
+        modal_seen=True,
+        dismissal_clicked=True,
+    )
+
+
 def _is_1688_web_version_underlying_product_text(text: str) -> bool:
     normalized = " ".join(str(text or "").split())
     return any(marker in normalized for marker in WEB_VERSION_UNDERLYING_PRODUCT_TEXT_MARKERS)
@@ -5725,11 +6162,6 @@ def _click_1688_web_version_exact_button(
     except Exception:
         logger.debug("hello_1688_web_version_exact_js_click_failed", exc_info=True)
 
-    if rect:
-        center_x = float(rect.get("x", 0.0) or 0.0) + float(rect.get("w", 0.0) or 0.0) / 2.0
-        center_y = float(rect.get("y", 0.0) or 0.0) + float(rect.get("h", 0.0) or 0.0) / 2.0
-        if _dispatch_1688_web_version_raw_coordinate_click(driver, center_x, center_y):
-            return "cdp"
     return ""
 
 
@@ -6837,108 +7269,90 @@ def _open_supplier_chat(
     )
     if fast_result.clicked:
         _visible_1688_log("chat_click_result=clicked", enabled=visible_debug)
-        web_version_result = _click_1688_web_version_popup_if_present(
+        chat_settings_result = complete_1688_chat_settings_modal(
             driver,
-            visible_debug=visible_debug,
+            handles_before=set(handles_before),
             requested_offer_id=requested_offer_id,
+            product_tab_handle=product_tab_handle or product_handle_before_click,
+            existing_chat_tab_handles=existing_chat_tab_handles,
+            visible_debug=visible_debug,
             flow_deadline=flow_deadline,
         )
-        if web_version_result.clicked:
-            _visible_1688_log("web_version_retry_help_click=true", enabled=visible_debug)
-            _sleep_until_poll_or_deadline(time.monotonic() + 1.0)
-            retry_result = click_supplier_help_button_fast(
-                driver,
-                visible_debug=visible_debug,
-                timeout_seconds=HELP_BUTTON_FAST_TIMEOUT_SECONDS,
-                flow_deadline=flow_deadline,
-            )
-            retry_chat_click_result = "clicked" if retry_result.clicked else (
-                "not_clicked" if retry_result.found else "chat_button_not_found"
-            )
-            _visible_1688_log(
-                f"web_version_retry_help_clicked={str(retry_result.clicked).lower()}",
-                enabled=visible_debug,
-            )
-            _visible_1688_log(
-                f"web_version_retry_chat_click_result={retry_chat_click_result}",
-                enabled=visible_debug,
-            )
-        else:
-            _visible_1688_log("web_version_retry_help_click=false", enabled=visible_debug)
-            _visible_1688_log("web_version_retry_chat_click_result=not_attempted", enabled=visible_debug)
-            if (
-                not web_version_result.detected
-                and visible_debug
-                and _should_attempt_1688_web_version_coordinate_fallback(
-                    driver,
-                    requested_offer_id=requested_offer_id,
-                )
-            ):
-                coordinate_result = _click_1688_web_version_coordinate_fallback(
-                    driver,
-                    visible_debug=visible_debug,
-                    flow_deadline=flow_deadline,
-                )
-                if coordinate_result.clicked:
-                    _visible_1688_log("web_version_coordinate_retry_help_click=true", enabled=visible_debug)
-                    _sleep_until_poll_or_deadline(time.monotonic() + 1.0)
-                    retry_result = click_supplier_help_button_fast(
-                        driver,
-                        visible_debug=visible_debug,
-                        timeout_seconds=HELP_BUTTON_FAST_TIMEOUT_SECONDS,
-                        flow_deadline=flow_deadline,
-                    )
-                    retry_chat_click_result = "clicked" if retry_result.clicked else (
-                        "not_clicked" if retry_result.found else "chat_button_not_found"
-                    )
-                    _visible_1688_log(
-                        f"web_version_coordinate_retry_chat_click_result={retry_chat_click_result}",
-                        enabled=visible_debug,
-                    )
-                    _update_1688_send_audit(
-                        driver,
-                        web_version_coordinate_retry_help_click=True,
-                        web_version_coordinate_retry_chat_click_result=retry_chat_click_result,
-                    )
-                else:
-                    _visible_1688_log("web_version_coordinate_retry_help_click=false", enabled=visible_debug)
-                    _visible_1688_log(
-                        "web_version_coordinate_retry_chat_click_result=not_attempted",
-                        enabled=visible_debug,
-                    )
-                    _update_1688_send_audit(
-                        driver,
-                        web_version_coordinate_retry_help_click=False,
-                        web_version_coordinate_retry_chat_click_result="not_attempted",
-                    )
-            else:
-                _visible_1688_log("web_version_coordinate_fallback_attempted=false", enabled=visible_debug)
-                _visible_1688_log("web_version_coordinate_fallback_clicked=false", enabled=visible_debug)
-                _visible_1688_log("web_version_coordinate_raw_click_attempted=false", enabled=visible_debug)
-                _visible_1688_log("web_version_coordinate_raw_click_points=[]", enabled=visible_debug)
-                _visible_1688_log("web_version_coordinate_raw_click_used_x=", enabled=visible_debug)
-                _visible_1688_log("web_version_coordinate_raw_click_used_y=", enabled=visible_debug)
-                _visible_1688_log("web_version_coordinate_raw_click_success=false", enabled=visible_debug)
-                _visible_1688_log("web_version_coordinate_retry_help_click=false", enabled=visible_debug)
+        if chat_settings_result.strict_chat_verified:
+            switched_to_chat_window = chat_settings_result.switched_to_chat_window
+            if not chat_settings_result.modal_seen:
+                handles_after_click = _safe_window_handles(driver)
                 _visible_1688_log(
-                    "web_version_coordinate_retry_chat_click_result=not_attempted",
+                    f"window_handles_after_click={handles_after_click if handles_after_click is not None else []}",
                     enabled=visible_debug,
                 )
-                _update_1688_send_audit(
+                _visible_1688_log("generic_chat_fallback_used=false", enabled=visible_debug)
+                switched_to_chat_window = _switch_to_newest_alive_or_chat_window(
                     driver,
-                    web_version_coordinate_fallback_attempted=False,
-                    web_version_coordinate_fallback_clicked=False,
-                    web_version_coordinate_fallback_failed=False,
-                    web_version_coordinate_fallback_reason="",
-                    web_version_coordinate_raw_click_attempted=False,
-                    web_version_coordinate_raw_click_points=[],
-                    web_version_coordinate_raw_click_used_x=None,
-                    web_version_coordinate_raw_click_used_y=None,
-                    web_version_coordinate_raw_click_success=False,
-                    web_version_coordinate_click_rejected_underlying_text="",
-                    web_version_coordinate_retry_help_click=False,
-                    web_version_coordinate_retry_chat_click_result="not_attempted",
+                    set(handles_before),
+                    requested_offer_id=requested_offer_id,
+                    visible_debug=visible_debug,
+                    timeout_seconds=_bounded_timeout(CHAT_TAB_DISCOVERY_TIMEOUT_SECONDS, flow_deadline),
+                    product_tab_handle=product_tab_handle or product_handle_before_click,
+                    existing_chat_tab_handles=existing_chat_tab_handles,
                 )
+            return replace(
+                _chat_state_after_attempt(
+                    driver,
+                    switched=switched_to_chat_window,
+                    requested_offer_id=requested_offer_id,
+                    wrong_click_check=True,
+                    handles_before_click=set(handles_before),
+                    product_handle_before_click=product_handle_before_click,
+                    visible_debug=visible_debug,
+                ),
+                open_method=(
+                    "chat_settings_confirm"
+                    if chat_settings_result.modal_seen
+                    else "direct_help_transition"
+                ),
+            )
+        if chat_settings_result.status != "not_present":
+            return ChatOpenResult(
+                success=False,
+                reason=chat_settings_result.status,
+                supplier_chat_url=_safe_driver_current_url(driver),
+                open_method=(
+                    "chat_settings_confirm"
+                    if chat_settings_result.modal_seen
+                    else "chat_settings_inspection"
+                ),
+                chat_handle=_safe_current_window_handle(driver),
+            )
+        _visible_1688_log("web_version_retry_help_click=false", enabled=visible_debug)
+        _visible_1688_log("web_version_retry_chat_click_result=not_attempted", enabled=visible_debug)
+        _visible_1688_log("web_version_coordinate_fallback_attempted=false", enabled=visible_debug)
+        _visible_1688_log("web_version_coordinate_fallback_clicked=false", enabled=visible_debug)
+        _visible_1688_log("web_version_coordinate_raw_click_attempted=false", enabled=visible_debug)
+        _visible_1688_log("web_version_coordinate_raw_click_points=[]", enabled=visible_debug)
+        _visible_1688_log("web_version_coordinate_raw_click_used_x=", enabled=visible_debug)
+        _visible_1688_log("web_version_coordinate_raw_click_used_y=", enabled=visible_debug)
+        _visible_1688_log("web_version_coordinate_raw_click_success=false", enabled=visible_debug)
+        _visible_1688_log("web_version_coordinate_retry_help_click=false", enabled=visible_debug)
+        _visible_1688_log(
+            "web_version_coordinate_retry_chat_click_result=not_attempted",
+            enabled=visible_debug,
+        )
+        _update_1688_send_audit(
+            driver,
+            web_version_coordinate_fallback_attempted=False,
+            web_version_coordinate_fallback_clicked=False,
+            web_version_coordinate_fallback_failed=False,
+            web_version_coordinate_fallback_reason="",
+            web_version_coordinate_raw_click_attempted=False,
+            web_version_coordinate_raw_click_points=[],
+            web_version_coordinate_raw_click_used_x=None,
+            web_version_coordinate_raw_click_used_y=None,
+            web_version_coordinate_raw_click_success=False,
+            web_version_coordinate_click_rejected_underlying_text="",
+            web_version_coordinate_retry_help_click=False,
+            web_version_coordinate_retry_chat_click_result="not_attempted",
+        )
         handles_after_click = _safe_window_handles(driver)
         _visible_1688_log(
             f"window_handles_after_click={handles_after_click if handles_after_click is not None else []}",
@@ -7073,14 +7487,36 @@ def _retry_right_floating_customer_service_after_seller_card_failure(
         return None
 
     _visible_1688_log("chat_open_method=right_floating_customer_service", enabled=visible_debug)
-    switched = _switch_to_newest_alive_or_chat_window(
+    chat_settings_result = complete_1688_chat_settings_modal(
         driver,
-        set(handles_before_retry),
+        handles_before=set(handles_before_retry),
         requested_offer_id=requested_offer_id,
-        visible_debug=visible_debug,
-        timeout_seconds=_bounded_timeout(CHAT_TAB_DISCOVERY_TIMEOUT_SECONDS, flow_deadline),
         product_tab_handle=product_handle_before_click,
         existing_chat_tab_handles=existing_chat_tab_handles,
+        visible_debug=visible_debug,
+        flow_deadline=flow_deadline,
+    )
+    if (
+        not chat_settings_result.strict_chat_verified
+        and chat_settings_result.status != "not_present"
+    ):
+        return ChatOpenResult(
+            success=False,
+            reason=chat_settings_result.status,
+            supplier_chat_url=_safe_driver_current_url(driver),
+            open_method="right_floating_customer_service",
+            chat_handle=_safe_current_window_handle(driver),
+        )
+    switched = chat_settings_result.switched_to_chat_window if chat_settings_result.strict_chat_verified else (
+        _switch_to_newest_alive_or_chat_window(
+            driver,
+            set(handles_before_retry),
+            requested_offer_id=requested_offer_id,
+            visible_debug=visible_debug,
+            timeout_seconds=_bounded_timeout(CHAT_TAB_DISCOVERY_TIMEOUT_SECONDS, flow_deadline),
+            product_tab_handle=product_handle_before_click,
+            existing_chat_tab_handles=existing_chat_tab_handles,
+        )
     )
     chat_result = _chat_state_after_attempt(
         driver,
@@ -7674,6 +8110,60 @@ def send_message_in_open_1688_chat(
         return _finish_chat_send_step(
             False,
             "chat_open_failed",
+            supplier_chat_url,
+            visible_debug=visible_debug,
+            step_started=step_started,
+        )
+
+    strict_air_chat_verified = _is_strict_post_click_air_chat_url(
+        supplier_chat_url,
+        requested_offer_id,
+    )
+    if not strict_air_chat_verified:
+        _update_1688_send_audit(driver, supplier_chat_capability_verified=False)
+        return _finish_chat_send_step(
+            False,
+            "chat_open_failed",
+            supplier_chat_url,
+            visible_debug=visible_debug,
+            step_started=step_started,
+        )
+
+    _update_1688_send_audit(driver, supplier_chat_capability_verified=True)
+    challenge = _visible_1688_challenge_category(driver)
+    if challenge:
+        result = "login_required" if challenge == "login_required" else "manual_action_required"
+        return _finish_chat_send_step(
+            False,
+            result,
+            supplier_chat_url,
+            visible_debug=visible_debug,
+            step_started=step_started,
+        )
+    onboarding = dismiss_known_1688_ai_inquiry_onboarding_if_present(
+        driver,
+        visible_debug=visible_debug,
+        flow_deadline=send_step_deadline,
+    )
+    _update_1688_send_audit(
+        driver,
+        ai_inquiry_onboarding_seen=onboarding.modal_seen,
+        ai_inquiry_onboarding_dismissed=onboarding.status == "dismissed",
+    )
+    if onboarding.status not in {"not_present", "dismissed"}:
+        return _finish_chat_send_step(
+            False,
+            onboarding.status,
+            supplier_chat_url,
+            visible_debug=visible_debug,
+            step_started=step_started,
+        )
+    challenge = _visible_1688_challenge_category(driver)
+    if challenge:
+        result = "login_required" if challenge == "login_required" else "manual_action_required"
+        return _finish_chat_send_step(
+            False,
+            result,
             supplier_chat_url,
             visible_debug=visible_debug,
             step_started=step_started,
@@ -11987,7 +12477,7 @@ def switch_to_active_1688_chat_window(
         active_window = _switch_to_alive_handle(driver, active_handle)
         active_url = active_window.current_url or ""
         if active_window.success and _looks_like_active_1688_chat_url(active_url):
-            if _url_is_wrong_requested_offer(active_url, requested_offer_id):
+            if requested_offer_id and not _chat_url_matches_offer_id(active_url, requested_offer_id):
                 _log_wrong_product_tab(active_url, requested_offer_id, visible_debug=visible_debug)
                 return AliveWindowResult(
                     success=False,
@@ -13479,6 +13969,36 @@ def _element_tag_name(driver: Any, element: Any) -> str:
         return str(_safe_element_attribute(element, "tagName") or "").lower()
 
 
+def _post_click_url_categories(url: str | None) -> tuple[str, str]:
+    try:
+        parsed = urlparse(str(url or ""))
+    except ValueError:
+        return "invalid", "invalid"
+    host = (parsed.hostname or "").casefold()
+    path = (parsed.path or "").casefold()
+    if host == "air.1688.com":
+        host_category = "air_1688"
+    elif host == "detail.1688.com":
+        host_category = "detail_1688"
+    elif host in {"login.1688.com", "login.taobao.com"}:
+        host_category = "auth"
+    elif host.endswith(".1688.com"):
+        host_category = "other_1688"
+    else:
+        host_category = "other" if host else "blank"
+    if "def_cbu_web_im_core" in path:
+        path_category = "def_cbu_web_im_core"
+    elif "def_cbu_web_im" in path:
+        path_category = "def_cbu_web_im"
+    elif re.fullmatch(r"/offer/\d+\.html", path):
+        path_category = "product_offer"
+    elif _contains_non_chat_url_marker(path):
+        path_category = "rejected_non_chat"
+    else:
+        path_category = "other"
+    return host_category, path_category
+
+
 def _switch_to_newest_alive_or_chat_window(
     driver: Any,
     handles_before: set[str],
@@ -13489,15 +14009,39 @@ def _switch_to_newest_alive_or_chat_window(
     product_tab_handle: str | None = None,
     existing_chat_tab_handles: tuple[str, ...] = (),
 ) -> bool:
+    poll_started = time.monotonic()
     deadline = time.monotonic() + timeout_seconds
     newest_non_chat_window: AliveWindowResult | None = None
     newest_wrong_chat_window: AliveWindowResult | None = None
+    poll_count = 0
+    last_handles: tuple[str, ...] | None = None
+    last_handle_states: dict[str, tuple[Any, ...]] = {}
+
+    def log_summary(*, strict_chat_verified: bool) -> None:
+        final_url = _safe_driver_current_url(driver) or ""
+        host_category, path_category = _post_click_url_categories(final_url)
+        _visible_1688_log(
+            "post_click_poll_summary "
+            f"poll_count={poll_count} "
+            f"elapsed_ms={int((time.monotonic() - poll_started) * 1000)} "
+            f"final_host_category={host_category} "
+            f"final_path_category={path_category} "
+            f"handle_count={len(_safe_window_handles(driver) or [])} "
+            f"strict_chat_verified={str(strict_chat_verified).lower()}",
+            enabled=visible_debug,
+        )
+
     _visible_1688_log("post_click_poll_started=true", enabled=visible_debug)
     while time.monotonic() <= deadline:
+        poll_count += 1
         handles = _safe_window_handles(driver)
         if handles is None:
+            log_summary(strict_chat_verified=False)
             return False
-        _visible_1688_log(f"post_click_all_handles={handles}", enabled=visible_debug)
+        handles_state = tuple(handles)
+        if handles_state != last_handles:
+            _visible_1688_log(f"post_click_all_handles={handles}", enabled=visible_debug)
+            last_handles = handles_state
         handle_indexes = {handle: index for index, handle in enumerate(handles)}
         new_handles = [handle for handle in handles if handle not in handles_before]
         candidate_handles = _unique_handles(
@@ -13512,27 +14056,29 @@ def _switch_to_newest_alive_or_chat_window(
             if handle not in handles:
                 continue
             window = _switch_to_alive_handle(driver, handle)
-            _log_inspected_window_handle(
-                window,
-                index=handle_indexes.get(handle, -1),
-                is_new=handle not in handles_before,
-                visible_debug=visible_debug,
+            host_category, path_category = _post_click_url_categories(window.current_url)
+            is_valid_chat = bool(
+                window.success
+                and _is_strict_post_click_air_chat_url(window.current_url or "", requested_offer_id)
             )
+            handle_state = (window.success, window.reason, host_category, path_category, is_valid_chat)
+            state_changed = last_handle_states.get(handle) != handle_state
+            if state_changed:
+                last_handle_states[handle] = handle_state
+                _visible_1688_log(
+                    "post_click_handle_state "
+                    f"index={handle_indexes.get(handle, -1)} "
+                    f"handle={handle} "
+                    f"is_new={str(handle not in handles_before).lower()} "
+                    f"host_category={host_category} "
+                    f"path_category={path_category} "
+                    f"strict_chat_verified={str(is_valid_chat).lower()}",
+                    enabled=visible_debug,
+                )
             if not window.success:
-                _visible_1688_log("post_click_handle_url=", enabled=visible_debug)
-                _visible_1688_log("post_click_handle_title=", enabled=visible_debug)
-                _visible_1688_log("post_click_handle_is_valid_chat=false", enabled=visible_debug)
                 continue
             current_url = window.current_url or ""
             current_title = window.current_title or ""
-            is_valid_chat = _is_strict_post_click_air_chat_url(current_url, requested_offer_id)
-            _visible_1688_log(f"post_click_handle={handle}", enabled=visible_debug)
-            _visible_1688_log(f"post_click_handle_url={current_url}", enabled=visible_debug)
-            _visible_1688_log(f"post_click_handle_title={_log_value(current_title, 160)}", enabled=visible_debug)
-            _visible_1688_log(
-                f"post_click_handle_is_valid_chat={str(is_valid_chat).lower()}",
-                enabled=visible_debug,
-            )
             if not is_valid_chat:
                 if handle not in handles_before:
                     newest_non_chat_window = window
@@ -13540,18 +14086,18 @@ def _switch_to_newest_alive_or_chat_window(
                         _visible_1688_log("selected_chat_handle=", enabled=visible_debug)
                         _visible_1688_log("selected_chat_url=", enabled=visible_debug)
                         _visible_1688_log("selected_chat_matches_offer_id=false", enabled=visible_debug)
+                        log_summary(strict_chat_verified=False)
                         return False
                 if is_1688_chat_url(current_url):
                     newest_wrong_chat_window = window
                 continue
-            _visible_1688_log(f"new_page_url_if_any={current_url}", enabled=visible_debug)
             matches_offer_id = _chat_url_matches_offer_id(current_url, requested_offer_id)
             _visible_1688_log(
-                f"chat_handle_candidate={handle} url={current_url} matches_offer_id={str(matches_offer_id).lower()}",
+                f"chat_handle_candidate={handle} matches_offer_id={str(matches_offer_id).lower()}",
                 enabled=visible_debug,
             )
             _visible_1688_log(f"selected_chat_handle={handle}", enabled=visible_debug)
-            _visible_1688_log(f"selected_chat_url={current_url}", enabled=visible_debug)
+            _visible_1688_log(f"selected_chat_url={_safe_url(current_url)}", enabled=visible_debug)
             _visible_1688_log(
                 f"selected_chat_matches_offer_id={str(matches_offer_id).lower()}",
                 enabled=visible_debug,
@@ -13563,6 +14109,7 @@ def _switch_to_newest_alive_or_chat_window(
                 requested_offer_id=requested_offer_id,
                 visible_debug=visible_debug,
             )
+            log_summary(strict_chat_verified=True)
             return window.handle not in handles_before
         _sleep_until_poll_or_deadline(deadline)
     if newest_wrong_chat_window and newest_wrong_chat_window.handle:
@@ -13572,6 +14119,7 @@ def _switch_to_newest_alive_or_chat_window(
         _visible_1688_log("selected_chat_handle=", enabled=visible_debug)
         _visible_1688_log("selected_chat_url=", enabled=visible_debug)
         _visible_1688_log("selected_chat_matches_offer_id=false", enabled=visible_debug)
+        log_summary(strict_chat_verified=False)
         return False
     if newest_non_chat_window and newest_non_chat_window.handle:
         _visible_1688_log(
@@ -13586,6 +14134,7 @@ def _switch_to_newest_alive_or_chat_window(
     _visible_1688_log("selected_chat_handle=", enabled=visible_debug)
     _visible_1688_log("selected_chat_url=", enabled=visible_debug)
     _visible_1688_log("selected_chat_matches_offer_id=false", enabled=visible_debug)
+    log_summary(strict_chat_verified=False)
     return False
 
 
@@ -13847,8 +14396,11 @@ def _should_close_stale_1688_product_tab(url: str | None, requested_offer_id: st
 
 
 def _is_air_1688_chat_tab(url: str | None) -> bool:
-    lowered = (url or "").lower()
-    return "air.1688.com" in lowered and is_1688_chat_url(url)
+    try:
+        host = (urlparse(str(url or "")).hostname or "").casefold()
+    except ValueError:
+        return False
+    return host == "air.1688.com" and is_1688_chat_url(url)
 
 
 def _is_matching_air_1688_chat_tab(url: str | None, requested_offer_id: str | None) -> bool:
@@ -13864,11 +14416,12 @@ def _is_strict_post_click_air_chat_url(url: str | None, requested_offer_id: str 
         parsed = urlparse(url)
     except ValueError:
         return False
-    host = parsed.netloc.casefold()
+    host = (parsed.hostname or "").casefold()
     path = parsed.path.casefold()
-    if "air.1688.com" not in host:
+    if host != "air.1688.com":
         return False
-    if "def_cbu_web_im" not in path and "def_cbu_web_im_core" not in path:
+    path_segments = {segment for segment in path.split("/") if segment}
+    if not path_segments.intersection({"def_cbu_web_im", "def_cbu_web_im_core"}):
         return False
     return _chat_url_matches_offer_id(url, requested_offer_id)
 
@@ -14125,12 +14678,36 @@ def _chat_url_strictly_matches_offer_id(chat_url: str, offer_id: str | None) -> 
 def _chat_url_matches_offer_id(chat_url: str, offer_id: str | None) -> bool:
     if not offer_id:
         return True
-    if offer_id in chat_url:
-        return True
-
-    parsed = urlparse(chat_url)
-    query_values = [value for values in parse_qs(parsed.query).values() for value in values]
-    return any(offer_id in value for value in query_values)
+    try:
+        parsed = urlparse(chat_url)
+    except ValueError:
+        return False
+    observed_offer_ids: set[str] = set()
+    path_match = re.search(r"/offer/(\d+)(?:\.html)?", parsed.path)
+    if path_match:
+        observed_offer_ids.add(path_match.group(1))
+    query = parse_qs(parsed.query)
+    for key in ("offerId", "offerid", "offer_id", "itemId", "itemid", "item_id", "id"):
+        for value in query.get(key, ()):
+            if str(value).isdigit():
+                observed_offer_ids.add(str(value))
+    for values in query.values():
+        for value in values:
+            nested_match = re.search(r"/offer/(\d+)(?:\.html)?", str(value))
+            if nested_match:
+                observed_offer_ids.add(nested_match.group(1))
+    for value in query.get("sourceValue", ()):
+        try:
+            structured_source = json.loads(str(value))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+        if not isinstance(structured_source, dict):
+            continue
+        for key in ("offerId", "offerid", "offer_id", "itemId", "itemid", "item_id", "id"):
+            structured_offer_id = structured_source.get(key)
+            if str(structured_offer_id).isdigit():
+                observed_offer_ids.add(str(structured_offer_id))
+    return observed_offer_ids == {str(offer_id)}
 
 
 def _safe_url(url: str) -> str:

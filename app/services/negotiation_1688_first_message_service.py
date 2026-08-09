@@ -146,6 +146,7 @@ class NegotiationFirstMessageService:
             supplier_message_hash=f"initial:{offer_id or normalized_product_url}",
             draft_kind="initial_contact",
             target_url=normalized_product_url,
+            source_provenance=identity.source_provenance if identity else None,
         )
         if pending is None:
             await update_negotiation_task(
