@@ -167,7 +167,10 @@ async def _approved_send_dependencies(*, session: Any, task_id: int, telegram_us
     assert approval is not None
 
     async def auth_loader(_telegram_user_id: int):
-        return SimpleNamespace(auth_status=User1688AuthStatus.CONNECTED.value)
+        return SimpleNamespace(
+            auth_status=User1688AuthStatus.CONNECTED.value,
+            production_uc_verified=True,
+        )
 
     async def mode_loader(**kwargs: Any):
         return SimpleNamespace(mode="manual")

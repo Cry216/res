@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app.browser.hello_1688 import send_1688_message_with_uc, send_saved_1688_chat_message_with_uc
+from app.browser.profile_identity import resolve_browser_profile_identity
 from app.db.repositories import (
     claim_approved_pending_1688_send,
     get_effective_negotiation_autonomy_mode,
@@ -21,6 +22,7 @@ from app.db.models import User1688AuthStatus
 from app.services.browser_profile_lock import acquire_1688_browser_profile_lock
 from app.services.negotiation_send_policy import evaluate_1688_send_policy
 from app.services.supplier_message_planner import parse_strict_1688_product_identity
+from app.services.user_1688_session_service import is_production_uc_verified
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,6 +202,10 @@ class Send1688ReplyService:
         buyer_workspace_connected = (
             str(getattr(auth_session, "auth_status", "") or "") == User1688AuthStatus.CONNECTED.value
         )
+        if resolve_browser_profile_identity(telegram_user_id).commercial:
+            buyer_workspace_connected = bool(
+                buyer_workspace_connected and is_production_uc_verified(auth_session)
+            )
         if not buyer_workspace_connected:
             return Send1688ReplyOutcome(
                 task_id=task_id,

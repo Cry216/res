@@ -509,7 +509,10 @@ def _manual_send_service(
         }
 
     async def auth_loader(_telegram_user_id: int) -> Any:
-        return SimpleNamespace(auth_status="connected")
+        return SimpleNamespace(
+            auth_status="connected",
+            production_uc_verified=True,
+        )
 
     async def mode_loader(**kwargs: Any) -> Any:
         return SimpleNamespace(mode="manual")

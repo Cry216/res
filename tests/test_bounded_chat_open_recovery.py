@@ -453,7 +453,10 @@ def test_canonical_approved_initial_send_retries_browser_open_inside_one_claim(
         return task, pending
 
     async def auth_loader(_telegram_user_id):
-        return SimpleNamespace(auth_status=User1688AuthStatus.CONNECTED.value)
+        return SimpleNamespace(
+            auth_status=User1688AuthStatus.CONNECTED.value,
+            production_uc_verified=True,
+        )
 
     async def mode_loader(**_kwargs):
         return SimpleNamespace(mode="manual")

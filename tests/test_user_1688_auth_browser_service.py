@@ -581,6 +581,20 @@ _EMAIL_CHALLENGE_BODY = (
 )
 
 
+@pytest.fixture(autouse=True)
+def _exercise_legacy_playwright_connect_engine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """This historical module validates the retained rollback implementation.
+
+    Commercial UC-default orchestration is covered separately by the Phase 2
+    integration tests. Pinning the legacy engine here prevents these Playwright
+    fakes from accidentally starting a real UC browser.
+    """
+
+    monkeypatch.setenv("SUPPLIER_1688_COMMERCIAL_CONNECT_ENGINE", "playwright")
+
+
 def _email_request_locators(*controls: FakeActionLocator) -> dict[str, list[FakeActionLocator]]:
     return {
         broker_module._EMAIL_CODE_REQUEST_SELECTOR: list(controls),
@@ -9088,12 +9102,14 @@ def test_auth_browser_html_has_separate_qr_refresh_and_full_screenshot_link() ->
     assert "Refresh status" in html
     assert "Refresh 1688 QR" in html
     assert "Open full screenshot" in html
-    assert "/auth/1688/safe-token/screenshot" in html
-    assert "/auth/1688/safe-token/refresh-qr" in html
-    assert "/auth/1688/safe-token/start-fresh-qr" in html
-    assert "/auth/1688/safe-token/restart" in html
-    assert "/auth/1688/safe-token/check-login" in html
-    assert "/auth/1688/safe-token/check-workspace" in html
+    assert "safe-token" not in html
+    assert "const authBasePath=window.location.pathname" in html
+    assert "const screenshotUrl=authBasePath+'/screenshot'" in html
+    assert "const refreshQrUrl=authBasePath+'/refresh-qr'" in html
+    assert "const freshQrUrl=authBasePath+'/start-fresh-qr'" in html
+    assert "const restartUrl=authBasePath+'/restart'" in html
+    assert "const checkLoginUrl=authBasePath+'/check-login'" in html
+    assert "const checkWorkspaceUrl=authBasePath+'/check-workspace'" in html
     assert '>Check login now</button>' in html
     assert "I confirmed login on my phone / Check login now" in html
     assert "I completed phone binding / Check login now" in html
@@ -9107,8 +9123,8 @@ def test_auth_browser_html_has_separate_qr_refresh_and_full_screenshot_link() ->
     assert "Request verification code" in html
     assert "Enter 6-digit code" in html
     assert "Confirm code" in html
-    assert "/auth/1688/safe-token/email-verification/request-code" in html
-    assert "/auth/1688/safe-token/email-verification/submit-code" in html
+    assert "requestEmailCodeUrl=authBasePath+'/email-verification/request-code'" in html
+    assert "submitEmailCodeUrl=authBasePath+'/email-verification/submit-code'" in html
     assert "X-1688-Auth-Action" in html
     assert "'fresh-qr'" in html
     assert "method:'POST'" in html

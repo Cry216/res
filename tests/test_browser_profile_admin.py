@@ -90,7 +90,7 @@ def test_non_admin_cannot_use_browser_profile_commands(monkeypatch) -> None:
 @pytest.mark.parametrize(
     ("auth_status", "expected_login_status"),
     (
-        ("connected", "connected"),
+        ("connected", "DB connected; production UC verification required"),
         ("waiting_for_login", "waiting for login"),
         ("expired", "expired"),
         ("failed", "failed"),
@@ -133,6 +133,7 @@ def test_admin_can_get_status_without_launching_browser(
         assert "admin allowed: yes" in message.answers[0]
         assert f"auth status from DB: {auth_status}" in message.answers[0]
         assert f"1688 login status: {expected_login_status}" in message.answers[0]
+        assert "production UC verified: no" in message.answers[0]
         assert "auth runtime visibility: unavailable in Telegram process" in message.answers[0]
         assert "exact-profile browser running: no" in message.answers[0]
         assert "runtime/browser assessment: runtime_missing_no_browser" in message.answers[0]
@@ -140,6 +141,16 @@ def test_admin_can_get_status_without_launching_browser(
         assert admin_logs.NO_1688_ACTION_TEXT in message.answers[0]
 
     asyncio.run(run())
+
+
+def test_login_status_requires_production_uc_marker() -> None:
+    assert admin_logs._login_status_text("connected") == (
+        "DB connected; production UC verification required"
+    )
+    assert admin_logs._login_status_text(
+        "connected",
+        production_uc_verified=True,
+    ) == "connected (fresh production UC verified)"
 
 
 def test_browser_status_reports_api_or_stale_runtime_without_using_bot_local_broker(

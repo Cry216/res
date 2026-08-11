@@ -12,7 +12,12 @@ import app.services.production_1688_auth_service as production_auth
 from app.browser.profile_identity import resolve_browser_profile_identity
 from app.browser.uc_profile_session import UcProfileSession
 from app.db.models import Base, User1688AuthStatus
-from app.db.repositories import get_user_1688_session, mark_user_1688_connected, mark_user_1688_reauth_required
+from app.db.repositories import (
+    PRODUCTION_UC_VERIFIED_MARKER,
+    get_user_1688_session,
+    mark_user_1688_connected,
+    mark_user_1688_reauth_required,
+)
 from app.services.production_1688_auth_service import (
     ProductionAuthEvidence,
     ProductionAuthVerificationResult,
@@ -60,7 +65,7 @@ def test_strong_fresh_uc_workspace_evidence_is_connected(commercial_identity) ->
             ProductionAuthEvidence(
                 current_url="https://login.taobao.com/",
                 body_text="\u626b\u7801\u767b\u5f55",
-                challenge_categories=("qr",),
+                challenge_categories=("qr_login",),
             ),
             "qr_login",
         ),
@@ -189,10 +194,16 @@ def test_fresh_uc_result_promotes_connected(
     monkeypatch: pytest.MonkeyPatch,
     commercial_identity,
 ) -> None:
-    writes: list[tuple[int, object]] = []
+    writes: list[tuple[int, object, bool]] = []
 
-    async def connected(*, telegram_user_id: int, connected_at, session=None):
-        writes.append((telegram_user_id, session))
+    async def connected(
+        *,
+        telegram_user_id: int,
+        connected_at,
+        production_verified: bool = False,
+        session=None,
+    ):
+        writes.append((telegram_user_id, session, production_verified))
 
     monkeypatch.setattr(production_auth, "mark_user_1688_connected", connected)
     verification = ProductionAuthVerificationResult(
@@ -211,7 +222,7 @@ def test_fresh_uc_result_promotes_connected(
 
     assert applied.applied is True
     assert applied.status == "connected"
-    assert writes == [(42, None)]
+    assert writes == [(42, None, True)]
 
 
 @pytest.mark.parametrize("reason", ["login_required", "qr_login"])
@@ -297,6 +308,33 @@ def test_reauth_required_is_stored_without_schema_migration(
         assert stored.auth_status == User1688AuthStatus.REAUTH_REQUIRED.value
         assert stored.auth_completed_at is None
         assert stored.last_auth_error == "login_required"
+        await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_production_uc_connected_marker_distinguishes_legacy_connected_row(
+    commercial_identity,
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'verified.db'}")
+        Session = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with Session() as session:
+            legacy = await mark_user_1688_connected(
+                telegram_user_id=41,
+                session=session,
+            )
+            verified = await mark_user_1688_connected(
+                telegram_user_id=42,
+                production_verified=True,
+                session=session,
+            )
+            await session.commit()
+        assert legacy.last_auth_error is None
+        assert verified.last_auth_error == PRODUCTION_UC_VERIFIED_MARKER
         await engine.dispose()
 
     asyncio.run(scenario())

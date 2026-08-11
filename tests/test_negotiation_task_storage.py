@@ -162,6 +162,8 @@ def _assert_auth_1688_page_hides_secrets(
     auth_session: User1688AuthSession | None = None,
 ) -> None:
     assert "token_hash" not in html
+    if raw_token is not None:
+        assert raw_token not in html
     if auth_session is not None:
         assert auth_session.token_hash not in html
         assert auth_session.profile_dir not in html

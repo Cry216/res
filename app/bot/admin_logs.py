@@ -11,7 +11,10 @@ from app.browser.profile_1688_admin import (
     get_browser_profile_status_1688,
 )
 from app.services.local_owner_log_service import local_owner_log_service
-from app.services.user_1688_session_service import user_1688_session_service
+from app.services.user_1688_session_service import (
+    is_production_uc_verified,
+    user_1688_session_service,
+)
 
 router = Router()
 
@@ -119,10 +122,15 @@ async def browser_status_1688_handler(message: Message) -> None:
         if latest_method is not None:
             latest_auth_session = await latest_method(telegram_user_id)
         db_auth_status = str(user_session.auth_status or "not_connected").strip()
-        login_status = _login_status_text(db_auth_status)
+        production_uc_verified = is_production_uc_verified(user_session)
+        login_status = _login_status_text(
+            db_auth_status,
+            production_uc_verified=production_uc_verified,
+        )
     except Exception:
         db_auth_status = "unavailable"
         login_status = "login required / not connected"
+        production_uc_verified = False
         latest_auth_session = None
 
     exact_profile_browser_running = bool(status.matching_process_ids)
@@ -146,6 +154,7 @@ async def browser_status_1688_handler(message: Message) -> None:
         f"- profile dir exists: {_yes_no(status.profile_dir_exists)}\n"
         f"- auth status from DB: {db_auth_status}\n"
         f"- 1688 login status: {login_status}\n"
+        f"- production UC verified: {_yes_no(production_uc_verified)}\n"
         f"- latest auth session status: {getattr(latest_auth_session, 'status', None) or 'none'}\n"
         "- auth runtime visibility: unavailable in Telegram process\n"
         f"- exact-profile browser running: {_yes_no(exact_profile_browser_running)}\n"
@@ -211,10 +220,18 @@ def _yes_no(value: bool) -> str:
     return "yes" if value else "no"
 
 
-def _login_status_text(auth_status: str) -> str:
+def _login_status_text(
+    auth_status: str,
+    *,
+    production_uc_verified: bool = False,
+) -> str:
     normalized = str(auth_status or "").strip()
     if normalized == "connected":
-        return "connected"
+        return (
+            "connected (fresh production UC verified)"
+            if production_uc_verified
+            else "DB connected; production UC verification required"
+        )
     if normalized in {"auth_link_pending", "waiting_for_login"}:
         return "waiting for login"
     if normalized == "expired":

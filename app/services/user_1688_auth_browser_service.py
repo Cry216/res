@@ -21,6 +21,14 @@ from app.browser.profile_identity import resolve_browser_profile_identity
 from app.db.models import User1688AuthSessionStatus
 from app.db.repositories import get_latest_user_1688_auth_session, resolve_user_1688_profile_dir
 from app.services.browser_profile_lock import acquire_1688_browser_profile_lock
+from app.services.interactive_connect_access import interactive_connect_access_registry
+from app.services.production_1688_auth_service import apply_production_auth_verification
+from app.services.uc_connect_service import (
+    InteractiveConnectObservation,
+    InteractiveConnectOutcome,
+    UcInteractiveConnectOwner,
+    configured_interactive_1688_display,
+)
 import app.services.user_1688_session_service as user_1688_session_service
 from app.services.user_1688_session_service import (
     User1688AuthSessionView,
@@ -619,6 +627,9 @@ class AuthBrowserStatusView:
     masked_email: str | None = None
     email_code_request_cooldown_seconds: int = 0
     post_otp_reason_code: str | None = None
+    connect_engine: Literal["playwright", "uc"] = "playwright"
+    interactive_display: str | None = None
+    interactive_access_authorized: bool = False
 
     @property
     def error(self) -> str | None:
@@ -697,6 +708,9 @@ class _AuthBrowserRuntime:
     fresh_qr_last_requested_at: datetime | None = None
     cold_workspace_target: _ColdWorkspaceTarget | None = None
     workspace_recovery_reload_attempted: bool = False
+    connect_engine: Literal["playwright", "uc"] = "playwright"
+    interactive_display: str | None = None
+    interactive_access_authorized: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -805,10 +819,12 @@ class User1688AuthBrowserBroker:
         poll_interval_seconds: float = 4.0,
         clock: Callable[[], datetime] | None = None,
         sleep: Callable[[float], Awaitable[None]] | None = None,
+        uc_connect_owner: Any | None = None,
     ) -> None:
         self._poll_interval_seconds = max(0.05, float(poll_interval_seconds))
         self._clock = clock or _utc_now
         self._sleep = sleep or asyncio.sleep
+        self._uc_connect_owner = uc_connect_owner
         self._runtimes: dict[int, _AuthBrowserRuntime] = {}
         self._profile_locks: dict[str, asyncio.Lock] = {}
         self._lock = asyncio.Lock()
@@ -893,11 +909,6 @@ class User1688AuthBrowserBroker:
         )
 
         if runtime is None or (not runtime_active and runtime_status not in {"connected", "failed"}):
-            if str(session.status) == User1688AuthSessionStatus.CONNECTED.value:
-                await mark_auth_session_connected(
-                    session.id,
-                    completed_at=getattr(session, "completed_at", None),
-                )
             status = await self.get_runtime_state(session)
             if status.status in {"connected", "failed", "stale_runtime"}:
                 return status
@@ -920,7 +931,10 @@ class User1688AuthBrowserBroker:
                 login_detection_reason="auth_session_no_longer_active",
             )
         if runtime_status == "connected":
-            await self._guarded_transition(runtime, mark_auth_session_connected, (now := self._clock()), runtime_owned=True, completed_at=now)
+            return await self.get_runtime_state(session)
+        if runtime.connect_engine == "uc":
+            # The headed UC owner observes structural state continuously. Manual
+            # check is read-only and must never invoke legacy Playwright actions.
             return await self.get_runtime_state(session)
         if cold_verification_requested:
             _log_auth_event(
@@ -1617,6 +1631,11 @@ class User1688AuthBrowserBroker:
             runtime = self._runtimes.get(session.id)
             if runtime is None:
                 raise AuthBrowserEmailOtpError(f"{reason_prefix}_runtime_mismatch")
+            if runtime.connect_engine == "uc":
+                raise AuthBrowserEmailOtpError(
+                    f"{reason_prefix}_manual_interaction_required",
+                    status=runtime.status,
+                )
             page = runtime.page
             profile_matches = (
                 runtime.telegram_user_id == session.telegram_user_id
@@ -2301,6 +2320,12 @@ class User1688AuthBrowserBroker:
             return await self.restart_runtime_for_session(session)
 
         assert runtime is not None
+        if runtime.connect_engine == "uc":
+            raise AuthBrowserQrRefreshError(
+                "manual_interaction_required",
+                status=runtime.status,
+                last_error="manual_interaction_required",
+            )
         async with self._lock:
             if runtime.status in {"connected", "failed"}:
                 raise AuthBrowserQrRefreshError(
@@ -2417,6 +2442,12 @@ class User1688AuthBrowserBroker:
             runtime = self._runtimes.get(session.id)
             if runtime is None or not _runtime_is_active(runtime):
                 raise AuthBrowserQrRefreshError("fresh_qr_runtime_not_active")
+            if runtime.connect_engine == "uc":
+                raise AuthBrowserQrRefreshError(
+                    "manual_interaction_required",
+                    status=runtime.status,
+                    last_error="manual_interaction_required",
+                )
             if (
                 runtime.telegram_user_id != session.telegram_user_id
                 or runtime.profile_dir != expected_profile
@@ -2625,6 +2656,7 @@ class User1688AuthBrowserBroker:
         profile_dir: Path,
     ) -> AuthBrowserStatusView:
         status = _status_from_db_session(session)
+        connect_engine = _connect_engine_for_user(session.telegram_user_id)
         runtime = _AuthBrowserRuntime(
             auth_session_id=session.id,
             telegram_user_id=session.telegram_user_id,
@@ -2634,6 +2666,12 @@ class User1688AuthBrowserBroker:
             status=status,
             error=session.last_error,
             post_otp_reason_code=_safe_post_otp_reason_code(session.last_error),
+            connect_engine=connect_engine,
+            interactive_display=(
+                configured_interactive_1688_display()
+                if connect_engine == "uc"
+                else None
+            ),
         )
         self._runtimes[session.id] = runtime
         if status not in {"connected", "failed"}:
@@ -2678,6 +2716,214 @@ class User1688AuthBrowserBroker:
                     self._runtimes.pop(runtime.auth_session_id, None)
 
     async def _run(self, runtime: _AuthBrowserRuntime) -> None:
+        if runtime.connect_engine == "uc":
+            await self._run_commercial_uc(runtime)
+            return
+        await self._run_playwright(runtime)
+
+    async def _run_commercial_uc(self, runtime: _AuthBrowserRuntime) -> None:
+        owner = self._uc_connect_owner or UcInteractiveConnectOwner(
+            sleep=self._sleep,
+            clock=self._clock,
+        )
+
+        async def should_continue() -> bool:
+            current = await self._guarded_transition(
+                runtime,
+                None,
+                self._clock(),
+                runtime_owned=True,
+                allow_elapsed=True,
+            )
+            return current is not None
+
+        async def observe(observation: InteractiveConnectObservation) -> None:
+            verification = observation.verification
+            if verification.production_connected:
+                status: AuthBrowserPublicStatus = "workspace_verification_pending"
+                reason = "manual_uc_authenticated_fresh_verification_pending"
+            elif verification.reason == "qr_login":
+                status = "waiting_for_scan"
+                reason = "manual_uc_qr_login"
+            elif verification.reason == "login_required":
+                status = "waiting"
+                reason = "manual_uc_login_required"
+            elif verification.evidence_category == "security_challenge":
+                status = "security_verification_required"
+                reason = "manual_uc_security_verification_required"
+            else:
+                status = "waiting"
+                reason = "manual_uc_authentication_unproven"
+            await self._set_runtime(
+                runtime,
+                status=status,
+                screenshot_png=observation.screenshot_png,
+                error=None,
+                login_detection_reason=reason,
+                security_challenge_detected=(status == "security_verification_required"),
+                cold_verification_requested=verification.production_connected,
+            )
+
+        async def set_interactive_access(available: bool) -> None:
+            if available:
+                if not await interactive_connect_access_registry.authorize(
+                    runtime.auth_session_id
+                ):
+                    raise RuntimeError("interactive_access_previous_viewer_not_drained")
+            else:
+                # Revoke the status authority first so no new viewer can pass
+                # the API authorization check while existing viewers drain.
+                await self._set_runtime(
+                    runtime,
+                    interactive_access_authorized=False,
+                )
+                if not await interactive_connect_access_registry.revoke_and_wait(
+                    runtime.auth_session_id,
+                    wait_seconds=3.0,
+                ):
+                    raise RuntimeError("interactive_access_viewer_drain_timeout")
+                return
+            await self._set_runtime(
+                runtime,
+                interactive_access_authorized=True,
+            )
+
+        try:
+            outcome: InteractiveConnectOutcome = await owner.run(
+                telegram_user_id=runtime.telegram_user_id,
+                expires_at=runtime.expires_at,
+                login_url=_approved_fresh_qr_login_url(),
+                cleanup_profile=self.cleanup_profile_runtime,
+                profile_process_ids=_profile_process_ids_strict,
+                observe=observe,
+                set_interactive_access=set_interactive_access,
+                should_continue=should_continue,
+                poll_interval_seconds=self._poll_interval_seconds,
+                display=runtime.interactive_display,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception(
+                "interactive_1688_connect_failed auth_session_id=%s telegram_user_id=%s error_category=%s",
+                runtime.auth_session_id,
+                runtime.telegram_user_id,
+                exc.__class__.__name__,
+            )
+            await self._fail(runtime, "interactive_connect_failed")
+            return
+
+        if outcome.status == "timeout":
+            now = self._clock()
+            await self._guarded_transition(
+                runtime,
+                mark_auth_session_expired,
+                now,
+                runtime_owned=True,
+                allow_elapsed=True,
+                expired_at=now,
+            )
+            await self._set_runtime(
+                runtime,
+                status="failed",
+                error="auth_session_expired",
+                login_detection_reason="auth_session_expired",
+                cold_verification_requested=False,
+            )
+            return
+        if outcome.status == "cancelled":
+            if not runtime.stopping:
+                await self._set_runtime(
+                    runtime,
+                    status="stale_runtime",
+                    error="auth_session_no_longer_active",
+                    login_detection_reason="auth_session_no_longer_active",
+                    cold_verification_requested=False,
+                )
+            return
+
+        if outcome.verification is None:
+            if outcome.warm_authenticated:
+                await self._set_runtime(
+                    runtime,
+                    status="workspace_verification_pending",
+                    error=None,
+                    login_detection_reason=outcome.reason,
+                    cold_verification_requested=False,
+                )
+            else:
+                await self._fail(runtime, outcome.reason)
+            return
+
+        apply_result = await self._guarded_apply_production_verification(
+            runtime,
+            outcome.verification,
+        )
+        if apply_result is None:
+            await self._set_runtime(
+                runtime,
+                status="stale_runtime",
+                error="auth_session_no_longer_active",
+                login_detection_reason="auth_session_no_longer_active",
+                cold_verification_requested=False,
+            )
+            return
+        if outcome.status == "verified" and apply_result.applied:
+            await self._set_runtime(
+                runtime,
+                status="connected",
+                error=None,
+                login_detection_reason="fresh_production_uc_verification_succeeded",
+                cold_verification_requested=False,
+                security_challenge_detected=False,
+            )
+            return
+        if outcome.status == "reauth_required":
+            await self._set_runtime(
+                runtime,
+                status="login_required",
+                error=None,
+                login_detection_reason=outcome.reason,
+                cold_verification_requested=False,
+            )
+            return
+        await self._set_runtime(
+            runtime,
+            status="workspace_verification_pending",
+            error=None,
+            login_detection_reason=outcome.reason,
+            cold_verification_requested=False,
+        )
+
+    async def _guarded_apply_production_verification(
+        self,
+        runtime: _AuthBrowserRuntime,
+        verification: Any,
+    ) -> Any | None:
+        now = self._clock()
+        async with self._lock:
+            if self._runtimes.get(runtime.auth_session_id) is not runtime or runtime.stopping:
+                return None
+            async with user_1688_session_service.AsyncSessionLocal() as session:
+                if not await _auth_session_is_current(
+                    runtime.auth_session_id,
+                    runtime.telegram_user_id,
+                    runtime.profile_dir,
+                    session=session,
+                    now=now,
+                ):
+                    return None
+                result = await apply_production_auth_verification(
+                    telegram_user_id=runtime.telegram_user_id,
+                    verification=verification,
+                    auth_session_id=runtime.auth_session_id,
+                    session=session,
+                    verified_at=now,
+                )
+                await session.commit()
+                return result
+
+    async def _run_playwright(self, runtime: _AuthBrowserRuntime) -> None:
         profile_lease = None
         cleanup_allowed = False
         try:
@@ -3536,6 +3782,7 @@ class User1688AuthBrowserBroker:
         phone_confirm_attempted_at: datetime | None | object = ...,
         cold_verification_requested: bool | None = None,
         cold_workspace_target: _ColdWorkspaceTarget | None | object = ...,
+        interactive_access_authorized: bool | None = None,
     ) -> None:
         async with self._lock:
             if status is not None:
@@ -3580,6 +3827,10 @@ class User1688AuthBrowserBroker:
                 runtime.cold_verification_requested = bool(cold_verification_requested)
             if cold_workspace_target is not ...:
                 runtime.cold_workspace_target = cold_workspace_target  # type: ignore[assignment]
+            if interactive_access_authorized is not None:
+                runtime.interactive_access_authorized = bool(
+                    interactive_access_authorized
+                )
 
     async def _set_runtime_page(self, runtime: _AuthBrowserRuntime, page: Any | None) -> None:
         async with self._lock:
@@ -5564,6 +5815,22 @@ def _validated_profile_dir(session: User1688AuthSessionView) -> Path:
     return actual
 
 
+def _connect_engine_for_user(
+    telegram_user_id: int,
+) -> Literal["playwright", "uc"]:
+    identity = resolve_browser_profile_identity(telegram_user_id)
+    if not identity.commercial:
+        return "playwright"
+    configured = getenv("SUPPLIER_1688_COMMERCIAL_CONNECT_ENGINE", "uc").strip().casefold()
+    if configured in {"", "uc"}:
+        return "uc"
+    if configured == "playwright":
+        # Rollback/debug only. Phase 1 still prevents this path from promoting
+        # a commercial session to production-connected truth.
+        return "playwright"
+    raise ValueError("commercial_1688_connect_engine_invalid")
+
+
 def _safe_auth_browser_launch_failure_reason(exc: Exception) -> str | None:
     reason = browser_error_kind(exc)
     return reason if reason == "auth_browser_display_unavailable" else None
@@ -5613,6 +5880,9 @@ def _runtime_view(
             now=_as_utc(now) or _utc_now(),
         ),
         post_otp_reason_code=runtime.post_otp_reason_code,
+        connect_engine=runtime.connect_engine,
+        interactive_display=runtime.interactive_display,
+        interactive_access_authorized=runtime.interactive_access_authorized,
     )
 
 
@@ -8002,6 +8272,13 @@ async def _profile_process_ids(telegram_user_id: int) -> tuple[int, ...]:
             exc_info=True,
         )
         return ()
+
+
+async def _profile_process_ids_strict(telegram_user_id: int) -> tuple[int, ...]:
+    from app.browser.profile_1688_admin import get_browser_profile_status_1688
+
+    status = await asyncio.to_thread(get_browser_profile_status_1688, telegram_user_id)
+    return tuple(int(process_id) for process_id in status.matching_process_ids)
 
 
 def _auth_login_url() -> str:

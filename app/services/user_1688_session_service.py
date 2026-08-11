@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import require_public_1688_auth_base_url
 from app.db.models import User1688AuthSession, User1688AuthSessionStatus, User1688AuthStatus, User1688Session
 from app.db.repositories import (
+    PRODUCTION_UC_VERIFIED_MARKER,
     cleanup_expired_user_1688_auth_session_records,
     create_user_1688_auth_session_record,
     get_latest_user_1688_auth_session,
@@ -48,6 +49,7 @@ class User1688SessionView:
     latest_auth_session_is_expired: bool = False
     latest_auth_session_public_id: str | None = None
     latest_auth_link: str | None = None
+    production_uc_verified: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,6 +275,7 @@ async def mark_auth_session_connected(
     auth_session_id: int,
     *,
     completed_at: datetime | None = None,
+    production_verified: bool = False,
     session: AsyncSession | None = None,
 ) -> User1688AuthSessionTransitionResult:
     if session is None:
@@ -281,11 +284,17 @@ async def mark_auth_session_connected(
                 local_session,
                 auth_session_id=auth_session_id,
                 completed_at=completed_at,
+                production_verified=production_verified,
             )
             await local_session.commit()
             return result
 
-    return await _mark_auth_session_connected(session, auth_session_id=auth_session_id, completed_at=completed_at)
+    return await _mark_auth_session_connected(
+        session,
+        auth_session_id=auth_session_id,
+        completed_at=completed_at,
+        production_verified=production_verified,
+    )
 
 
 async def mark_auth_session_expired(
@@ -551,6 +560,7 @@ async def _mark_auth_session_connected(
     *,
     auth_session_id: int,
     completed_at: datetime | None,
+    production_verified: bool = False,
 ) -> User1688AuthSessionTransitionResult:
     auth_session = await set_user_1688_auth_session_status(
         auth_session_id=auth_session_id,
@@ -563,6 +573,7 @@ async def _mark_auth_session_connected(
     await mark_user_1688_connected(
         telegram_user_id=auth_session.telegram_user_id,
         connected_at=auth_session.completed_at,
+        production_verified=production_verified,
         session=session,
     )
     return User1688AuthSessionTransitionResult(applied=True, session=_auth_session_view(auth_session))
@@ -636,6 +647,22 @@ def _session_view(
         latest_auth_session_is_expired=latest.is_expired if latest else False,
         latest_auth_session_public_id=latest.public_id if latest else None,
         latest_auth_link=latest_auth_link,
+        production_uc_verified=(
+            str(session.auth_status) == User1688AuthStatus.CONNECTED.value
+            and str(session.last_auth_error or "") == PRODUCTION_UC_VERIFIED_MARKER
+        ),
+    )
+
+
+def is_production_uc_verified(session: User1688SessionView | object) -> bool:
+    return bool(
+        str(getattr(session, "auth_status", "") or "")
+        == User1688AuthStatus.CONNECTED.value
+        and (
+            bool(getattr(session, "production_uc_verified", False))
+            or str(getattr(session, "last_auth_error", "") or "")
+            == PRODUCTION_UC_VERIFIED_MARKER
+        )
     )
 
 

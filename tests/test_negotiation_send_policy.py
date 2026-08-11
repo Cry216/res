@@ -288,7 +288,10 @@ async def test_send_service_rejects_auto_without_calling_browser() -> None:
         return task, pending
 
     async def connected_auth(_telegram_user_id):
-        return SimpleNamespace(auth_status=User1688AuthStatus.CONNECTED.value)
+        return SimpleNamespace(
+            auth_status=User1688AuthStatus.CONNECTED.value,
+            production_uc_verified=True,
+        )
 
     async def mode_loader(**kwargs):
         return SimpleNamespace(mode="autopilot")
@@ -307,6 +310,57 @@ async def test_send_service_rejects_auto_without_calling_browser() -> None:
     )
     assert outcome.final_result == "approval_required"
     assert sender.calls == 0
+
+
+@_run_async
+async def test_commercial_legacy_connected_row_is_blocked_before_send(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    monkeypatch.delenv("SUPPLIER_1688_USER_DATA_DIR", raising=False)
+    monkeypatch.setenv("SUPPLIER_1688_USE_EXISTING_BRAVE_PROFILE", "0")
+    monkeypatch.setenv(
+        "SUPPLIER_1688_PROFILE_ROOT",
+        str(tmp_path / "browser_profiles_commercial"),
+    )
+    task = SimpleNamespace(
+        task_id=204,
+        telegram_user_id=204,
+        supplier_chat_url="https://air.1688.com/def_cbu_web_im.htm?offerId=204",
+        product_url="https://detail.1688.com/offer/204.html",
+    )
+    pending = {
+        "suggested_reply_text": "synthetic approved reply",
+        "draft_revision": 1,
+        "draft_hash": "draft-204",
+        "sent": False,
+    }
+
+    async def load_pending(**_kwargs):
+        return task, pending
+
+    async def legacy_connected(_telegram_user_id):
+        return SimpleNamespace(
+            auth_status=User1688AuthStatus.CONNECTED.value,
+            last_auth_error=None,
+        )
+
+    async def forbidden(**_kwargs):
+        raise AssertionError("send-side logic must not run for unverified legacy auth")
+
+    service = Send1688ReplyService(
+        pending_loader=load_pending,
+        auth_loader=legacy_connected,
+        mode_loader=forbidden,
+        sender=_ExactSuccessSender(),
+    )
+    outcome = await service.send_latest_pending_reply(
+        task_id=204,
+        telegram_user_id=204,
+    )
+
+    assert outcome.final_result == "login_required"
+    assert outcome.error == "auth_not_connected"
 
 
 class _InitialSuccessSender:
@@ -345,7 +399,10 @@ async def test_manual_send_requires_current_approval_then_consumes_it_once(tmp_p
             draft_kind="initial_contact",
             target_url="https://detail.1688.com/offer/106.html",
         )
-        await mark_user_1688_connected(telegram_user_id=106)
+        await mark_user_1688_connected(
+            telegram_user_id=106,
+            production_verified=True,
+        )
         sender = _InitialSuccessSender()
         service = Send1688ReplyService(sender=sender)
         no_approval = await service.send_latest_pending_reply(task_id=task.task_id, telegram_user_id=106)
@@ -396,7 +453,10 @@ async def test_ambiguous_browser_result_is_not_marked_sent_and_requires_reconcil
             draft_kind="initial_contact",
             target_url="https://detail.1688.com/offer/107.html",
         )
-        await mark_user_1688_connected(telegram_user_id=107)
+        await mark_user_1688_connected(
+            telegram_user_id=107,
+            production_verified=True,
+        )
         approval = await issue_pending_1688_send_approval(task_id=task.task_id, telegram_user_id=107)
         service = Send1688ReplyService(sender=AmbiguousInitialSender())
         outcome = await service.send_latest_pending_reply(
@@ -558,7 +618,10 @@ async def test_approval_expiry_wrong_owner_and_exact_text_mismatch_block_claim(t
             changed["suggested_reply_text"] = " exact  text "
             stored.pending_suggested_reply_json = changed
             await session.commit()
-        await mark_user_1688_connected(telegram_user_id=202)
+        await mark_user_1688_connected(
+            telegram_user_id=202,
+            production_verified=True,
+        )
 
         class ExplodingSender:
             async def send_message(self, **kwargs):
@@ -662,7 +725,10 @@ async def test_post_claim_states_and_profile_lock_release_for_every_outcome(monk
         return task, dict(pending)
 
     async def connected_auth(*args, **kwargs):
-        return SimpleNamespace(auth_status=User1688AuthStatus.CONNECTED.value)
+        return SimpleNamespace(
+            auth_status=User1688AuthStatus.CONNECTED.value,
+            production_uc_verified=True,
+        )
 
     async def manual_mode(**kwargs):
         return SimpleNamespace(mode="manual")
@@ -796,7 +862,10 @@ async def test_reconciliation_query_surfaces_claim_without_secret_and_blocks_ret
             draft_kind="initial_contact",
             target_url="https://detail.1688.com/offer/205.html",
         )
-        await mark_user_1688_connected(telegram_user_id=205)
+        await mark_user_1688_connected(
+            telegram_user_id=205,
+            production_verified=True,
+        )
         approval = await issue_pending_1688_send_approval(
             task_id=task.task_id,
             telegram_user_id=205,

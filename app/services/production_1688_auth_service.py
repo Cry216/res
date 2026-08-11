@@ -138,7 +138,7 @@ class UcProductionAuthVerifier:
             stage = "navigation"
             session.driver.get(self._verify_url)
             stage = "inspection"
-            evidence = _inspect_uc_auth_evidence(session.driver)
+            evidence = inspect_uc_auth_evidence(session.driver)
             result = classify_production_auth_evidence(identity, evidence)
             logger.info(
                 "production_1688_auth_verified user_id=%s status=%s reason=%s evidence=%s browser=%s profile_directory=%s",
@@ -178,7 +178,14 @@ def classify_production_auth_evidence(
     parsed = urlparse(str(evidence.current_url or "").strip())
     host = (parsed.hostname or "").casefold()
 
-    if "qr" in challenges or any(marker in compact_body for marker in _QR_LOGIN_MARKERS):
+    non_login_challenges = challenges.difference(
+        {"qr", "qr_login", "login_form", "login_required"}
+    )
+    if non_login_challenges:
+        return _result(identity, "inconclusive", "active_security_challenge", "security_challenge")
+    if challenges.intersection({"qr", "qr_login"}) or any(
+        marker in compact_body for marker in _QR_LOGIN_MARKERS
+    ):
         return _result(identity, "reauth_required", "qr_login", "definitive_login_challenge")
     if (
         "login_form" in challenges
@@ -221,6 +228,7 @@ async def apply_production_auth_verification(
             transition = await mark_auth_session_connected(
                 auth_session_id=auth_session_id,
                 completed_at=now,
+                production_verified=True,
                 session=session,
             )
             applied = bool(transition.applied)
@@ -228,6 +236,7 @@ async def apply_production_auth_verification(
             await mark_user_1688_connected(
                 telegram_user_id=telegram_user_id,
                 connected_at=now,
+                production_verified=True,
                 session=session,
             )
             applied = True
@@ -243,7 +252,7 @@ async def apply_production_auth_verification(
     return ProductionAuthApplyResult(False, "inconclusive", verification.reason)
 
 
-def _inspect_uc_auth_evidence(driver: Any) -> ProductionAuthEvidence:
+def inspect_uc_auth_evidence(driver: Any) -> ProductionAuthEvidence:
     from app.browser.hello_1688 import _visible_1688_challenge_categories
 
     current_url = str(getattr(driver, "current_url", "") or "")

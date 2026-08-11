@@ -153,6 +153,13 @@ class UcProfileSessionFactory:
 class ProductionUcProfileSessionFactory:
     """Adapter over the mature production startup/cleanup implementation."""
 
+    def __init__(
+        self,
+        *,
+        startup_context: str = "production_auth_verification",
+    ) -> None:
+        self._startup_context = str(startup_context or "production_auth_verification")
+
     def open(
         self,
         identity: BrowserProfileIdentity,
@@ -167,7 +174,7 @@ class ProductionUcProfileSessionFactory:
             str(identity.user_data_dir),
             headless=headless,
             visible_debug=False,
-            startup_context="production_auth_verification",
+            startup_context=self._startup_context,
             profile_identity=identity,
         )
         if startup.driver is None:
@@ -178,7 +185,7 @@ class ProductionUcProfileSessionFactory:
             hello_1688._cleanup_1688_browser_lifecycle(
                 driver,
                 identity.user_data_dir,
-                cleanup_context="production_auth_verification",
+                cleanup_context=self._startup_context,
                 visible_debug=False,
                 profile_directory=identity.profile_directory,
             )

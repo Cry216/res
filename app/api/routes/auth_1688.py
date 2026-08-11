@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from html import escape
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
 
-from fastapi import APIRouter, HTTPException, Request
+import aiohttp
+from fastapi import APIRouter, HTTPException, Request, WebSocket
 from fastapi.responses import HTMLResponse, JSONResponse, Response
+from starlette.websockets import WebSocketDisconnect
 
+from app.services.interactive_connect_access import interactive_connect_access_registry
 from app.services.user_1688_auth_browser_service import (
     AuthBrowserEmailOtpError,
     AuthBrowserQrRefreshError,
@@ -47,6 +51,7 @@ _EMAIL_OTP_ACTION_HEADER = "x-1688-auth-action"
 _EMAIL_OTP_ACTION_HEADER_VALUE = "email-otp"
 _FRESH_QR_ACTION_HEADER_VALUE = "fresh-qr"
 _EMAIL_OTP_PATTERN = re.compile(r"[0-9]{6}")
+_NOVNC_UPSTREAM_WEBSOCKET = "ws://127.0.0.1:6080/websockify"
 
 AUTH_1688_SUCCESS_TITLE = "Подключение 1688"
 AUTH_1688_SUCCESS_LINES = (
@@ -95,6 +100,149 @@ async def get_1688_auth_status(raw_token: str) -> JSONResponse:
         _status_payload(status),
         headers={"Cache-Control": "no-store"},
     )
+
+
+@router.get(
+    "/auth/1688/{raw_token}/novnc-authorize",
+    include_in_schema=False,
+)
+async def authorize_1688_novnc_session(raw_token: str) -> Response:
+    """Authorization subrequest for the externally managed noVNC proxy."""
+
+    session = await _require_accessible_auth_session(raw_token)
+    status = await _get_runtime_state(session)
+    authorized = bool(
+        str(getattr(status, "connect_engine", "")) == "uc"
+        and getattr(status, "runtime_active", False)
+        and getattr(status, "interactive_access_authorized", False)
+    )
+    if not authorized:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "interactive_browser_not_authorized",
+                "message": "This Connect session does not own the interactive browser.",
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+
+@router.websocket("/auth/1688/{raw_token}/novnc-websocket")
+async def proxy_1688_novnc_websocket(
+    websocket: WebSocket,
+    raw_token: str,
+) -> None:
+    session = await get_accessible_auth_session_by_token(raw_token)
+    if session is None:
+        await websocket.close(code=1008)
+        return
+    status = await _get_runtime_state(session)
+    if not (
+        str(getattr(status, "connect_engine", "")) == "uc"
+        and getattr(status, "runtime_active", False)
+        and getattr(status, "interactive_access_authorized", False)
+    ):
+        await websocket.close(code=1008)
+        return
+    access_lease = await interactive_connect_access_registry.register_connection(
+        session.id
+    )
+    if access_lease is None:
+        await websocket.close(code=1008)
+        return
+
+    requested_protocols = {
+        item.strip().casefold()
+        for item in str(websocket.headers.get("sec-websocket-protocol", "")).split(",")
+        if item.strip()
+    }
+    subprotocol = "binary" if "binary" in requested_protocols else None
+    accepted = False
+    try:
+        async with aiohttp.ClientSession() as client:
+            async with client.ws_connect(
+                _NOVNC_UPSTREAM_WEBSOCKET,
+                protocols=("binary",),
+                autoping=True,
+            ) as upstream:
+                await websocket.accept(subprotocol=subprotocol)
+                accepted = True
+                await _relay_revocable_novnc_websocket(
+                    websocket,
+                    upstream,
+                    revoked=access_lease.revoked,
+                )
+    except WebSocketDisconnect:
+        pass
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        if not accepted:
+            try:
+                await websocket.close(code=1011)
+            except Exception:
+                pass
+    finally:
+        await access_lease.release()
+
+
+async def _relay_revocable_novnc_websocket(
+    websocket: WebSocket,
+    upstream: aiohttp.ClientWebSocketResponse,
+    *,
+    revoked: asyncio.Event,
+) -> None:
+    async def client_to_upstream() -> None:
+        while True:
+            message = await websocket.receive()
+            if message.get("type") == "websocket.disconnect":
+                return
+            payload_bytes = message.get("bytes")
+            payload_text = message.get("text")
+            if payload_bytes is not None:
+                await upstream.send_bytes(payload_bytes)
+            elif payload_text is not None:
+                await upstream.send_str(payload_text)
+
+    async def upstream_to_client() -> None:
+        async for message in upstream:
+            if message.type == aiohttp.WSMsgType.BINARY:
+                await websocket.send_bytes(bytes(message.data))
+            elif message.type == aiohttp.WSMsgType.TEXT:
+                await websocket.send_text(str(message.data))
+            elif message.type in {
+                aiohttp.WSMsgType.CLOSE,
+                aiohttp.WSMsgType.CLOSED,
+                aiohttp.WSMsgType.ERROR,
+            }:
+                return
+
+    client_task = asyncio.create_task(client_to_upstream())
+    upstream_task = asyncio.create_task(upstream_to_client())
+    revoke_task = asyncio.create_task(revoked.wait())
+    tasks = (client_task, upstream_task, revoke_task)
+    try:
+        done, _pending = await asyncio.wait(
+            tasks,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if revoke_task in done and revoked.is_set():
+            try:
+                await websocket.close(code=1008)
+            except Exception:
+                pass
+        elif upstream_task in done:
+            try:
+                await websocket.close(code=1011)
+            except Exception:
+                pass
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await upstream.close()
 
 
 def _automatic_warm_relaunch_is_suppressed(status) -> bool:
@@ -385,6 +533,13 @@ async def open_1688_auth_link(raw_token: str) -> HTMLResponse:
             ),
             post_otp_reason_code=broker_status.post_otp_reason_code,
             initial_error_code=broker_status.last_error,
+            connect_engine=getattr(broker_status, "connect_engine", "playwright"),
+            interactive_display=getattr(broker_status, "interactive_display", None),
+            interactive_access_authorized=getattr(
+                broker_status,
+                "interactive_access_authorized",
+                False,
+            ),
         ),
         media_type=_HTML_MEDIA_TYPE,
         headers={"Cache-Control": "no-store"},
@@ -631,21 +786,11 @@ def _auth_browser_page(
     email_code_request_cooldown_seconds: int = 0,
     post_otp_reason_code: str | None = None,
     initial_error_code: str | None = None,
+    connect_engine: str = "playwright",
+    interactive_display: str | None = None,
+    interactive_access_authorized: bool = False,
 ) -> str:
-    encoded_token = quote(str(raw_token), safe="")
-    status_path = f"/auth/1688/{encoded_token}/status"
-    screenshot_path = f"/auth/1688/{encoded_token}/screenshot"
-    refresh_qr_path = f"/auth/1688/{encoded_token}/refresh-qr"
-    fresh_qr_path = f"/auth/1688/{encoded_token}/start-fresh-qr"
-    restart_path = f"/auth/1688/{encoded_token}/restart"
-    check_login_path = f"/auth/1688/{encoded_token}/check-login"
-    check_workspace_path = f"/auth/1688/{encoded_token}/check-workspace"
-    request_email_code_path = (
-        f"/auth/1688/{encoded_token}/email-verification/request-code"
-    )
-    submit_email_code_path = (
-        f"/auth/1688/{encoded_token}/email-verification/submit-code"
-    )
+    del raw_token  # The capability stays in the request URL, never in returned HTML.
     initial_status_json = json.dumps(str(initial_status))
     initial_display = escape(str(initial_status))
     initial_qr_expired_json = json.dumps(bool(qr_expired))
@@ -657,6 +802,13 @@ def _auth_browser_page(
         max(0, int(email_code_request_cooldown_seconds or 0))
     )
     initial_post_otp_reason_json = json.dumps(str(post_otp_reason_code or ""))
+    initial_connect_engine_json = json.dumps(
+        "uc" if str(connect_engine) == "uc" else "playwright"
+    )
+    initial_interactive_access_json = json.dumps(
+        bool(interactive_access_authorized)
+    )
+    uc_connect = str(connect_engine) == "uc"
     initial_message_json = json.dumps(
         _public_status_message(
             initial_status,
@@ -672,18 +824,34 @@ def _auth_browser_page(
     }
     check_login_label = escape(_check_login_button_label(initial_status))
     image_style = "" if screenshot_available and not initial_challenge else "display:none"
-    image_src = screenshot_path if screenshot_available else ""
+    image_src = ""
     restart_style = "" if initial_status in {"failed", "stale_runtime"} else "display:none"
     fresh_qr_style = (
         "" if initial_status == "workspace_verification_pending" else "display:none"
     )
     refresh_qr_style = (
         "display:none"
-        if initial_challenge or initial_status == "workspace_verification_pending"
+        if uc_connect or initial_challenge or initial_status == "workspace_verification_pending"
         else ""
     )
+    if uc_connect:
+        fresh_qr_style = "display:none"
     screenshot_link_style = "display:none" if initial_challenge else ""
-    email_style = "" if initial_status == "email_verification_required" else "display:none"
+    email_style = (
+        ""
+        if initial_status == "email_verification_required" and not uc_connect
+        else "display:none"
+    )
+    interactive_style = "" if uc_connect else "display:none"
+    interactive_paragraph = (
+        f'      <p class="warning" id="interactive-browser" style="{interactive_style}">'
+        f'The real production UC browser uses protected server display '
+        f'{escape(str(interactive_display or ":99"))}. The session-bound interactive '
+        'surface below is enabled only while this Connect session owns that browser. '
+        'No public VNC link or credential is embedded here.</p>\n'
+        if uc_connect
+        else ""
+    )
     return (
         "<!doctype html>\n"
         '<html lang="en">\n'
@@ -702,11 +870,14 @@ def _auth_browser_page(
         ".full-link{font-weight:650;color:#b54708}"
         ".warning{color:#9a3412;font-weight:600}.muted{color:#5b6475}"
         ".success{color:#166534;font-weight:700}</style>\n"
+        "    <style>.remote-desktop{display:none;width:100%;height:640px;border:1px solid #d8dee9;border-radius:8px;background:#0f172a}</style>\n"
         "  </head>\n"
         "  <body>\n"
         '    <main class="card">\n'
         "      <h1>Connect 1688</h1>\n"
         f"      <p class=\"muted\">Profile: {escape(masked_profile)}</p>\n"
+        f"{interactive_paragraph}"
+        '      <iframe class="remote-desktop" id="remote-desktop" title="Protected interactive 1688 browser" referrerpolicy="no-referrer" sandbox="allow-scripts allow-same-origin allow-forms allow-pointer-lock"></iframe>\n'
         f"      <p>Status: <strong id=\"auth-status\">{initial_display}</strong></p>\n"
         '      <p id="result-message"></p>\n'
         "      <p>Scan the QR code with 1688/Taobao app.</p>\n"
@@ -728,26 +899,31 @@ def _auth_browser_page(
         f'        <button class="secondary" id="check-login" type="button">{check_login_label}</button>\n'
         f'        <button id="start-fresh-qr" type="button" style="{fresh_qr_style}">Start fresh QR login</button>\n'
         f'        <button class="secondary" id="restart-browser" type="button" style="{restart_style}">Restart auth browser</button>\n'
-        f'        <a class="full-link" id="full-screenshot" href="{escape(screenshot_path)}" target="_blank" rel="noopener" style="{screenshot_link_style}">Open full screenshot</a>\n'
+        f'        <a class="full-link" id="full-screenshot" href="" target="_blank" rel="noopener" style="{screenshot_link_style}">Open full screenshot</a>\n'
         "      </div>\n"
         f'      <img id="auth-shot" alt="VPS Chrome 1688 login QR screenshot" src="{escape(image_src)}" style="{image_style}">\n'
         "    </main>\n"
         "    <script>\n"
         f"      const initialStatus = {initial_status_json};\n"
-        f"      let currentState = {{status:initialStatus,qr_expired:{initial_qr_expired_json},screenshot_available:{initial_screenshot_json},qr_scanned:{initial_qr_scanned_json},phone_confirmation_pending:{initial_phone_pending_json},masked_email:{initial_masked_email_json},email_code_request_cooldown_seconds:{initial_cooldown_json},post_otp_reason_code:{initial_post_otp_reason_json},message:{initial_message_json}}};\n"
-        f"      const statusUrl = {json.dumps(status_path)};\n"
-        f"      const screenshotUrl = {json.dumps(screenshot_path)};\n"
-        f"      const refreshQrUrl = {json.dumps(refresh_qr_path)};\n"
-        f"      const freshQrUrl = {json.dumps(fresh_qr_path)};\n"
-        f"      const restartUrl = {json.dumps(restart_path)};\n"
-        f"      const checkLoginUrl = {json.dumps(check_login_path)};\n"
-        f"      const checkWorkspaceUrl = {json.dumps(check_workspace_path)};\n"
-        f"      const requestEmailCodeUrl = {json.dumps(request_email_code_path)};\n"
-        f"      const submitEmailCodeUrl = {json.dumps(submit_email_code_path)};\n"
+        f"      let currentState = {{status:initialStatus,qr_expired:{initial_qr_expired_json},screenshot_available:{initial_screenshot_json},qr_scanned:{initial_qr_scanned_json},phone_confirmation_pending:{initial_phone_pending_json},masked_email:{initial_masked_email_json},email_code_request_cooldown_seconds:{initial_cooldown_json},post_otp_reason_code:{initial_post_otp_reason_json},connect_engine:{initial_connect_engine_json},interactive_access_authorized:{initial_interactive_access_json},message:{initial_message_json}}};\n"
+        "      const authBasePath=window.location.pathname.replace(/\\/+$/,'');\n"
+        "      const desktopWebsocketPath=authBasePath.replace(/^\\//,'')+'/novnc-websocket';\n"
+        "      const desktopUrl=authBasePath+'/desktop/vnc.html?autoconnect=1&resize=scale&path='+encodeURIComponent(desktopWebsocketPath);\n"
+        "      const statusUrl=authBasePath+'/status';\n"
+        "      const screenshotUrl=authBasePath+'/screenshot';\n"
+        "      const refreshQrUrl=authBasePath+'/refresh-qr';\n"
+        "      const freshQrUrl=authBasePath+'/start-fresh-qr';\n"
+        "      const restartUrl=authBasePath+'/restart';\n"
+        "      const checkLoginUrl=authBasePath+'/check-login';\n"
+        "      const checkWorkspaceUrl=authBasePath+'/check-workspace';\n"
+        "      const requestEmailCodeUrl=authBasePath+'/email-verification/request-code';\n"
+        "      const submitEmailCodeUrl=authBasePath+'/email-verification/submit-code';\n"
         "      const statusNode = document.getElementById('auth-status');\n"
         "      const messageNode = document.getElementById('result-message');\n"
         "      const shot = document.getElementById('auth-shot');\n"
         "      const fullScreenshotLink = document.getElementById('full-screenshot');\n"
+        "      fullScreenshotLink.href=screenshotUrl;\n"
+        "      const remoteDesktop = document.getElementById('remote-desktop');\n"
         "      const refreshQrButton = document.getElementById('refresh-qr');\n"
         "      const freshQrButton = document.getElementById('start-fresh-qr');\n"
         "      const checkLoginButton = document.getElementById('check-login');\n"
@@ -768,7 +944,7 @@ def _auth_browser_page(
         "      function updateCooldown(){const remaining=Math.max(0,Math.ceil((cooldownUntil-Date.now())/1000));cooldownNode.textContent=remaining>0?'Request another code in '+remaining+'s':'';requestEmailButton.disabled=otpBusy||remaining>0;if(remaining<=0&&cooldownTimer!==null){clearInterval(cooldownTimer);cooldownTimer=null;}}\n"
         "      function startCooldown(seconds){const value=Math.max(0,Number(seconds)||0);if(value<=0){updateCooldown();return;}cooldownUntil=Math.max(cooldownUntil,Date.now()+value*1000);if(cooldownTimer===null){cooldownTimer=setInterval(updateCooldown,250);}updateCooldown();}\n"
         "      function setOtpBusy(value){otpBusy=Boolean(value);submitEmailButton.disabled=otpBusy;otpInput.disabled=otpBusy;updateCooldown();}\n"
-        "      function render(data){const previousStatus=currentState.status;currentState={...currentState,...data};if(actionError&&data.status&&data.status!==previousStatus){actionError='';}const email=currentState.status==='email_verification_required';const phoneBinding=currentState.status==='phone_binding_required';const workspacePending=currentState.status==='workspace_verification_pending';const challenge=email||phoneBinding||currentState.status==='security_verification_required';statusNode.textContent=currentState.status||initialStatus;checkLoginButton.textContent=checkLoginLabel(currentState.status);emailPanel.style.display=email?'block':'none';maskedEmailNode.textContent=currentState.masked_email?'Email: '+currentState.masked_email:'';restartButton.style.display=(currentState.status==='failed'||currentState.status==='stale_runtime')?'inline-block':'none';refreshQrButton.style.display=(challenge||workspacePending)?'none':'inline-block';freshQrButton.style.display=workspacePending?'inline-block':'none';fullScreenshotLink.style.display=challenge?'none':'inline';if(currentState.email_code_request_cooldown_seconds){startCooldown(currentState.email_code_request_cooldown_seconds);}if(currentState.screenshot_available&&!challenge){shot.style.display='block';shot.src=screenshotUrl+'?v='+Date.now();}else{shot.style.display='none';shot.removeAttribute('src');}if(currentState.status==='connected'){otpActionError='';actionError='';emailPanel.style.display='none';messageNode.textContent='Connected. Return to Telegram and run /browser_status_1688.';messageNode.className='success';stopPolling();}else if(actionError){messageNode.textContent=actionError;messageNode.className='warning';}else if(workspacePending){messageNode.textContent=currentState.message||'1688 opened the Buyer Workspace, but login could not yet be confirmed because the page did not finish loading or the authenticated controls were unavailable.';messageNode.className='warning';}else if(email){messageNode.textContent=otpActionError||emailVerificationMessage;messageNode.className='warning';}else if(phoneBinding){messageNode.textContent=otpActionError||currentState.message||phoneBindingRequiredMessage;messageNode.className='warning';}else if(currentState.status==='security_verification_required'){messageNode.textContent=otpActionError||securityVerificationMessage;if(!otpActionError&&currentState.message){messageNode.textContent=currentState.message;}messageNode.className='warning';}else if(currentState.status==='waiting_for_phone_confirm'){messageNode.textContent=otpActionError||'QR scanned. Confirm login on your phone.';if(!otpActionError&&currentState.message){messageNode.textContent=currentState.message;}messageNode.className='warning';}else if(currentState.status==='stale_runtime'){stopPolling(otpActionError||currentState.message||'The login browser is unavailable. Use Restart auth browser.');}else if(currentState.status==='failed'){stopPolling(otpActionError||currentState.message||'The auth browser failed. Use Restart auth browser.');}else if(currentState.message){messageNode.textContent=currentState.message;messageNode.className='warning';}}\n"
+        "      function render(data){const previousStatus=currentState.status;currentState={...currentState,...data};if(actionError&&data.status&&data.status!==previousStatus){actionError='';}const uc=currentState.connect_engine==='uc';const interactive=uc&&currentState.interactive_access_authorized===true;const email=currentState.status==='email_verification_required'&&!uc;const phoneBinding=currentState.status==='phone_binding_required';const workspacePending=currentState.status==='workspace_verification_pending';const challenge=email||phoneBinding||currentState.status==='security_verification_required';statusNode.textContent=currentState.status||initialStatus;checkLoginButton.textContent=checkLoginLabel(currentState.status);emailPanel.style.display=email?'block':'none';maskedEmailNode.textContent=currentState.masked_email?'Email: '+currentState.masked_email:'';restartButton.style.display=(currentState.status==='failed'||currentState.status==='stale_runtime')?'inline-block':'none';refreshQrButton.style.display=(uc||challenge||workspacePending)?'none':'inline-block';freshQrButton.style.display=(!uc&&workspacePending)?'inline-block':'none';fullScreenshotLink.style.display=challenge?'none':'inline';if(interactive){remoteDesktop.style.display='block';if(!remoteDesktop.getAttribute('src')){remoteDesktop.src=desktopUrl;}}else{remoteDesktop.style.display='none';remoteDesktop.removeAttribute('src');}if(currentState.email_code_request_cooldown_seconds&&!uc){startCooldown(currentState.email_code_request_cooldown_seconds);}if(currentState.screenshot_available&&!challenge){shot.style.display='block';shot.src=screenshotUrl+'?v='+Date.now();}else{shot.style.display='none';shot.removeAttribute('src');}if(currentState.status==='connected'){otpActionError='';actionError='';emailPanel.style.display='none';messageNode.textContent='Connected after fresh production UC verification. Return to Telegram and run /browser_status_1688.';messageNode.className='success';stopPolling();}else if(actionError){messageNode.textContent=actionError;messageNode.className='warning';}else if(workspacePending){messageNode.textContent=currentState.message||'Manual authentication evidence was found; the browser must close cleanly and a fresh production UC verification must still succeed.';messageNode.className='warning';}else if(email){messageNode.textContent=otpActionError||emailVerificationMessage;messageNode.className='warning';}else if(phoneBinding){messageNode.textContent=otpActionError||currentState.message||phoneBindingRequiredMessage;messageNode.className='warning';}else if(currentState.status==='security_verification_required'){messageNode.textContent=otpActionError||securityVerificationMessage;if(!otpActionError&&currentState.message){messageNode.textContent=currentState.message;}messageNode.className='warning';}else if(currentState.status==='waiting_for_phone_confirm'){messageNode.textContent=otpActionError||'QR scanned. Confirm login on your phone.';if(!otpActionError&&currentState.message){messageNode.textContent=currentState.message;}messageNode.className='warning';}else if(currentState.status==='stale_runtime'){stopPolling(otpActionError||currentState.message||'The login browser is unavailable. Use Restart auth browser.');}else if(currentState.status==='failed'){stopPolling(otpActionError||currentState.message||'The auth browser failed. Use Restart auth browser.');}else if(currentState.message){messageNode.textContent=currentState.message;messageNode.className='warning';}}\n"
         "      function errorDetail(data){const detail=data&&data.detail;if(detail&&typeof detail==='object'){return detail.message||detail.code;}return detail||data.message||data.error||'Request failed';}\n"
         "      async function refreshAuth(){\n"
         "        try {\n"
@@ -843,6 +1019,19 @@ def _status_payload(status) -> dict[str, object]:
             failure_reason,
         ),
     }
+    if str(getattr(status, "connect_engine", "playwright")) == "uc":
+        payload.update(
+            {
+                "connect_engine": "uc",
+                "interactive_browser": bool(
+                    getattr(status, "interactive_access_authorized", False)
+                ),
+                "interactive_access_authorized": bool(
+                    getattr(status, "interactive_access_authorized", False)
+                ),
+                "remote_desktop_mode": "external_protected_novnc",
+            }
+        )
     if post_otp_reason_code:
         payload["post_otp_reason_code"] = post_otp_reason_code
     return payload
@@ -995,6 +1184,9 @@ def _operation_error_message(code: str) -> str:
             "The login runtime changed during navigation. Start a new login session."
         ),
         "security_verification_in_progress": _SECURITY_VERIFICATION_MESSAGE,
+        "manual_interaction_required": (
+            "Use the existing protected noVNC browser session for this manual action."
+        ),
     }
     return messages.get(str(code), "The auth browser request could not be completed.")
 

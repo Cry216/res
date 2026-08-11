@@ -38,6 +38,9 @@ from app.db.models import (
 )
 from app.db.session import AsyncSessionLocal
 from app.domain.models import ProductCandidate
+
+
+PRODUCTION_UC_VERIFIED_MARKER = "production_uc_verified"
 from app.domain.negotiation_memory import NegotiationMemory, merge_negotiation_memory, parse_negotiation_memory
 from app.schemas.product import CandidateProduct
 from app.services.negotiation_send_policy import (
@@ -253,6 +256,7 @@ async def mark_user_1688_connected(
     *,
     telegram_user_id: int,
     connected_at: datetime | None = None,
+    production_verified: bool = False,
     session: AsyncSession | None = None,
 ) -> User1688Session:
     now = connected_at or datetime.now(timezone.utc)
@@ -261,7 +265,10 @@ async def mark_user_1688_connected(
         auth_status=User1688AuthStatus.CONNECTED,
         auth_completed_at=now,
         last_check_at=now,
-        last_auth_error=None,
+        # Transitional categorical marker: it distinguishes fresh UC truth
+        # from legacy Playwright-era connected rows without a destructive DB
+        # migration. It never contains browser or account data.
+        last_auth_error=(PRODUCTION_UC_VERIFIED_MARKER if production_verified else None),
         session=session,
     )
 
