@@ -560,6 +560,34 @@ class ChatSettingsModalCompletionResult:
 
 
 @dataclass(frozen=True, slots=True)
+class PostHelpCandidateObservation:
+    candidate: str
+    is_new: bool
+    state: str
+    host_category: str
+    path_category: str
+    challenge_category: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class PostHelpTargetResolution:
+    success: bool
+    status: str
+    failure_category: str = ""
+    selected_handle: str | None = None
+    selected_candidate: str = ""
+    resolution_method: str = ""
+    switched_to_chat_window: bool = False
+    modal_seen: bool = False
+    baseline_handle_count: int = 0
+    post_handle_count: int = 0
+    new_handle_count: int = 0
+    poll_count: int = 0
+    elapsed_ms: int = 0
+    candidates: tuple[PostHelpCandidateObservation, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class KnownAiInquiryOnboardingResult:
     status: str
     modal_seen: bool = False
@@ -6375,24 +6403,34 @@ def complete_1688_chat_settings_modal(
     challenge = _visible_1688_challenge_category(driver)
     if challenge:
         return _chat_settings_challenge_result(challenge, modal_seen=True, web_option_found=True, web_option_selected=True)
+    confirm_source_handle = _safe_current_window_handle(driver)
     if not _click_known_modal_control_once(snapshot.get("confirmElement")):
         return ChatSettingsModalCompletionResult(status="confirm_no_effect", modal_seen=True, web_option_found=True, web_option_selected=True, confirm_found=True, confirm_effect="no_effect")
     _visible_1688_log("confirm_clicked=true", enabled=visible_debug)
 
-    switched = _switch_to_newest_alive_or_chat_window(
+    transition = resolve_1688_post_help_target(
         driver,
-        set(handles_before or ()),
+        handles_before=set(handles_before or ()),
         requested_offer_id=requested_offer_id,
         visible_debug=visible_debug,
         timeout_seconds=_bounded_timeout(transition_timeout_seconds, flow_deadline),
-        product_tab_handle=product_tab_handle,
-        existing_chat_tab_handles=existing_chat_tab_handles,
+        same_handle_candidate=confirm_source_handle or product_tab_handle,
+        flow_deadline=flow_deadline,
+        complete_settings_modal=False,
     )
+    switched = transition.switched_to_chat_window
+    if transition.status in {"login_required", "manual_action_required"}:
+        category = transition.failure_category or transition.status
+        result = _chat_settings_challenge_result(category, modal_seen=True, web_option_found=True, web_option_selected=True)
+        return replace(result, confirm_found=True, confirm_clicked=True)
     challenge = _visible_1688_challenge_category(driver)
     if challenge:
         result = _chat_settings_challenge_result(challenge, modal_seen=True, web_option_found=True, web_option_selected=True)
         return replace(result, confirm_found=True, confirm_clicked=True)
-    strict_chat_verified = _is_strict_post_click_air_chat_url(_safe_driver_current_url(driver), requested_offer_id)
+    strict_chat_verified = transition.success and _is_strict_post_click_air_chat_url(
+        _safe_driver_current_url(driver),
+        requested_offer_id,
+    )
     effect = "air_chat" if strict_chat_verified else ("no_effect" if _looks_like_product_url(_safe_driver_current_url(driver) or "") else "timeout")
     _visible_1688_log(f"confirm_effect={effect}", enabled=visible_debug)
     _update_1688_send_audit(
@@ -7866,37 +7904,20 @@ def _open_supplier_chat(
     )
     if fast_result.clicked:
         _visible_1688_log("chat_click_result=clicked", enabled=visible_debug)
-        chat_settings_result = complete_1688_chat_settings_modal(
+        resolution = resolve_1688_post_help_target(
             driver,
             handles_before=set(handles_before),
             requested_offer_id=requested_offer_id,
-            product_tab_handle=product_tab_handle or product_handle_before_click,
-            existing_chat_tab_handles=existing_chat_tab_handles,
+            same_handle_candidate=product_tab_handle or product_handle_before_click,
             visible_debug=visible_debug,
             flow_deadline=flow_deadline,
+            timeout_seconds=_bounded_timeout(CHAT_TAB_DISCOVERY_TIMEOUT_SECONDS, flow_deadline),
         )
-        if chat_settings_result.strict_chat_verified:
-            switched_to_chat_window = chat_settings_result.switched_to_chat_window
-            if not chat_settings_result.modal_seen:
-                handles_after_click = _safe_window_handles(driver)
-                _visible_1688_log(
-                    f"window_handles_after_click={handles_after_click if handles_after_click is not None else []}",
-                    enabled=visible_debug,
-                )
-                _visible_1688_log("generic_chat_fallback_used=false", enabled=visible_debug)
-                switched_to_chat_window = _switch_to_newest_alive_or_chat_window(
-                    driver,
-                    set(handles_before),
-                    requested_offer_id=requested_offer_id,
-                    visible_debug=visible_debug,
-                    timeout_seconds=_bounded_timeout(CHAT_TAB_DISCOVERY_TIMEOUT_SECONDS, flow_deadline),
-                    product_tab_handle=product_tab_handle or product_handle_before_click,
-                    existing_chat_tab_handles=existing_chat_tab_handles,
-                )
+        if resolution.success:
             return replace(
                 _chat_state_after_attempt(
                     driver,
-                    switched=switched_to_chat_window,
+                    switched=resolution.switched_to_chat_window,
                     requested_offer_id=requested_offer_id,
                     wrong_click_check=True,
                     handles_before_click=set(handles_before),
@@ -7905,19 +7926,19 @@ def _open_supplier_chat(
                 ),
                 open_method=(
                     "chat_settings_confirm"
-                    if chat_settings_result.modal_seen
+                    if resolution.modal_seen
                     else "direct_help_transition"
                 ),
             )
-        if chat_settings_result.status != "not_present":
+        if resolution.status != "chat_open_failed":
             return ChatOpenResult(
                 success=False,
-                reason=chat_settings_result.status,
+                reason=resolution.status,
                 supplier_chat_url=_safe_driver_current_url(driver),
                 open_method=(
                     "chat_settings_confirm"
-                    if chat_settings_result.modal_seen
-                    else "chat_settings_inspection"
+                    if resolution.modal_seen
+                    else "post_help_target_resolution"
                 ),
                 chat_handle=_safe_current_window_handle(driver),
             )
@@ -7956,18 +7977,9 @@ def _open_supplier_chat(
             enabled=visible_debug,
         )
         _visible_1688_log("generic_chat_fallback_used=false", enabled=visible_debug)
-        switched = _switch_to_newest_alive_or_chat_window(
-            driver,
-            set(handles_before),
-            requested_offer_id=requested_offer_id,
-            visible_debug=visible_debug,
-            timeout_seconds=_bounded_timeout(CHAT_TAB_DISCOVERY_TIMEOUT_SECONDS, flow_deadline),
-            product_tab_handle=product_tab_handle or product_handle_before_click,
-            existing_chat_tab_handles=existing_chat_tab_handles,
-        )
         chat_result = _chat_state_after_attempt(
             driver,
-            switched=switched,
+            switched=False,
             requested_offer_id=requested_offer_id,
             wrong_click_check=True,
             handles_before_click=set(handles_before),
@@ -8084,40 +8096,26 @@ def _retry_right_floating_customer_service_after_seller_card_failure(
         return None
 
     _visible_1688_log("chat_open_method=right_floating_customer_service", enabled=visible_debug)
-    chat_settings_result = complete_1688_chat_settings_modal(
+    resolution = resolve_1688_post_help_target(
         driver,
         handles_before=set(handles_before_retry),
         requested_offer_id=requested_offer_id,
-        product_tab_handle=product_handle_before_click,
-        existing_chat_tab_handles=existing_chat_tab_handles,
+        same_handle_candidate=product_handle_before_click,
         visible_debug=visible_debug,
         flow_deadline=flow_deadline,
+        timeout_seconds=_bounded_timeout(CHAT_TAB_DISCOVERY_TIMEOUT_SECONDS, flow_deadline),
     )
-    if (
-        not chat_settings_result.strict_chat_verified
-        and chat_settings_result.status != "not_present"
-    ):
+    if not resolution.success and resolution.status != "chat_open_failed":
         return ChatOpenResult(
             success=False,
-            reason=chat_settings_result.status,
+            reason=resolution.status,
             supplier_chat_url=_safe_driver_current_url(driver),
             open_method="right_floating_customer_service",
             chat_handle=_safe_current_window_handle(driver),
         )
-    switched = chat_settings_result.switched_to_chat_window if chat_settings_result.strict_chat_verified else (
-        _switch_to_newest_alive_or_chat_window(
-            driver,
-            set(handles_before_retry),
-            requested_offer_id=requested_offer_id,
-            visible_debug=visible_debug,
-            timeout_seconds=_bounded_timeout(CHAT_TAB_DISCOVERY_TIMEOUT_SECONDS, flow_deadline),
-            product_tab_handle=product_handle_before_click,
-            existing_chat_tab_handles=existing_chat_tab_handles,
-        )
-    )
     chat_result = _chat_state_after_attempt(
         driver,
-        switched=switched,
+        switched=resolution.switched_to_chat_window if resolution.success else False,
         requested_offer_id=requested_offer_id,
         wrong_click_check=True,
         handles_before_click=set(handles_before_retry),
@@ -14596,6 +14594,366 @@ def _post_click_url_categories(url: str | None) -> tuple[str, str]:
     return host_category, path_category
 
 
+def resolve_1688_post_help_target(
+    driver: Any,
+    *,
+    handles_before: set[str],
+    requested_offer_id: str | None,
+    same_handle_candidate: str | None,
+    visible_debug: bool = False,
+    flow_deadline: float | None = None,
+    timeout_seconds: float = CHAT_TAB_DISCOVERY_TIMEOUT_SECONDS,
+    complete_settings_modal: bool = True,
+) -> PostHelpTargetResolution:
+    """Resolve only post-Help targets without relying on WebDriver handle order."""
+
+    poll_started = time.monotonic()
+    deadline = poll_started + _bounded_timeout(timeout_seconds, flow_deadline)
+    baseline_handles = set(handles_before)
+    safe_labels: dict[str, str] = {}
+    latest_observations: dict[str, PostHelpCandidateObservation] = {}
+    modal_attempted: set[str] = set()
+    last_logged_observations: dict[str, tuple[Any, ...]] = {}
+    last_logged_counts: tuple[int, int, int] | None = None
+    poll_count = 0
+    post_handle_count = 0
+    new_handle_count = 0
+
+    def safe_label(handle: str) -> str:
+        if handle in safe_labels:
+            return safe_labels[handle]
+        if handle == same_handle_candidate and handle in baseline_handles:
+            label = "same_handle"
+        else:
+            label = f"new_{1 + sum(value.startswith('new_') for value in safe_labels.values())}"
+        safe_labels[handle] = label
+        return label
+
+    def observations(*, persistent_blank: bool = False) -> tuple[PostHelpCandidateObservation, ...]:
+        values: list[PostHelpCandidateObservation] = []
+        for observation in latest_observations.values():
+            if persistent_blank and observation.state == "transient_blank":
+                observation = replace(observation, state="persistent_blank")
+            values.append(observation)
+        return tuple(sorted(values, key=lambda item: item.candidate))
+
+    def remember(handle: str, observation: PostHelpCandidateObservation) -> None:
+        latest_observations[handle] = observation
+        log_state = (
+            observation.is_new,
+            observation.state,
+            observation.host_category,
+            observation.path_category,
+            observation.challenge_category,
+        )
+        if last_logged_observations.get(handle) == log_state:
+            return
+        last_logged_observations[handle] = log_state
+        _visible_1688_log(
+            "post_help_candidate_state "
+            f"candidate={observation.candidate} is_new={str(observation.is_new).lower()} "
+            f"state={observation.state} host_category={observation.host_category} "
+            f"path_category={observation.path_category} "
+            f"challenge_category={observation.challenge_category}",
+            enabled=visible_debug,
+        )
+
+    def result(
+        *,
+        success: bool,
+        status: str,
+        failure_category: str = "",
+        selected_handle: str | None = None,
+        selected_candidate: str = "",
+        resolution_method: str = "",
+        switched_to_chat_window: bool = False,
+        modal_seen: bool = False,
+        persistent_blank: bool = False,
+    ) -> PostHelpTargetResolution:
+        elapsed_ms = int(max(0.0, time.monotonic() - poll_started) * 1000)
+        resolved = PostHelpTargetResolution(
+            success=success,
+            status=status,
+            failure_category=failure_category,
+            selected_handle=selected_handle,
+            selected_candidate=selected_candidate,
+            resolution_method=resolution_method,
+            switched_to_chat_window=switched_to_chat_window,
+            modal_seen=modal_seen,
+            baseline_handle_count=len(baseline_handles),
+            post_handle_count=post_handle_count,
+            new_handle_count=new_handle_count,
+            poll_count=poll_count,
+            elapsed_ms=elapsed_ms,
+            candidates=observations(persistent_blank=persistent_blank),
+        )
+        _visible_1688_log(
+            "post_help_target_summary "
+            f"status={status} "
+            f"poll_count={poll_count} "
+            f"elapsed_ms={elapsed_ms} "
+            f"baseline_handle_count={len(baseline_handles)} "
+            f"post_handle_count={post_handle_count} "
+            f"new_handle_count={new_handle_count} "
+            f"strict_chat_verified={str(success).lower()}",
+            enabled=visible_debug,
+        )
+        return resolved
+
+    def select_strict_chat(handle: str, *, method: str, modal_seen: bool) -> PostHelpTargetResolution:
+        selected = _switch_to_alive_handle(driver, handle)
+        active_handle = _safe_current_window_handle(driver)
+        if (
+            not selected.success
+            or active_handle != handle
+            or not _is_strict_post_click_air_chat_url(selected.current_url, requested_offer_id)
+        ):
+            return result(
+                success=False,
+                status="chat_open_failed",
+                failure_category="active_handle_contract_failed",
+                modal_seen=modal_seen,
+            )
+        label = safe_label(handle)
+        host_category, path_category = _post_click_url_categories(selected.current_url)
+        remember(
+            handle,
+            PostHelpCandidateObservation(
+                candidate=label,
+                is_new=handle not in baseline_handles,
+                state="strict_chat",
+                host_category=host_category,
+                path_category=path_category,
+            ),
+        )
+        _visible_1688_log(
+            f"post_help_target_selected candidate={label} method={method}",
+            enabled=visible_debug,
+        )
+        return result(
+            success=True,
+            status="strict_chat_verified",
+            selected_handle=handle,
+            selected_candidate=label,
+            resolution_method=method,
+            switched_to_chat_window=bool(same_handle_candidate and handle != same_handle_candidate),
+            modal_seen=modal_seen,
+        )
+
+    _visible_1688_log("post_help_target_poll_started=true", enabled=visible_debug)
+    while True:
+        if poll_count and time.monotonic() > deadline:
+            break
+        _raise_if_total_timeout(flow_deadline)
+        poll_count += 1
+        handles = _safe_window_handles(driver)
+        if handles is None:
+            return result(success=False, status="window_closed", failure_category="window_closed")
+        current_handles = set(handles)
+        new_handles = current_handles - baseline_handles
+        post_handle_count = len(current_handles)
+        new_handle_count = len(new_handles)
+        counts_state = (len(baseline_handles), post_handle_count, new_handle_count)
+        if counts_state != last_logged_counts:
+            last_logged_counts = counts_state
+            _visible_1688_log(
+                "post_help_handle_counts "
+                f"baseline={len(baseline_handles)} post={post_handle_count} new={new_handle_count}",
+                enabled=visible_debug,
+            )
+
+        eligible_handles = set(new_handles)
+        if same_handle_candidate and same_handle_candidate in current_handles:
+            eligible_handles.add(same_handle_candidate)
+        for missing_handle in set(safe_labels) - current_handles:
+            previous = latest_observations.get(missing_handle)
+            if previous is not None:
+                remember(missing_handle, replace(previous, state="window_closed"))
+
+        strict_handles: list[str] = []
+        modal_handles: list[str] = []
+        challenge_hits: list[tuple[str, str]] = []
+        for handle in sorted(eligible_handles):
+            label = safe_label(handle)
+            is_new = handle not in baseline_handles
+            window = _switch_to_alive_handle(driver, handle)
+            host_category, path_category = _post_click_url_categories(window.current_url)
+            if not window.success:
+                observation = PostHelpCandidateObservation(
+                    candidate=label,
+                    is_new=is_new,
+                    state="window_closed",
+                    host_category=host_category,
+                    path_category=path_category,
+                )
+                remember(handle, observation)
+                continue
+
+            challenge = _visible_1688_challenge_category(driver)
+            if not challenge and host_category == "auth":
+                challenge = "login_required"
+            if challenge:
+                state = "login_required" if challenge == "login_required" else "challenge"
+                observation = PostHelpCandidateObservation(
+                    candidate=label,
+                    is_new=is_new,
+                    state=state,
+                    host_category=host_category,
+                    path_category=path_category,
+                    challenge_category=challenge,
+                )
+                remember(handle, observation)
+                challenge_hits.append((handle, challenge))
+                continue
+
+            current_url = window.current_url or ""
+            if _is_strict_post_click_air_chat_url(current_url, requested_offer_id):
+                state = "strict_chat"
+                strict_handles.append(handle)
+            else:
+                snapshot = _snapshot_1688_chat_settings_modal(driver)
+                counts = _validated_chat_settings_snapshot_counts(snapshot) if snapshot is not None else None
+                if counts and (counts["modalCount"] or counts["visibleModalCount"]):
+                    state = "chat_settings_modal"
+                    modal_handles.append(handle)
+                elif host_category == "air_1688" and path_category in {"def_cbu_web_im", "def_cbu_web_im_core"}:
+                    state = "wrong_offer"
+                elif host_category == "air_1688":
+                    state = "generic_air"
+                elif _looks_like_unused_browser_start_tab(current_url):
+                    state = "transient_blank"
+                elif host_category == "detail_1688" and path_category == "product_offer":
+                    state = "product_wait"
+                elif snapshot is not None and counts is None:
+                    state = "unknown_modal_state"
+                else:
+                    state = "unrelated"
+                observation = PostHelpCandidateObservation(
+                    candidate=label,
+                    is_new=is_new,
+                    state=state,
+                    host_category=host_category,
+                    path_category=path_category,
+                )
+                remember(handle, observation)
+                continue
+
+            observation = PostHelpCandidateObservation(
+                candidate=label,
+                is_new=is_new,
+                state=state,
+                host_category=host_category,
+                path_category=path_category,
+            )
+            remember(handle, observation)
+
+        if challenge_hits:
+            challenge_handle, category = sorted(challenge_hits, key=lambda item: safe_label(item[0]))[0]
+            _switch_to_alive_handle(driver, challenge_handle)
+            status = "login_required" if category == "login_required" else "manual_action_required"
+            return result(success=False, status=status, failure_category=category)
+        if len(strict_handles) > 1:
+            return result(
+                success=False,
+                status="chat_open_failed",
+                failure_category="ambiguous_strict_chat_targets",
+            )
+        if len(strict_handles) == 1:
+            return select_strict_chat(strict_handles[0], method="direct_help_transition", modal_seen=False)
+        if len(modal_handles) > 1:
+            return result(
+                success=False,
+                status="chat_settings_modal_ambiguous",
+                failure_category="multiple_chat_settings_targets",
+                modal_seen=True,
+            )
+        if len(modal_handles) == 1 and complete_settings_modal:
+            modal_handle = modal_handles[0]
+            if modal_handle not in modal_attempted:
+                modal_attempted.add(modal_handle)
+                modal_window = _switch_to_alive_handle(driver, modal_handle)
+                if not modal_window.success:
+                    remember(modal_handle, replace(
+                        latest_observations[modal_handle],
+                        state="window_closed",
+                    ))
+                else:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    settings_result = complete_1688_chat_settings_modal(
+                        driver,
+                        handles_before=baseline_handles,
+                        requested_offer_id=requested_offer_id,
+                        product_tab_handle=same_handle_candidate,
+                        visible_debug=visible_debug,
+                        flow_deadline=flow_deadline,
+                        detect_timeout_seconds=0.0,
+                        transition_timeout_seconds=remaining,
+                    )
+                    if settings_result.strict_chat_verified:
+                        handles_after_settings = _safe_window_handles(driver) or []
+                        post_handle_count = len(handles_after_settings)
+                        new_handle_count = len(set(handles_after_settings) - baseline_handles)
+                        selected_handle = _safe_current_window_handle(driver)
+                        if selected_handle:
+                            return select_strict_chat(
+                                selected_handle,
+                                method="chat_settings_confirm",
+                                modal_seen=True,
+                            )
+                        return result(
+                            success=False,
+                            status="chat_open_failed",
+                            failure_category="active_handle_contract_failed",
+                            modal_seen=True,
+                        )
+                    if settings_result.status in {"login_required", "manual_action_required"}:
+                        return result(
+                            success=False,
+                            status=settings_result.status,
+                            failure_category=settings_result.challenge_category or settings_result.status,
+                            modal_seen=True,
+                        )
+                    if settings_result.status != "not_present":
+                        return result(
+                            success=False,
+                            status=settings_result.status,
+                            failure_category=settings_result.status,
+                            modal_seen=True,
+                        )
+
+        if time.monotonic() >= deadline:
+            break
+        _sleep_until_poll_or_deadline(deadline)
+
+    if same_handle_candidate and same_handle_candidate in (_safe_window_handles(driver) or []):
+        _switch_to_alive_handle(driver, same_handle_candidate)
+    final_states = {item.state for item in observations(persistent_blank=True)}
+    if "wrong_offer" in final_states:
+        failure_category = "wrong_offer_chat_target"
+        status = "chat_open_failed"
+    elif "generic_air" in final_states:
+        failure_category = "generic_air_target"
+        status = "chat_open_failed"
+    elif "chat_settings_modal" in final_states:
+        failure_category = "chat_settings_target_unresolved"
+        status = "confirm_no_effect"
+    elif "persistent_blank" in final_states:
+        failure_category = "persistent_blank_target"
+        status = "chat_open_failed"
+    elif "window_closed" in final_states:
+        failure_category = "candidate_window_closed"
+        status = "chat_open_failed"
+    else:
+        failure_category = "post_help_target_unresolved"
+        status = "chat_open_failed"
+    return result(
+        success=False,
+        status=status,
+        failure_category=failure_category,
+        persistent_blank=True,
+    )
+
+
 def _switch_to_newest_alive_or_chat_window(
     driver: Any,
     handles_before: set[str],
@@ -14606,202 +14964,19 @@ def _switch_to_newest_alive_or_chat_window(
     product_tab_handle: str | None = None,
     existing_chat_tab_handles: tuple[str, ...] = (),
 ) -> bool:
-    poll_started = time.monotonic()
-    deadline = time.monotonic() + timeout_seconds
-    newest_non_chat_window: AliveWindowResult | None = None
-    newest_wrong_chat_window: AliveWindowResult | None = None
-    poll_count = 0
-    last_handles: tuple[str, ...] | None = None
-    last_handle_states: dict[str, tuple[Any, ...]] = {}
+    """Compatibility adapter for non-Help callers; selection is set-based and fail closed."""
 
-    def log_summary(*, strict_chat_verified: bool) -> None:
-        final_url = _safe_driver_current_url(driver) or ""
-        host_category, path_category = _post_click_url_categories(final_url)
-        _visible_1688_log(
-            "post_click_poll_summary "
-            f"poll_count={poll_count} "
-            f"elapsed_ms={int((time.monotonic() - poll_started) * 1000)} "
-            f"final_host_category={host_category} "
-            f"final_path_category={path_category} "
-            f"handle_count={len(_safe_window_handles(driver) or [])} "
-            f"strict_chat_verified={str(strict_chat_verified).lower()}",
-            enabled=visible_debug,
-        )
-
-    _visible_1688_log("post_click_poll_started=true", enabled=visible_debug)
-    while time.monotonic() <= deadline:
-        poll_count += 1
-        handles = _safe_window_handles(driver)
-        if handles is None:
-            log_summary(strict_chat_verified=False)
-            return False
-        handles_state = tuple(handles)
-        if handles_state != last_handles:
-            _visible_1688_log(f"post_click_all_handles={handles}", enabled=visible_debug)
-            last_handles = handles_state
-        handle_indexes = {handle: index for index, handle in enumerate(handles)}
-        new_handles = [handle for handle in handles if handle not in handles_before]
-        candidate_handles = _unique_handles(
-            [
-                *reversed(new_handles),
-                *reversed(handles),
-                *reversed(existing_chat_tab_handles),
-                product_tab_handle,
-            ]
-        )
-        for handle in candidate_handles:
-            if handle not in handles:
-                continue
-            window = _switch_to_alive_handle(driver, handle)
-            host_category, path_category = _post_click_url_categories(window.current_url)
-            is_valid_chat = bool(
-                window.success
-                and _is_strict_post_click_air_chat_url(window.current_url or "", requested_offer_id)
-            )
-            handle_state = (window.success, window.reason, host_category, path_category, is_valid_chat)
-            state_changed = last_handle_states.get(handle) != handle_state
-            if state_changed:
-                last_handle_states[handle] = handle_state
-                _visible_1688_log(
-                    "post_click_handle_state "
-                    f"index={handle_indexes.get(handle, -1)} "
-                    f"handle={handle} "
-                    f"is_new={str(handle not in handles_before).lower()} "
-                    f"host_category={host_category} "
-                    f"path_category={path_category} "
-                    f"strict_chat_verified={str(is_valid_chat).lower()}",
-                    enabled=visible_debug,
-                )
-            if not window.success:
-                continue
-            current_url = window.current_url or ""
-            current_title = window.current_title or ""
-            if not is_valid_chat:
-                if handle not in handles_before:
-                    newest_non_chat_window = window
-                    if _is_terminal_post_click_non_chat_url(current_url, current_title):
-                        _visible_1688_log("selected_chat_handle=", enabled=visible_debug)
-                        _visible_1688_log("selected_chat_url=", enabled=visible_debug)
-                        _visible_1688_log("selected_chat_matches_offer_id=false", enabled=visible_debug)
-                        log_summary(strict_chat_verified=False)
-                        return False
-                if is_1688_chat_url(current_url):
-                    newest_wrong_chat_window = window
-                continue
-            matches_offer_id = _chat_url_matches_offer_id(current_url, requested_offer_id)
-            _visible_1688_log(
-                f"chat_handle_candidate={handle} matches_offer_id={str(matches_offer_id).lower()}",
-                enabled=visible_debug,
-            )
-            _visible_1688_log(f"selected_chat_handle={handle}", enabled=visible_debug)
-            _visible_1688_log(f"selected_chat_url={_safe_url(current_url)}", enabled=visible_debug)
-            _visible_1688_log(
-                f"selected_chat_matches_offer_id={str(matches_offer_id).lower()}",
-                enabled=visible_debug,
-            )
-            _close_other_matching_chat_candidate_tabs(
-                driver,
-                selected_handle=handle,
-                candidate_handles=candidate_handles,
-                requested_offer_id=requested_offer_id,
-                visible_debug=visible_debug,
-            )
-            log_summary(strict_chat_verified=True)
-            return window.handle not in handles_before
-        _sleep_until_poll_or_deadline(deadline)
-    if newest_wrong_chat_window and newest_wrong_chat_window.handle:
-        handles = _safe_window_handles(driver) or []
-        if product_tab_handle and product_tab_handle in handles:
-            _switch_to_alive_handle(driver, product_tab_handle)
-        _visible_1688_log("selected_chat_handle=", enabled=visible_debug)
-        _visible_1688_log("selected_chat_url=", enabled=visible_debug)
-        _visible_1688_log("selected_chat_matches_offer_id=false", enabled=visible_debug)
-        log_summary(strict_chat_verified=False)
-        return False
-    if newest_non_chat_window and newest_non_chat_window.handle:
-        _visible_1688_log(
-            f"new_page_url_if_any={newest_non_chat_window.current_url or ''}",
-            enabled=visible_debug,
-        )
-        _switch_to_alive_handle(driver, newest_non_chat_window.handle)
-    else:
-        handles = _safe_window_handles(driver) or []
-        if product_tab_handle and product_tab_handle in handles:
-            _switch_to_alive_handle(driver, product_tab_handle)
-    _visible_1688_log("selected_chat_handle=", enabled=visible_debug)
-    _visible_1688_log("selected_chat_url=", enabled=visible_debug)
-    _visible_1688_log("selected_chat_matches_offer_id=false", enabled=visible_debug)
-    log_summary(strict_chat_verified=False)
-    return False
-
-
-def _close_other_matching_chat_candidate_tabs(
-    driver: Any,
-    *,
-    selected_handle: str,
-    candidate_handles: list[str],
-    requested_offer_id: str | None,
-    visible_debug: bool,
-) -> None:
-    closed_count = 0
-    handles = _safe_window_handles(driver) or []
-    for handle in candidate_handles:
-        if handle == selected_handle or handle not in handles:
-            continue
-        window = _switch_to_alive_handle(driver, handle)
-        if not window.success:
-            continue
-        if not _is_matching_air_1688_chat_tab(window.current_url, requested_offer_id):
-            continue
-        if _close_current_window(driver):
-            closed_count += 1
-            handles = _safe_window_handles(driver) or []
-            _visible_1688_log(
-                f"duplicate_chat_tab_closed_after_click=true handle={handle}",
-                enabled=visible_debug,
-            )
-    if selected_handle in (_safe_window_handles(driver) or []):
-        _switch_to_alive_handle(driver, selected_handle)
-    _visible_1688_log(
-        f"duplicate_chat_tabs_closed_after_click_count={closed_count}",
-        enabled=visible_debug,
+    del existing_chat_tab_handles
+    resolution = resolve_1688_post_help_target(
+        driver,
+        handles_before=handles_before,
+        requested_offer_id=requested_offer_id,
+        same_handle_candidate=product_tab_handle or _safe_current_window_handle(driver),
+        visible_debug=visible_debug,
+        timeout_seconds=timeout_seconds,
+        complete_settings_modal=False,
     )
-
-
-def _log_inspected_window_handle(
-    window: AliveWindowResult,
-    *,
-    index: int,
-    is_new: bool,
-    visible_debug: bool,
-) -> None:
-    url = window.current_url or ""
-    title = window.current_title or ""
-    looks_like_chat = bool(window.success and is_1688_chat_url(url))
-    closed = not window.success and window.reason == "window_closed"
-    _visible_1688_log(
-        "inspected_window_handle "
-        f"index={index} "
-        f"handle={window.handle or ''} "
-        f"is_new={str(is_new).lower()} "
-        f"looks_like_chat={str(looks_like_chat).lower()} "
-        f"closed={str(closed).lower()}",
-        enabled=visible_debug,
-    )
-    _visible_1688_log(f"inspected_window_handle_url={url}", enabled=visible_debug)
-    _visible_1688_log(f"inspected_window_handle_title={_log_value(title, 160)}", enabled=visible_debug)
-    _visible_1688_log("inspected_window_handle_closed_as_wrong_tab=false", enabled=visible_debug)
-
-
-def _unique_handles(handles: list[str | None]) -> list[str]:
-    unique: list[str] = []
-    seen: set[str] = set()
-    for handle in handles:
-        if not handle or handle in seen:
-            continue
-        unique.append(handle)
-        seen.add(handle)
-    return unique
+    return resolution.success and resolution.switched_to_chat_window
 
 
 def _log_window_handles_snapshot(

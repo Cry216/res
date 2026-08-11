@@ -153,6 +153,7 @@ def test_sync_run_hello_1688_rejects_claim_rule_page_before_input_detection(
         chat_title="\u7406\u8d54\u89c4\u5219\u9875",
     )
     _patch_fake_selenium(monkeypatch, fake_driver)
+    monkeypatch.setattr(hello_module, "CHAT_TAB_DISCOVERY_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setenv("VISIBLE_1688_AUTOMATION", "true")
 
     result = hello_module._sync_run_hello_1688(
@@ -166,12 +167,11 @@ def test_sync_run_hello_1688_rejects_claim_rule_page_before_input_detection(
     scripts = "\n".join(fake_driver.scripts)
     assert result.success is False
     assert result.error == "chat_open_failed"
-    assert result.supplier_chat_url == claim_rule_url
+    assert result.supplier_chat_url is None
     assert fake_driver.chat_input.clicked is False
     assert "visible_1688_composer_diagnostics" not in scripts
-    assert "[VISIBLE_1688] chat_url=https://air.1688.com/app/ctf-page/protection-air/claim-rule.html" in output
-    assert "[VISIBLE_1688] strict_chat_url_valid=false" in output
-    assert "[VISIBLE_1688] rejected_non_chat_air_page=true" in output
+    assert "post_help_target_summary status=chat_open_failed" in output
+    assert claim_rule_url not in output
     assert "[VISIBLE_1688] result=chat_open_failed" in output
 
 
@@ -499,7 +499,7 @@ def test_sync_run_hello_1688_visible_debug_stops_after_chat_open(
     assert "[VISIBLE_1688] window_handles_before_chat=['main']" in output
     assert "[VISIBLE_1688] fast_help_button_started" in output
     assert "[VISIBLE_1688] fast_help_button_found=true" in output
-    assert "[VISIBLE_1688] generic_chat_fallback_used=false" in output
+    assert "[VISIBLE_1688] post_help_target_poll_started=true" in output
     assert "[VISIBLE_1688] chat_candidate_count=" not in output
     assert "[VISIBLE_1688] clicking_chat_candidate" not in output
     assert "[VISIBLE_1688] window_handles_after_chat=['main', 'chat']" in output
@@ -557,7 +557,7 @@ def test_sync_run_hello_1688_does_not_send_when_unverified_override_is_false(
     assert fake_driver.quit_called is True
     assert hello_module._OPEN_MANUAL_AUTH_DRIVERS == []
     assert "[VISIBLE_1688] fast_help_button_found=true" in output
-    assert "[VISIBLE_1688] generic_chat_fallback_used=false" in output
+    assert "[VISIBLE_1688] post_help_target_poll_started=true" in output
     assert "[VISIBLE_1688] clicking_chat_candidate" not in output
     assert "[VISIBLE_1688] result=chat_opened" in output
     assert "[VISIBLE_1688] locating_send_button" not in output
@@ -626,7 +626,7 @@ def test_sync_run_hello_1688_visible_debug_sends_after_chat_open_when_override_i
     assert "[VISIBLE_1688] fast_help_button_started" in output
     assert "[VISIBLE_1688] fast_help_button_found=true" in output
     assert "[VISIBLE_1688] fast_help_button_click_duration_ms=" in output
-    assert "[VISIBLE_1688] generic_chat_fallback_used=false" in output
+    assert "[VISIBLE_1688] post_help_target_poll_started=true" in output
     assert "[VISIBLE_1688] chat_open_duration_ms=" in output
     assert "[VISIBLE_1688] send_step_started" in output
     assert "[VISIBLE_1688] active_chat_url=https://air.1688.com/app/ocms-fusion-components-1688/def_cbu_web_im/?offerId=123" in output
@@ -815,6 +815,7 @@ def test_sync_run_hello_1688_skips_opening_when_already_on_chat_page(
     monkeypatch.setattr(hello_module.time, "sleep", lambda _: None)
     monkeypatch.setattr(hello_module.random, "uniform", lambda start, stop: start)
     monkeypatch.setattr(hello_module.random, "randint", lambda start, stop: start)
+    monkeypatch.setattr(hello_module, "ROOT_DIR", tmp_path)
     monkeypatch.setenv("VISIBLE_1688_AUTOMATION", "true")
 
     result = hello_module._sync_run_hello_1688(
@@ -872,6 +873,7 @@ def test_sync_run_hello_1688_limits_existing_matching_chat_tab_to_post_click_can
     monkeypatch.setattr(hello_module.time, "sleep", lambda _: None)
     monkeypatch.setattr(hello_module.random, "uniform", lambda start, stop: start)
     monkeypatch.setattr(hello_module.random, "randint", lambda start, stop: start)
+    monkeypatch.setattr(hello_module, "ROOT_DIR", tmp_path)
     monkeypatch.setenv("VISIBLE_1688_AUTOMATION", "true")
 
     result = hello_module._sync_run_hello_1688(
@@ -887,7 +889,7 @@ def test_sync_run_hello_1688_limits_existing_matching_chat_tab_to_post_click_can
     assert result.message_sent is True
     assert result.supplier_chat_url == chat_url
     assert fake_driver.switched_to == "chat2"
-    assert fake_driver.closed_handles == ["chat"]
+    assert fake_driver.closed_handles == []
     assert fake_driver.sent_messages == ["planned Chinese message"]
     assert "visible_1688_fast_supplier_help_button" in scripts
     assert "[VISIBLE_1688] existing_chat_tab_found=true" not in output
@@ -896,7 +898,7 @@ def test_sync_run_hello_1688_limits_existing_matching_chat_tab_to_post_click_can
     assert "[VISIBLE_1688] fast_help_button_started" in output
     assert "[VISIBLE_1688] selected_chat_handle=chat2" in output
     assert f"[VISIBLE_1688] selected_chat_url={chat_url}" in output
-    assert "[VISIBLE_1688] duplicate_chat_tabs_closed_after_click_count=1" in output
+    assert "duplicate_chat_tabs_closed_after_click" not in output
     assert f"[VISIBLE_1688] active_chat_url={chat_url}" in output
     assert "[VISIBLE_1688] generic_chat_fallback_used=true" not in output
     assert "[VISIBLE_1688] send_step_started" in output
@@ -934,14 +936,12 @@ def test_post_click_product_handle_is_not_accepted_as_chat(
     assert fake_driver.product_tab_count == 0
     assert fake_driver.chat_input.clicked is False
     assert fake_driver.send_button.clicked is False
-    assert "[VISIBLE_1688] post_click_poll_started=true" in output
-    assert "[VISIBLE_1688] post_click_all_handles=['main']" in output
-    assert "host_category=detail_1688 path_category=product_offer strict_chat_verified=false" in output
+    assert "[VISIBLE_1688] post_help_target_poll_started=true" in output
+    assert "[VISIBLE_1688] post_help_handle_counts baseline=1 post=1 new=0" in output
+    assert "state=product_wait host_category=detail_1688 path_category=product_offer" in output
     assert "host_category=blank" not in output
-    assert "[VISIBLE_1688] selected_chat_handle=" in output
-    assert "[VISIBLE_1688] selected_chat_url=" in output
     assert "[VISIBLE_1688] selected_chat_url=https://detail.1688.com/offer/625516168777.html" not in output
-    assert "[VISIBLE_1688] selected_chat_matches_offer_id=false" in output
+    assert "post_help_target_summary status=chat_open_failed" in output
     assert "[VISIBLE_1688] chat_page_detected=false" in output
     assert "[VISIBLE_1688] send_step_started" not in output
     assert "[VISIBLE_1688] final_result=chat_open_failed" in output
@@ -963,6 +963,7 @@ def test_post_click_delayed_new_air_chat_tab_is_accepted(
     )
     fake_driver = FakeDriver(chat_url=chat_url, delayed_chat_after_handle_polls=3)
     _patch_fake_selenium(monkeypatch, fake_driver)
+    monkeypatch.setattr(hello_module, "ROOT_DIR", tmp_path)
 
     result = hello_module._sync_run_hello_1688(
         "https://detail.1688.com/offer/625516168777.html",
@@ -976,9 +977,9 @@ def test_post_click_delayed_new_air_chat_tab_is_accepted(
     assert result.message_sent is True
     assert result.supplier_chat_url == chat_url
     assert fake_driver.sent_messages == ["planned Chinese message"]
-    assert "[VISIBLE_1688] post_click_poll_started=true" in output
-    assert "host_category=detail_1688 path_category=product_offer strict_chat_verified=false" in output
-    assert "host_category=air_1688 path_category=def_cbu_web_im_core strict_chat_verified=true" in output
+    assert "[VISIBLE_1688] post_help_target_poll_started=true" in output
+    assert "state=product_wait host_category=detail_1688 path_category=product_offer" in output
+    assert "state=strict_chat host_category=air_1688 path_category=def_cbu_web_im_core" in output
     assert "[VISIBLE_1688] selected_chat_handle=chat" in output
     assert f"[VISIBLE_1688] selected_chat_url={chat_url}" in output
     assert "[VISIBLE_1688] selected_chat_matches_offer_id=true" in output
@@ -1392,7 +1393,7 @@ def test_post_click_web_version_popup_without_safe_button_records_reason(
     hello_module._OPEN_MANUAL_AUTH_DRIVERS.clear()
 
 
-def test_post_click_existing_air_chat_tab_is_accepted_when_reused(
+def test_post_click_existing_air_chat_tab_is_ignored_as_stale_baseline(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -1404,6 +1405,8 @@ def test_post_click_existing_air_chat_tab_is_accepted_when_reused(
     fake_driver.handle_urls["old_chat"] = chat_url
     fake_driver.handle_titles["old_chat"] = "1688 chat"
     _patch_fake_selenium(monkeypatch, fake_driver)
+    monkeypatch.setattr(hello_module, "ROOT_DIR", tmp_path)
+    monkeypatch.setattr(hello_module, "CHAT_TAB_DISCOVERY_TIMEOUT_SECONDS", 0.01)
 
     result = hello_module._sync_run_hello_1688(
         "https://detail.1688.com/offer/625516168777.html",
@@ -1413,18 +1416,15 @@ def test_post_click_existing_air_chat_tab_is_accepted_when_reused(
     )
 
     output = capsys.readouterr().out
-    assert result.success is True
-    assert result.message_sent is True
-    assert result.supplier_chat_url == chat_url
-    assert fake_driver.switched_to == "old_chat"
-    assert fake_driver.sent_messages == ["planned Chinese message"]
-    assert "[VISIBLE_1688] post_click_all_handles=['main', 'old_chat']" in output
-    assert "host_category=air_1688 path_category=def_cbu_web_im strict_chat_verified=true" in output
-    assert "[VISIBLE_1688] selected_chat_handle=old_chat" in output
-    assert f"[VISIBLE_1688] selected_chat_url={chat_url}" in output
-    assert "[VISIBLE_1688] selected_chat_matches_offer_id=true" in output
-    assert "[VISIBLE_1688] send_step_started" in output
-    assert "[VISIBLE_1688] final_result=sent" in output
+    assert result.success is False
+    assert result.message_sent is False
+    assert result.error == "chat_open_failed"
+    assert fake_driver.sent_messages == []
+    assert "[VISIBLE_1688] post_help_handle_counts baseline=2 post=2 new=0" in output
+    assert "candidate=same_handle" in output
+    assert "candidate=old_chat" not in output
+    assert "[VISIBLE_1688] send_step_started" not in output
+    assert "[VISIBLE_1688] final_result=chat_open_failed" in output
     hello_module._OPEN_MANUAL_AUTH_DRIVERS.clear()
 
 
@@ -1452,12 +1452,10 @@ def test_post_click_air_chat_tab_with_wrong_offer_is_rejected(
     assert result.error == "chat_open_failed"
     assert fake_driver.chat_input.clicked is False
     assert fake_driver.send_button.clicked is False
-    assert "host_category=air_1688 path_category=def_cbu_web_im strict_chat_verified=false" in output
+    assert "state=wrong_offer host_category=air_1688 path_category=def_cbu_web_im" in output
     assert "[VISIBLE_1688] selected_chat_handle=chat" not in output
     assert f"[VISIBLE_1688] selected_chat_url={wrong_chat_url}" not in output
-    assert "[VISIBLE_1688] selected_chat_handle=" in output
-    assert "[VISIBLE_1688] selected_chat_url=" in output
-    assert "[VISIBLE_1688] selected_chat_matches_offer_id=false" in output
+    assert "post_help_target_summary status=chat_open_failed" in output
     assert "[VISIBLE_1688] send_step_started" not in output
     assert "[VISIBLE_1688] final_result=chat_open_failed" in output
     assert audit["selected_chat_handle"] == ""
@@ -3295,7 +3293,7 @@ def test_sync_run_hello_1688_accepts_right_floating_customer_service_action_item
         ],
     }
     _patch_fake_selenium(monkeypatch, fake_driver)
-    monkeypatch.setattr(hello_module, "CHAT_OPEN_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(hello_module, "CHAT_TAB_DISCOVERY_TIMEOUT_SECONDS", 0.01)
 
     result = hello_module._sync_run_hello_1688(
         "https://detail.1688.com/offer/1007911507745.html",
@@ -3548,15 +3546,16 @@ def test_sync_run_hello_1688_uses_floating_customer_service_fallback(
     assert "[VISIBLE_1688] accepted_chat_button_method=floating_customer_service" in output
     assert "[VISIBLE_1688] chat_click_result=clicked" in output
     assert "[VISIBLE_1688] window_handles_before_click=['main']" in output
-    assert "[VISIBLE_1688] window_handles_after_click=['main', 'chat']" in output
-    assert "host_category=air_1688 path_category=def_cbu_web_im strict_chat_verified=true" in output
+    assert "[VISIBLE_1688] window_handles_after_chat=['main', 'chat']" in output
+    assert "host_category=air_1688 path_category=def_cbu_web_im" in output
+    assert "post_help_target_summary status=strict_chat_verified" in output
     assert "[VISIBLE_1688] switched_to_chat_window=true" in output
     assert "[VISIBLE_1688] chat_page_detected=true" in output
     assert "[VISIBLE_1688] final_result=chat_opened" in output
     hello_module._OPEN_MANUAL_AUTH_DRIVERS.clear()
 
 
-def test_sync_run_hello_1688_closes_new_tab_wrong_help_click(
+def test_sync_run_hello_1688_rejects_new_tab_wrong_help_click_without_closing(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -3592,7 +3591,7 @@ def test_sync_run_hello_1688_closes_new_tab_wrong_help_click(
         ],
     }
     _patch_fake_selenium(monkeypatch, fake_driver)
-    monkeypatch.setattr(hello_module, "CHAT_OPEN_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(hello_module, "CHAT_TAB_DISCOVERY_TIMEOUT_SECONDS", 0.01)
 
     result = hello_module._sync_run_hello_1688(
         "https://detail.1688.com/offer/625516168777.html",
@@ -3603,17 +3602,16 @@ def test_sync_run_hello_1688_closes_new_tab_wrong_help_click(
 
     output = capsys.readouterr().out
     assert result.success is False
-    assert result.error == "wrong_help_click"
-    assert result.supplier_chat_url == "chrome://new-tab-page/"
+    assert result.error == "chat_open_failed"
+    assert result.supplier_chat_url is None
     assert result.message_sent is False
-    assert fake_driver.closed_handles == ["chat"]
-    assert fake_driver.active_handle == "main"
+    assert fake_driver.closed_handles == []
+    assert fake_driver.quit_called is True
     assert fake_driver.chat_input.clicked is False
     assert fake_driver.send_button.clicked is False
-    assert "[VISIBLE_1688] chat_url=chrome://new-tab-page/" in output
-    assert "[VISIBLE_1688] strict_chat_url_valid=false" in output
-    assert "[VISIBLE_1688] wrong_help_click=true" in output
-    assert "[VISIBLE_1688] result=wrong_help_click" in output
+    assert "post_help_target_summary status=chat_open_failed" in output
+    assert "chrome://new-tab-page/" not in output
+    assert "[VISIBLE_1688] result=chat_open_failed" in output
 
 
 def test_sync_run_hello_1688_maps_lost_window_to_window_closed(

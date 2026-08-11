@@ -66,7 +66,18 @@ def _run_settings_helper(
     challenge_values = iter(challenges or [None, None, None])
     monkeypatch.setattr(browser, "_snapshot_1688_chat_settings_modal", lambda _driver: driver.snapshot())
     monkeypatch.setattr(browser, "_visible_1688_challenge_category", lambda _driver: next(challenge_values, None))
-    monkeypatch.setattr(browser, "_switch_to_newest_alive_or_chat_window", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(
+        browser,
+        "resolve_1688_post_help_target",
+        lambda *_args, **_kwargs: browser.PostHelpTargetResolution(
+            success=browser._is_strict_post_click_air_chat_url(driver.current_url, "810358821403"),
+            status=(
+                "strict_chat_verified"
+                if browser._is_strict_post_click_air_chat_url(driver.current_url, "810358821403")
+                else "chat_open_failed"
+            ),
+        ),
+    )
     return browser.complete_1688_chat_settings_modal(
         driver,
         handles_before={"main"},
@@ -236,11 +247,11 @@ def test_challenge_after_confirm_stops_before_any_composer_seam(monkeypatch: pyt
     assert result.strict_chat_verified is False
 
 
-def test_production_and_no_send_probe_call_the_same_modal_helper() -> None:
+def test_production_and_no_send_probe_call_the_same_post_help_resolver() -> None:
     production_source = Path(browser.__file__).read_text(encoding="utf-8")
     diagnostic_source = Path(probe.__file__).read_text(encoding="utf-8")
-    symbol = "complete_1688_chat_settings_modal("
-    assert production_source.count(symbol) >= 3  # definition plus both production Help seams
+    symbol = "resolve_1688_post_help_target("
+    assert production_source.count(symbol) >= 5  # definition, modal transition, production seams, adapter
     assert diagnostic_source.count(symbol) == 1
     assert "send_message_in_open_1688_chat(" not in diagnostic_source
     assert probe.NoSendGuard().snapshot() == {
@@ -287,17 +298,15 @@ def test_production_help_path_uses_shared_confirm_result_without_legacy_popup_cl
     )
     monkeypatch.setattr(
         browser,
-        "complete_1688_chat_settings_modal",
-        lambda *_args, **_kwargs: browser.ChatSettingsModalCompletionResult(
-            status="completed",
-            modal_seen=True,
-            web_option_found=True,
-            web_option_selected=True,
-            confirm_found=True,
-            confirm_clicked=True,
-            strict_chat_verified=True,
+        "resolve_1688_post_help_target",
+        lambda *_args, **_kwargs: browser.PostHelpTargetResolution(
+            success=True,
+            status="strict_chat_verified",
+            selected_handle="chat",
+            selected_candidate="new_1",
+            resolution_method="chat_settings_confirm",
             switched_to_chat_window=True,
-            confirm_effect="air_chat",
+            modal_seen=True,
         ),
     )
     monkeypatch.setattr(
@@ -351,22 +360,38 @@ def _run_production_with_settings_outcome(
         "click_supplier_help_button_fast",
         lambda *_args, **_kwargs: browser.HelpButtonClickResult(True, True, 1, method="right_floating"),
     )
-    def complete(*_args, **_kwargs):
+    def resolve(*_args, **_kwargs):
         if settings_result.strict_chat_verified:
             driver.current_url = (
                 "https://air.1688.com/app/ocms-fusion-components-1688/"
                 "def_cbu_web_im/?offerId=810358821403"
             )
             driver.title = "1688 chat"
-        return settings_result
+            return browser.PostHelpTargetResolution(
+                success=True,
+                status="strict_chat_verified",
+                resolution_method=("chat_settings_confirm" if settings_result.modal_seen else "direct_help_transition"),
+                modal_seen=settings_result.modal_seen,
+            )
+        if settings_result.status == "not_present":
+            return browser.PostHelpTargetResolution(
+                success=False,
+                status="chat_open_failed",
+                failure_category="post_help_target_unresolved",
+            )
+        return browser.PostHelpTargetResolution(
+            success=False,
+            status=settings_result.status,
+            failure_category=settings_result.status,
+            modal_seen=settings_result.modal_seen,
+        )
 
-    monkeypatch.setattr(browser, "complete_1688_chat_settings_modal", complete)
+    monkeypatch.setattr(browser, "resolve_1688_post_help_target", resolve)
     monkeypatch.setattr(
         browser,
         "_click_1688_web_version_popup_if_present",
         lambda *_args, **_kwargs: pytest.fail("legacy document-wide popup click must be unreachable"),
     )
-    monkeypatch.setattr(browser, "_switch_to_newest_alive_or_chat_window", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(
         browser,
         "_chat_state_after_attempt",
@@ -459,8 +484,8 @@ def test_production_and_diagnostic_have_no_legacy_click_after_shared_helper() ->
     assert production_module.count("_click_1688_web_version_coordinate_fallback(") == 1
     assert "_first_exact_button(" not in diagnostic
     assert "_ordinary_click(" not in diagnostic
-    assert "complete_1688_chat_settings_modal(" in production
-    assert "complete_1688_chat_settings_modal(" in diagnostic
+    assert "resolve_1688_post_help_target(" in production
+    assert "resolve_1688_post_help_target(" in diagnostic
 
 
 def test_uncertain_modal_outcomes_are_not_pre_send_retryable() -> None:
@@ -499,7 +524,7 @@ def test_no_send_probe_reaches_strict_chat_through_shared_helper_without_compose
             return None
 
     driver = Driver()
-    helper_calls: list[dict] = []
+    resolver_calls: list[dict] = []
     monkeypatch.setattr(probe, "ROOT_DIR", tmp_path)
     monkeypatch.setattr(browser, "_ensure_selenium_available", lambda: None)
     monkeypatch.setattr(browser, "_start_uc_driver_with_startup_retry", lambda *_args, **_kwargs: SimpleNamespace(driver=driver, failure=None))
@@ -519,21 +544,19 @@ def test_no_send_probe_reaches_strict_chat_through_shared_helper_without_compose
         lambda _driver: {"exact_buttons": [], "exact_button_present": False, "popup_present": True, "challenge_categories": [], "frame_summaries": []},
     )
 
-    def complete(*_args, **kwargs):
-        helper_calls.append(kwargs)
+    def resolve(*_args, **kwargs):
+        resolver_calls.append(kwargs)
         driver.current_url = "https://air.1688.com/app/ocms-fusion-components-1688/def_cbu_web_im/?offerId=810358821403"
-        return browser.ChatSettingsModalCompletionResult(
-            status="completed",
+        return browser.PostHelpTargetResolution(
+            success=True,
+            status="strict_chat_verified",
+            selected_handle="main",
+            selected_candidate="same_handle",
+            resolution_method="chat_settings_confirm",
             modal_seen=True,
-            web_option_found=True,
-            web_option_selected=True,
-            confirm_found=True,
-            confirm_clicked=True,
-            strict_chat_verified=True,
-            confirm_effect="air_chat",
         )
 
-    monkeypatch.setattr(browser, "complete_1688_chat_settings_modal", complete)
+    monkeypatch.setattr(browser, "resolve_1688_post_help_target", resolve)
     monkeypatch.setattr(browser, "_find_visible_1688_chat_input", lambda *_args, **_kwargs: pytest.fail("composer lookup must be unreachable"))
     monkeypatch.setattr(browser, "send_message_in_open_1688_chat", lambda *_args, **_kwargs: pytest.fail("send must be unreachable"))
     result = probe._sync_diagnose_1688_chat_open_with_uc(
@@ -545,7 +568,7 @@ def test_no_send_probe_reaches_strict_chat_through_shared_helper_without_compose
     )
     assert result.final_result == "chat_target_verified"
     assert result.no_send_flags == probe.NoSendGuard().snapshot()
-    assert len(helper_calls) == 1
+    assert len(resolver_calls) == 1
 
 
 def _run_no_send_probe_with_settings_outcome(
@@ -625,7 +648,24 @@ def _run_no_send_probe_with_settings_outcome(
             "frame_summaries": [],
         },
     )
-    monkeypatch.setattr(browser, "complete_1688_chat_settings_modal", lambda *_args, **_kwargs: settings_result)
+    monkeypatch.setattr(
+        browser,
+        "resolve_1688_post_help_target",
+        lambda *_args, **_kwargs: browser.PostHelpTargetResolution(
+            success=bool(settings_result.strict_chat_verified),
+            status=(
+                "strict_chat_verified"
+                if settings_result.strict_chat_verified
+                else ("chat_open_failed" if settings_result.status == "not_present" else settings_result.status)
+            ),
+            failure_category=(
+                ""
+                if settings_result.strict_chat_verified
+                else ("post_help_target_unresolved" if settings_result.status == "not_present" else settings_result.status)
+            ),
+            modal_seen=settings_result.modal_seen,
+        ),
+    )
     monkeypatch.setattr(
         probe,
         "_first_exact_button",
@@ -678,8 +718,9 @@ def test_no_send_probe_confident_absence_observes_target_without_generic_click(
         tmp_path,
         browser.ChatSettingsModalCompletionResult(status="not_present"),
     )
-    assert result.final_result == "chat_target_not_verified"
-    assert observe_calls == ["called"]
+    assert result.final_result == "diagnostic_inconclusive"
+    assert result.error_category == "post_help_target_unresolved"
+    assert observe_calls == []
     assert result.no_send_flags == probe.NoSendGuard().snapshot()
 
 
@@ -925,9 +966,9 @@ def test_post_click_poll_logs_transitions_and_one_final_summary(monkeypatch: pyt
         timeout_seconds=0.5,
         product_tab_handle="main",
     ) is False
-    assert sum(message.startswith("post_click_all_handles=") for message in messages) == 1
-    assert sum(message.startswith("post_click_handle_state ") for message in messages) == 1
-    summaries = [message for message in messages if message.startswith("post_click_poll_summary ")]
+    assert sum(message.startswith("post_help_handle_counts ") for message in messages) == 1
+    assert sum(message.startswith("post_help_candidate_state ") for message in messages) == 1
+    summaries = [message for message in messages if message.startswith("post_help_target_summary ")]
     assert len(summaries) == 1
     assert "poll_count=3" in summaries[0]
     assert "strict_chat_verified=false" in summaries[0]

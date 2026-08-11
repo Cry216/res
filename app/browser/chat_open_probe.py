@@ -274,51 +274,57 @@ def _sync_diagnose_1688_chat_open_with_uc(
         record("pre_click_state", _timeline_state(driver, pre_snapshot, requested_offer_id))
         _safe_screenshot(driver, artifact_dir / "pre_click.png", manifest, "pre_click")
 
-        settings_result = browser.complete_1688_chat_settings_modal(
+        resolution = browser.resolve_1688_post_help_target(
             driver,
             handles_before=handles_before_help,
             requested_offer_id=requested_offer_id,
-            product_tab_handle=product_open.product_tab_handle,
-            existing_chat_tab_handles=tuple(getattr(tab_cleanup, "existing_chat_tab_handles", ()) or ()),
+            same_handle_candidate=product_open.product_tab_handle,
             visible_debug=False,
-            detect_timeout_seconds=min(browser.CHAT_WEB_VERSION_POPUP_TIMEOUT_SECONDS, max(0.0, timeline_seconds)),
-            transition_timeout_seconds=max(0.0, timeline_seconds),
+            timeout_seconds=max(0.0, min(float(timeline_seconds), 12.0)),
         )
         record(
-            "chat_settings_modal",
+            "post_help_target_resolution",
             {
-                "status": _safe_failure_category(settings_result.status),
-                "seen": bool(settings_result.modal_seen),
-                "web_option_selected": bool(settings_result.web_option_selected),
-                "confirm_clicked": bool(settings_result.confirm_clicked),
-                "strict_chat_verified": bool(settings_result.strict_chat_verified),
+                "status": _safe_post_help_category(resolution.status),
+                "failure_category": _safe_post_help_category(resolution.failure_category),
+                "baseline_handle_count": int(resolution.baseline_handle_count),
+                "post_handle_count": int(resolution.post_handle_count),
+                "new_handle_count": int(resolution.new_handle_count),
+                "poll_count": int(resolution.poll_count),
+                "elapsed_ms": int(resolution.elapsed_ms),
+                "selected_candidate": _safe_post_help_category(resolution.selected_candidate),
+                "resolution_method": _safe_post_help_category(resolution.resolution_method),
+                "modal_seen": bool(resolution.modal_seen),
+                "strict_chat_verified": bool(resolution.success),
+                "candidates": [
+                    {
+                        "candidate": _safe_post_help_category(candidate.candidate),
+                        "is_new": bool(candidate.is_new),
+                        "state": _safe_post_help_category(candidate.state),
+                        "host_category": _safe_post_help_category(candidate.host_category),
+                        "path_category": _safe_post_help_category(candidate.path_category),
+                        "challenge_category": _safe_post_help_category(candidate.challenge_category),
+                    }
+                    for candidate in resolution.candidates
+                ],
             },
         )
-        if settings_result.strict_chat_verified:
+        post_snapshot = _snapshot_probe_dom(driver)
+        dom_metadata["snapshots"].append({"phase": "post_resolution", **_snapshot_for_artifact(post_snapshot)})
+        record("post_click_state", _timeline_state(driver, post_snapshot, requested_offer_id))
+        if resolution.success:
             final_result = "chat_target_verified"
             error_category = ""
             result = _probe_result(final_result, task_id, requested_offer_id, diagnostic_id, error_category, browser_started, False, guard)
             return result
-        if settings_result.status in {"login_required", "manual_action_required"}:
+        if resolution.status in {"login_required", "manual_action_required"}:
             final_result = "challenge_detected"
             error_category = ""
             result = _probe_result(final_result, task_id, requested_offer_id, diagnostic_id, error_category, browser_started, False, guard)
             return result
-        if settings_result.status != "not_present":
-            final_result = "diagnostic_inconclusive"
-            error_category = _safe_failure_category(settings_result.status)
-            result = _probe_result(final_result, task_id, requested_offer_id, diagnostic_id, error_category, browser_started, False, guard)
-            return result
-
-        final_result = _observe_post_click(
-            driver,
-            requested_offer_id=requested_offer_id,
-            pre_snapshot=pre_snapshot,
-            timeline_seconds=timeline_seconds,
-            record=record,
-            dom_metadata=dom_metadata,
-        )
-        result = _probe_result(final_result, task_id, requested_offer_id, diagnostic_id, "", browser_started, False, guard)
+        final_result = "diagnostic_inconclusive"
+        error_category = _safe_post_help_category(resolution.failure_category or resolution.status)
+        result = _probe_result(final_result, task_id, requested_offer_id, diagnostic_id, error_category, browser_started, False, guard)
         return result
     except Exception as exc:
         attached_startup_records = tuple(getattr(exc, "_uc_startup_attempt_records", ()) or ())
@@ -927,6 +933,74 @@ def _safe_failure_category(value: Any) -> str:
     }:
         return text
     return "" if not text else "other"
+
+
+def _safe_post_help_category(value: Any) -> str:
+    text = str(value or "").casefold()
+    if not text:
+        return ""
+    if re.fullmatch(r"new_[1-9]\d{0,2}", text):
+        return text
+    allowed = {
+        "same_handle",
+        "strict_chat_verified",
+        "chat_open_failed",
+        "window_closed",
+        "login_required",
+        "manual_action_required",
+        "chat_settings_modal_ambiguous",
+        "chat_settings_unknown",
+        "chat_settings_snapshot_failed",
+        "chat_settings_web_option_not_found",
+        "chat_settings_web_option_ambiguous",
+        "chat_settings_web_option_click_failed",
+        "chat_settings_web_option_selection_not_verified",
+        "chat_settings_confirm_not_found",
+        "chat_settings_confirm_ambiguous",
+        "confirm_no_effect",
+        "direct_help_transition",
+        "chat_settings_confirm",
+        "strict_chat",
+        "chat_settings_modal",
+        "wrong_offer",
+        "generic_air",
+        "transient_blank",
+        "persistent_blank",
+        "product_wait",
+        "unknown_modal_state",
+        "unrelated",
+        "challenge",
+        "air_1688",
+        "detail_1688",
+        "auth",
+        "other_1688",
+        "other",
+        "blank",
+        "invalid",
+        "def_cbu_web_im",
+        "def_cbu_web_im_core",
+        "product_offer",
+        "rejected_non_chat",
+        "active_handle_contract_failed",
+        "ambiguous_strict_chat_targets",
+        "multiple_chat_settings_targets",
+        "wrong_offer_chat_target",
+        "generic_air_target",
+        "chat_settings_target_unresolved",
+        "persistent_blank_target",
+        "candidate_window_closed",
+        "post_help_target_unresolved",
+        "captcha",
+        "slider",
+        "phone_sms_confirmation",
+        "identity_verification",
+        "account_restriction",
+        "anti_bot_risk_control",
+        "qr_login",
+        "version_selection_popup",
+        "unknown_challenge",
+    }
+    return text if text in allowed else "other"
 
 
 def _safe_exception_category(exc: BaseException) -> str:

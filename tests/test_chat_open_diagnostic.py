@@ -45,6 +45,11 @@ class _Switch:
     def frame(self, element: _FrameElement) -> None:
         self._driver.frame_path = (*self._driver.frame_path, element.index)
 
+    def window(self, handle: str) -> None:
+        if handle not in getattr(self._driver, "window_handles", []):
+            raise RuntimeError("missing window")
+        self._driver.current_window_handle = handle
+
 
 class _SnapshotDriver:
     def __init__(self, snapshots: dict[tuple[int, ...], dict]) -> None:
@@ -414,7 +419,7 @@ def test_sync_probe_snapshot_failure_never_uses_legacy_click_and_closes_browser(
     manifest = next((tmp_path / "data" / "diagnostics" / "chat_open_probe").glob("*/manifest.json"))
     payload = json.loads(manifest.read_text(encoding="utf-8"))
     assert result.final_result == "diagnostic_inconclusive"
-    assert result.error_category == "chat_settings_snapshot_failed"
+    assert result.error_category == "post_help_target_unresolved"
     assert result.browser_closed is True
     assert driver.quit_called is True
     assert payload["no_send_before_browser_launch"] == probe.NoSendGuard().snapshot()
