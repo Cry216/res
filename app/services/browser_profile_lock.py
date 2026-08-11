@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
-from app.browser.browser_session import browser_profile_dir
+from app.browser.profile_identity import resolve_browser_profile_identity
 
 _locks: dict[str, asyncio.Lock] = {}
 _held_keys: ContextVar[frozenset[str]] = ContextVar("browser_profile_lock_held_keys", default=frozenset())
@@ -107,7 +107,7 @@ async def acquire_1688_browser_profile_lock(
 
 
 def browser_profile_lock_key(telegram_user_id: int) -> str:
-    return str(browser_profile_dir(telegram_user_id).expanduser().resolve(strict=False))
+    return str(resolve_browser_profile_identity(telegram_user_id).user_data_dir)
 
 
 def _os_file_lock(handle: BinaryIO, *, acquire: bool) -> bool:

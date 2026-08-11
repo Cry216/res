@@ -377,6 +377,7 @@ def test_browser_profile_root_can_be_configured(monkeypatch, tmp_path: Path) -> 
 
 def test_browser_profile_dir_can_use_exact_user_data_dir(monkeypatch, tmp_path: Path) -> None:
     user_data_dir = tmp_path / "Brave User Data"
+    monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(tmp_path / "development_profiles"))
     monkeypatch.setenv("SUPPLIER_1688_USER_DATA_DIR", str(user_data_dir))
 
     assert browser_session.browser_profile_dir(77) == user_data_dir
@@ -386,6 +387,7 @@ def test_launch_options_can_target_brave_existing_profile(monkeypatch, tmp_path:
     brave_exe = tmp_path / "brave.exe"
     brave_exe.write_text("", encoding="utf-8")
     user_data_dir = tmp_path / "User Data"
+    monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(tmp_path / "development_profiles"))
     monkeypatch.setenv("SUPPLIER_1688_BROWSER", "brave")
     monkeypatch.setenv("SUPPLIER_1688_BROWSER_EXECUTABLE_PATH", str(brave_exe))
     monkeypatch.setenv("SUPPLIER_1688_USER_DATA_DIR", str(user_data_dir))

@@ -17,7 +17,6 @@ from sqlalchemy.orm import selectinload
 
 from app.core.config import (
     get_max_active_1688_watch_per_user as _read_max_active_1688_watch_per_user,
-    get_supplier_1688_profile_root,
 )
 from app.db.models import (
     Analysis,
@@ -183,8 +182,9 @@ async def set_task_negotiation_autonomy_mode_override(
 
 
 def resolve_user_1688_profile_dir(telegram_user_id: int) -> str:
-    normalized_id = _normalize_telegram_user_id(telegram_user_id)
-    return str(get_supplier_1688_profile_root() / f"client_{normalized_id}")
+    from app.browser.profile_identity import resolve_browser_profile_identity
+
+    return str(resolve_browser_profile_identity(telegram_user_id, managed_only=True).user_data_dir)
 
 
 async def get_user_1688_session(
@@ -262,6 +262,24 @@ async def mark_user_1688_connected(
         auth_completed_at=now,
         last_check_at=now,
         last_auth_error=None,
+        session=session,
+    )
+
+
+async def mark_user_1688_reauth_required(
+    *,
+    telegram_user_id: int,
+    reason: str,
+    detected_at: datetime | None = None,
+    session: AsyncSession | None = None,
+) -> User1688Session:
+    now = detected_at or datetime.now(timezone.utc)
+    return await set_user_1688_auth_status(
+        telegram_user_id=telegram_user_id,
+        auth_status=User1688AuthStatus.REAUTH_REQUIRED,
+        auth_completed_at=None,
+        last_check_at=now,
+        last_auth_error=str(reason or "production_reauthentication_required"),
         session=session,
     )
 

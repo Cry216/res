@@ -783,7 +783,7 @@ def _email_otp_request(
     )
 
 
-def test_auth_browser_challenge_completion_uses_exact_profile_and_marks_connected(
+def test_auth_browser_challenge_completion_uses_exact_profile_and_requires_uc_verification(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
@@ -897,11 +897,11 @@ def test_auth_browser_challenge_completion_uses_exact_profile_and_marks_connecte
             "context_closed",
             "context_opened",
             "context_closed",
-            "connected_transition",
             "cleanup",
             "lease_released",
         ]
-        assert status.status == "connected"
+        assert status.status == "workspace_verification_pending"
+        assert status.login_detection_reason == "production_uc_verification_required"
         assert status.screenshot_available is True
         assert await broker.get_screenshot(consumed.session) == b"fake-auth-png"
         assert page.actions[0] == "goto:https://login.1688.com/member/signin.htm"
@@ -914,9 +914,9 @@ def test_auth_browser_challenge_completion_uses_exact_profile_and_marks_connecte
                 await db_session.execute(select(User1688AuthSession).where(User1688AuthSession.id == consumed.session.id))
             ).scalar_one()
             user_session = await get_user_1688_session(1682256862, session=db_session)
-        assert auth_record.status == User1688AuthSessionStatus.CONNECTED.value
+        assert auth_record.status == User1688AuthSessionStatus.WAITING_FOR_LOGIN.value
         assert user_session is not None
-        assert user_session.auth_status == User1688AuthStatus.CONNECTED.value
+        assert user_session.auth_status == User1688AuthStatus.WAITING_FOR_LOGIN.value
         await engine.dispose()
 
     asyncio.run(run())
@@ -1409,7 +1409,7 @@ def test_email_otp_submit_fills_iframe_confirms_and_enters_existing_reconciliati
     asyncio.run(run())
 
 
-def test_email_otp_submit_completes_existing_warm_shutdown_cold_verification_flow(
+def test_email_otp_submit_stops_at_production_uc_verification_boundary(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
@@ -1521,7 +1521,8 @@ def test_email_otp_submit_completes_existing_warm_shutdown_cold_verification_flo
             await broker.wait_until_complete(consumed.session.id)
             final_status = await broker.get_runtime_state(consumed.session)
             expected_profile = (profile_root / "client_42").resolve(strict=False)
-            assert final_status.status == "connected"
+            assert final_status.status == "workspace_verification_pending"
+            assert final_status.login_detection_reason == "production_uc_verification_required"
             assert opened_profiles == [expected_profile, expected_profile]
             assert contexts_closed == 2
             assert lease.held is False
@@ -1532,9 +1533,9 @@ def test_email_otp_submit_completes_existing_warm_shutdown_cold_verification_flo
                 auth_record = await db_session.get(User1688AuthSession, consumed.session.id)
                 user_session = await get_user_1688_session(42, session=db_session)
             assert auth_record is not None
-            assert auth_record.status == User1688AuthSessionStatus.CONNECTED.value
+            assert auth_record.status == User1688AuthSessionStatus.WAITING_FOR_LOGIN.value
             assert user_session is not None
-            assert user_session.auth_status == User1688AuthStatus.CONNECTED.value
+            assert user_session.auth_status == User1688AuthStatus.WAITING_FOR_LOGIN.value
         finally:
             release_poll.set()
             await broker.shutdown()
@@ -5390,6 +5391,7 @@ def test_root_tracelog_warm_evidence_launches_one_strict_cold_verification(
     strict_cold_evidence: bool,
 ) -> None:
     async def run() -> None:
+        monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(tmp_path))
         raw_url = (
             "https://work.1688.com/?tracelog="
             f"{trace_value}"
@@ -6118,17 +6120,17 @@ def test_auth_browser_polling_detects_connected_second_page(monkeypatch, tmp_pat
         await broker.wait_until_complete(consumed.session.id)
         status = await broker.get_runtime_state(consumed.session)
 
-        assert status.status == "connected"
+        assert status.status == "workspace_verification_pending"
         assert status.current_url == connected_page.url
-        assert status.login_detection_reason == "cold_verification_succeeded"
+        assert status.login_detection_reason == "production_uc_verification_required"
         assert "screenshot" in connected_page.actions
         async with Session() as db_session:
             auth_record = await db_session.get(User1688AuthSession, consumed.session.id)
             user_session = await get_user_1688_session(42, session=db_session)
         assert auth_record is not None
-        assert auth_record.status == User1688AuthSessionStatus.CONNECTED.value
+        assert auth_record.status == User1688AuthSessionStatus.WAITING_FOR_LOGIN.value
         assert user_session is not None
-        assert user_session.auth_status == User1688AuthStatus.CONNECTED.value
+        assert user_session.auth_status == User1688AuthStatus.WAITING_FOR_LOGIN.value
         await engine.dispose()
 
     asyncio.run(run())
@@ -8274,7 +8276,7 @@ def test_expired_qr_overrides_positive_success_text() -> None:
     asyncio.run(run())
 
 
-def test_status_and_check_login_reconcile_scan_success_to_connected(
+def test_status_and_check_login_reconcile_scan_success_to_uc_verification_pending(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
@@ -8403,15 +8405,15 @@ def test_status_and_check_login_reconcile_scan_success_to_connected(
             release_poll.set()
             await broker.wait_until_complete(consumed.session.id)
             final_status = await broker.get_runtime_state(consumed.session)
-            assert final_status.status == "connected"
-            assert final_status.login_detection_reason == "cold_verification_succeeded"
+            assert final_status.status == "workspace_verification_pending"
+            assert final_status.login_detection_reason == "production_uc_verification_required"
             async with Session() as db_session:
                 auth_record = await db_session.get(User1688AuthSession, consumed.session.id)
                 user_session = await get_user_1688_session(42, session=db_session)
             assert auth_record is not None
-            assert auth_record.status == User1688AuthSessionStatus.CONNECTED.value
+            assert auth_record.status == User1688AuthSessionStatus.WAITING_FOR_LOGIN.value
             assert user_session is not None
-            assert user_session.auth_status == User1688AuthStatus.CONNECTED.value
+            assert user_session.auth_status == User1688AuthStatus.WAITING_FOR_LOGIN.value
         finally:
             release_poll.set()
             await broker.shutdown()

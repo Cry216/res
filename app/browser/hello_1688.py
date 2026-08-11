@@ -21,6 +21,12 @@ from urllib.parse import parse_qs, urljoin, urlparse
 
 from app.core import config as settings
 from app.core.config import ROOT_DIR
+from app.browser.profile_identity import (
+    BrowserProfileIdentity,
+    browser_profile_identity_for_user_data_dir,
+    resolve_browser_profile_identity,
+)
+from app.browser.uc_profile_session import UcProfileSessionFactory
 from app.services.browser_profile_lock import acquire_1688_browser_profile_lock
 
 try:
@@ -2554,10 +2560,15 @@ def _start_uc_driver_with_startup_retry(
     headless: bool,
     visible_debug: bool,
     startup_context: str,
+    profile_identity: BrowserProfileIdentity | None = None,
 ) -> UcStartupResult:
-    profile_path = Path(profile_dir).expanduser()
+    identity = profile_identity or browser_profile_identity_for_user_data_dir(profile_dir)
+    if identity.user_data_dir != Path(profile_dir).expanduser().resolve(strict=False):
+        raise ValueError("uc_profile_identity_mismatch")
+    profile_path = identity.user_data_dir
     profile_path.mkdir(parents=True, exist_ok=True)
-    profile_directory = getenv("SUPPLIER_1688_PROFILE_DIRECTORY", "").strip()
+    profile_directory = identity.profile_directory
+    session_factory = UcProfileSessionFactory(uc)
     profile_busy = _browser_profile_busy_state(profile_path, profile_directory)
     cleanup_result = BrowserStartupCleanupResult()
     if (
@@ -2671,7 +2682,7 @@ def _start_uc_driver_with_startup_retry(
             environment=startup_environment,
         )
         try:
-            driver = uc.Chrome(**kwargs)
+            driver = session_factory.create_driver(identity, startup_kwargs=kwargs)
         except asyncio.CancelledError as exc:
             constructor_elapsed_ms = _uc_startup_elapsed_ms(observation_started)
             attempt_records.append(
@@ -2840,14 +2851,12 @@ def _start_uc_driver_with_startup_retry(
 
 
 def _uc_startup_kwargs(*, options: Any, profile_path: Path, version_main: int | None) -> dict[str, Any]:
-    kwargs: dict[str, Any] = {
-        "options": options,
-        "user_data_dir": str(profile_path),
-        "use_subprocess": True,
-    }
-    if version_main is not None:
-        kwargs["version_main"] = version_main
-    return kwargs
+    identity = browser_profile_identity_for_user_data_dir(profile_path)
+    return UcProfileSessionFactory(uc).startup_kwargs(
+        identity,
+        options=options,
+        version_main=version_main,
+    )
 
 
 def _uc_version_main_for_startup() -> tuple[int | None, str, str | None]:
@@ -3335,9 +3344,14 @@ def _cleanup_1688_browser_lifecycle(
     *,
     cleanup_context: str,
     visible_debug: bool,
+    profile_directory: str | None = None,
 ) -> BrowserStartupCleanupResult:
-    profile_path = Path(profile_dir).expanduser()
-    profile_directory = getenv("SUPPLIER_1688_PROFILE_DIRECTORY", "").strip()
+    identity = browser_profile_identity_for_user_data_dir(
+        profile_dir,
+        profile_directory=profile_directory,
+    )
+    profile_path = identity.user_data_dir
+    profile_directory = identity.profile_directory
     logger.info(
         "browser_cleanup_started context=%s profile_dir=%s driver_exists=%s",
         cleanup_context,
@@ -3348,7 +3362,7 @@ def _cleanup_1688_browser_lifecycle(
     if driver is not None:
         _unregister_manual_auth_driver(driver)
         try:
-            driver.quit()
+            UcProfileSessionFactory.graceful_quit(driver)
         except Exception:
             logger.warning("browser_cleanup_driver_quit_failed context=%s", cleanup_context, exc_info=True)
             _visible_1688_log("browser_cleanup_driver_quit_failed", enabled=visible_debug)
@@ -15315,10 +15329,7 @@ def _send_message(driver: Any, chat_input: Any, *, send_button: Any | None = Non
 
 
 def _browser_profile_dir(telegram_user_id: int) -> Path:
-    exact_user_data_dir = _configured_user_data_dir()
-    if exact_user_data_dir is not None:
-        return exact_user_data_dir
-    return _browser_profile_root() / f"client_{telegram_user_id}"
+    return resolve_browser_profile_identity(telegram_user_id).user_data_dir
 
 
 def _browser_profile_root() -> Path:

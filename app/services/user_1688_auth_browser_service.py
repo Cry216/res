@@ -17,6 +17,7 @@ from app.browser.browser_session import (
     browser_error_kind,
     open_persistent_1688_context_for_profile,
 )
+from app.browser.profile_identity import resolve_browser_profile_identity
 from app.db.models import User1688AuthSessionStatus
 from app.db.repositories import get_latest_user_1688_auth_session, resolve_user_1688_profile_dir
 from app.services.browser_profile_lock import acquire_1688_browser_profile_lock
@@ -3056,6 +3057,42 @@ class User1688AuthBrowserBroker:
                 outcome="not_connected",
                 cold_status=detection.status,
                 reason=runtime.login_detection_reason,
+            )
+            return
+
+        production_identity = resolve_browser_profile_identity(runtime.telegram_user_id)
+        if production_identity.commercial:
+            identity_matches = (
+                runtime.profile_dir.expanduser().resolve(strict=False)
+                == production_identity.user_data_dir
+            )
+            pending_reason = (
+                "production_uc_verification_required"
+                if identity_matches
+                else "production_profile_identity_mismatch"
+            )
+            await self._set_runtime(
+                runtime,
+                status="workspace_verification_pending",
+                error=None,
+                current_url=detection.current_url,
+                qr_expired=inspection.qr_expired,
+                qr_scanned=runtime.qr_scanned_seen or detection.qr_scanned,
+                phone_confirmation_pending=False,
+                login_detection_reason=pending_reason,
+                pages_count=inspection.pages_count,
+                qr_state_text=detection.qr_state_text,
+                cold_verification_requested=False,
+                security_challenge_detected=False,
+                email_challenge_detected=False,
+                masked_email=None,
+            )
+            _log_auth_event(
+                "cold_verification_result",
+                runtime=runtime,
+                outcome="production_verification_pending",
+                cold_status=detection.status,
+                reason=pending_reason,
             )
             return
 

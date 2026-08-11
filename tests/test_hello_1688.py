@@ -3876,6 +3876,7 @@ def test_sync_run_hello_1688_retries_startup_once_and_continues(
         "--disable-gpu",
         "--no-first-run",
         "--no-default-browser-check",
+        "--profile-directory=Default",
     ]
     assert "[VISIBLE_1688] uc_startup_retrying=true" in output
     assert "[VISIBLE_1688] cleanup_attempted=true" in output
@@ -4433,6 +4434,7 @@ def test_sync_read_1688_chat_messages_stale_lock_is_cleaned_and_startup_retried(
 
 def test_browser_profile_dir_uses_existing_user_data_dir(monkeypatch, tmp_path: Path) -> None:
     user_data_dir = tmp_path / "Chrome User Data"
+    monkeypatch.setenv("SUPPLIER_1688_PROFILE_ROOT", str(tmp_path / "development_profiles"))
     monkeypatch.setenv("SUPPLIER_1688_USER_DATA_DIR", str(user_data_dir))
 
     assert hello_module._browser_profile_dir(77) == user_data_dir

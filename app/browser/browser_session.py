@@ -10,6 +10,10 @@ from os import getenv
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Literal
 
+from app.browser.profile_identity import (
+    browser_profile_identity_for_user_data_dir,
+    resolve_browser_profile_identity,
+)
 from app.core.config import ROOT_DIR
 
 if TYPE_CHECKING:
@@ -38,14 +42,11 @@ AuthWindowStatus = Literal["timeout", "closed", "error"]
 
 
 def browser_profile_dir(telegram_user_id: int) -> Path:
-    exact_user_data_dir = _configured_user_data_dir()
-    if exact_user_data_dir is not None:
-        return exact_user_data_dir
-    return managed_browser_profile_dir(telegram_user_id)
+    return resolve_browser_profile_identity(telegram_user_id).user_data_dir
 
 
 def managed_browser_profile_dir(telegram_user_id: int) -> Path:
-    return browser_profile_root() / f"client_{telegram_user_id}"
+    return resolve_browser_profile_identity(telegram_user_id, managed_only=True).user_data_dir
 
 
 def browser_profile_root() -> Path:
@@ -397,9 +398,8 @@ def _same_path(left: Path, right: Path) -> bool:
 
 def _launch_options(profile_dir: Path) -> dict[str, Any]:
     args = list(CHROMIUM_BROWSER_ARGS)
-    profile_directory = getenv("SUPPLIER_1688_PROFILE_DIRECTORY", "").strip()
-    if profile_directory:
-        args.append(f"--profile-directory={profile_directory}")
+    identity = browser_profile_identity_for_user_data_dir(profile_dir)
+    args.append(f"--profile-directory={identity.profile_directory}")
 
     options: dict[str, Any] = {
         "user_data_dir": str(profile_dir),

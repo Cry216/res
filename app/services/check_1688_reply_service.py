@@ -40,6 +40,7 @@ from app.services.negotiation_deal_brief_service import (
     risk_notes_for_reply_quality,
 )
 from app.services.negotiation_reply_analyzer import NegotiationReplyAnalysis, NegotiationReplyAnalyzer
+from app.services.browser_profile_lock import acquire_1688_browser_profile_lock
 from app.services.security.sanitizer import sanitize_error, sanitize_text
 from app.services.supplier_chat.translation_service import TranslationService
 
@@ -215,16 +216,37 @@ class UcReadOnly1688Browser:
                 error="supplier_chat_url_missing",
             )
         product_url = _raw_text(kwargs.get("product_url"))
-        return await read_1688_chat_messages_with_uc(
-            chat_url=chat_url,
-            user_id=int(kwargs.get("telegram_user_id") or 0),
-            requested_offer_id=_offer_id_from_url(chat_url) or _offer_id_from_url(product_url),
-            last_sent_message_zh=kwargs.get("last_sent_message_zh"),
-            limit=int(kwargs.get("limit") or 80),
-            visible_debug=kwargs.get("visible_browser"),
-            close_after_read=bool(kwargs.get("close_browser_after_check", False)),
-            diagnostic_task_id=int(kwargs.get("diagnostic_task_id") or 0) or None,
+        telegram_user_id = int(kwargs.get("telegram_user_id") or 0)
+        lease = await acquire_1688_browser_profile_lock(
+            telegram_user_id=telegram_user_id,
+            wait_seconds=0,
         )
+        if not lease.acquired:
+            return BrowserChatReadResult(
+                success=False,
+                messages=[],
+                latest_supplier_messages=[],
+                browser_started=False,
+                chat_opened=False,
+                supplier_chat_url=chat_url,
+                error="browser_profile_busy",
+                manual_required=True,
+                user_data_dir=lease.profile_key,
+                browser_profile_busy=True,
+            )
+        try:
+            return await read_1688_chat_messages_with_uc(
+                chat_url=chat_url,
+                user_id=telegram_user_id,
+                requested_offer_id=_offer_id_from_url(chat_url) or _offer_id_from_url(product_url),
+                last_sent_message_zh=kwargs.get("last_sent_message_zh"),
+                limit=int(kwargs.get("limit") or 80),
+                visible_debug=kwargs.get("visible_browser"),
+                close_after_read=bool(kwargs.get("close_browser_after_check", False)),
+                diagnostic_task_id=int(kwargs.get("diagnostic_task_id") or 0) or None,
+            )
+        finally:
+            lease.release()
 
     async def close_browser(self, *, telegram_user_id: int) -> bool:
         return True

@@ -30,6 +30,7 @@ class User1688AuthStatus(str, Enum):
     AUTH_LINK_PENDING = "auth_link_pending"
     WAITING_FOR_LOGIN = "waiting_for_login"
     CONNECTED = "connected"
+    REAUTH_REQUIRED = "reauth_required"
     EXPIRED = "expired"
     FAILED = "failed"
     DISCONNECTED = "disconnected"
