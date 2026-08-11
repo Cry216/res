@@ -201,6 +201,19 @@ def test_probe_uses_the_production_challenge_classifier_without_legacy_text_matc
     assert "rootText" not in source
 
 
+def test_visible_product_login_markers_are_structural_login_required_evidence() -> None:
+    class Driver:
+        current_url = "https://detail.1688.com/offer/994710929378.html"
+
+        def execute_script(self, _script: str, specs, _include_evidence: bool):
+            selectors = dict(specs)["login_required"]
+            assert ".unlogin-lead" in selectors
+            assert "button.login-button" in selectors
+            return {"categories": ["login_required"], "evidence": []}
+
+    assert hello._visible_1688_challenge_categories(Driver()) == ["login_required"]
+
+
 def test_console_network_sanitization_drops_message_bodies_headers_and_queries() -> None:
     browser_entry = {
         "level": "SEVERE",
@@ -357,6 +370,107 @@ def test_service_passes_only_url_user_task_and_numeric_offer_to_probe() -> None:
 
     assert outcome.final_result == "popup_click_no_effect"
     assert calls == [{"product_url": "https://detail.1688.com/offer/994710929378.html", "user_id": 7, "task_id": 9, "requested_offer_id": "994710929378"}]
+
+
+def test_service_preserves_only_sanitized_same_offer_global_navigation_provenance() -> None:
+    calls: list[dict] = []
+    canonical = "https://detail.1688.com/offer/994710929378.html"
+    global_url = f"{canonical}?offerId=994710929378&spm=1688global.home/2025.recommendpart.3"
+
+    async def loader(**_kwargs):
+        return SimpleNamespace(
+            telegram_user_id=7,
+            product_url=canonical,
+            pending_suggested_reply_json={
+                "source_provenance": {
+                    "raw_source_url": global_url,
+                    "global_origin": True,
+                    "source_context": "1688global.home",
+                }
+            },
+        )
+
+    async def runner(**kwargs):
+        calls.append(kwargs)
+        return probe.ChatOpenProbeResult(
+            final_result="challenge_detected",
+            task_id=kwargs["task_id"],
+            offer_id=kwargs["requested_offer_id"],
+            no_send_flags=probe.NoSendGuard().snapshot(),
+        )
+
+    outcome = _run(ChatOpenDiagnosticService(task_loader=loader, probe_runner=runner).diagnose(task_id=9, telegram_user_id=7))
+
+    assert outcome.final_result == "challenge_detected"
+    assert calls[0]["product_url"] == canonical
+    assert calls[0]["navigation_url"] == global_url
+
+
+@pytest.mark.parametrize(
+    "raw_source_url",
+    [
+        "https://detail.1688.com/offer/111.html?offerId=111&spm=1688global.home/2025.recommendpart.3",
+        "https://detail.1688.com/offer/994710929378.html?offerId=994710929378&spm=1688global.home/2025.recommendpart.3&token=secret",
+        "https://detail.1688.com/offer/994710929378.html?spm=1688global.homeevil/2025",
+    ],
+)
+def test_service_rejects_mismatched_or_unsanitized_navigation_provenance(raw_source_url: str) -> None:
+    calls: list[dict] = []
+    canonical = "https://detail.1688.com/offer/994710929378.html"
+
+    async def loader(**_kwargs):
+        return SimpleNamespace(
+            telegram_user_id=7,
+            product_url=canonical,
+            pending_suggested_reply_json={
+                "source_provenance": {
+                    "raw_source_url": raw_source_url,
+                    "global_origin": True,
+                    "source_context": "1688global.home",
+                }
+            },
+        )
+
+    async def runner(**kwargs):
+        calls.append(kwargs)
+        return probe.ChatOpenProbeResult(
+            final_result="diagnostic_inconclusive",
+            task_id=kwargs["task_id"],
+            offer_id=kwargs["requested_offer_id"],
+            no_send_flags=probe.NoSendGuard().snapshot(),
+        )
+
+    outcome = _run(
+        ChatOpenDiagnosticService(task_loader=loader, probe_runner=runner).diagnose(
+            task_id=9,
+            telegram_user_id=7,
+        )
+    )
+
+    assert outcome.error == "invalid_navigation_provenance"
+    assert outcome.browser_started is False
+    assert calls == []
+
+
+def test_probe_rejects_invalid_navigation_provenance_before_profile_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def acquire(**_kwargs):
+        raise AssertionError("profile lock must not be acquired")
+
+    monkeypatch.setattr(probe, "acquire_1688_browser_profile_lock", acquire)
+    result = _run(
+        probe.diagnose_1688_chat_open_with_uc(
+            product_url="https://detail.1688.com/offer/994710929378.html",
+            navigation_url="https://detail.1688.com/offer/994710929378.html?token=secret",
+            user_id=7,
+            task_id=9,
+            requested_offer_id="994710929378",
+        )
+    )
+
+    assert result.error_category == "invalid_navigation_provenance"
+    assert result.browser_started is False
 
 
 def test_sync_probe_snapshot_failure_never_uses_legacy_click_and_closes_browser(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

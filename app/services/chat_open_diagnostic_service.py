@@ -11,6 +11,7 @@ from app.browser.chat_open_probe import (
     diagnose_1688_chat_open_with_uc,
 )
 from app.db.repositories import get_negotiation_task
+from app.services.supplier_message_planner import validated_1688_global_navigation_url
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,11 +59,28 @@ class ChatOpenDiagnosticService:
                 error="invalid_product_target",
             )
 
+        probe_kwargs: dict[str, Any] = {
+            "product_url": product_url,
+            "user_id": int(telegram_user_id),
+            "task_id": int(task_id),
+            "requested_offer_id": offer_id,
+        }
+        navigation_url, invalid_navigation_provenance = _task_global_navigation_url(
+            task,
+            canonical_url=product_url,
+        )
+        if invalid_navigation_provenance:
+            return ChatOpenDiagnosticOutcome(
+                task_id=int(task_id),
+                final_result="diagnostic_failed",
+                offer_id=offer_id,
+                error="invalid_navigation_provenance",
+            )
+        if navigation_url is not None:
+            probe_kwargs["navigation_url"] = navigation_url
+
         result = await self._probe_runner(
-            product_url=product_url,
-            user_id=int(telegram_user_id),
-            task_id=int(task_id),
-            requested_offer_id=offer_id,
+            **probe_kwargs,
         )
         return ChatOpenDiagnosticOutcome(
             task_id=int(task_id),
@@ -74,6 +92,30 @@ class ChatOpenDiagnosticService:
             browser_closed=result.browser_closed,
             no_send_flags=dict(result.no_send_flags),
         )
+
+
+def _task_global_navigation_url(
+    task: Any,
+    *,
+    canonical_url: str,
+) -> tuple[str | None, bool]:
+    pending = getattr(task, "pending_suggested_reply_json", None)
+    if not isinstance(pending, dict):
+        return None, False
+    provenance = pending.get("source_provenance")
+    if not isinstance(provenance, dict):
+        return None, False
+    global_origin = provenance.get("global_origin") is True
+    global_context = provenance.get("source_context") == "1688global.home"
+    if not global_origin and not global_context:
+        return None, False
+    if not global_origin or not global_context:
+        return None, True
+    navigation_url = validated_1688_global_navigation_url(
+        str(provenance.get("raw_source_url") or ""),
+        canonical_url=canonical_url,
+    )
+    return navigation_url, navigation_url is None
 
 
 chat_open_diagnostic_service = ChatOpenDiagnosticService()

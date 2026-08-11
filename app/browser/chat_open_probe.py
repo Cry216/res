@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 from app.browser import hello_1688 as browser
 from app.core.config import ROOT_DIR
 from app.services.browser_profile_lock import acquire_1688_browser_profile_lock
+from app.services.supplier_message_planner import validated_1688_global_navigation_url
 
 
 logger = logging.getLogger(__name__)
@@ -99,6 +100,7 @@ async def diagnose_1688_chat_open_with_uc(
     user_id: int,
     task_id: int,
     requested_offer_id: str,
+    navigation_url: str | None = None,
     timeline_seconds: float = PROBE_TIMELINE_SECONDS,
 ) -> ChatOpenProbeResult:
     """Run a bounded, no-send browser probe with an exclusive profile lease."""
@@ -109,6 +111,17 @@ async def diagnose_1688_chat_open_with_uc(
             task_id=task_id,
             offer_id=str(requested_offer_id),
             error_category="invalid_product_target",
+            no_send_flags=NoSendGuard().snapshot(),
+        )
+    if navigation_url is not None and validated_1688_global_navigation_url(
+        navigation_url,
+        canonical_url=product_url,
+    ) is None:
+        return ChatOpenProbeResult(
+            final_result="diagnostic_failed",
+            task_id=task_id,
+            offer_id=str(requested_offer_id),
+            error_category="invalid_navigation_provenance",
             no_send_flags=NoSendGuard().snapshot(),
         )
 
@@ -130,6 +143,7 @@ async def diagnose_1688_chat_open_with_uc(
             task_id,
             str(requested_offer_id),
             timeline_seconds,
+            navigation_url,
         )
     finally:
         lease.release()
@@ -141,11 +155,30 @@ def _sync_diagnose_1688_chat_open_with_uc(
     task_id: int,
     requested_offer_id: str,
     timeline_seconds: float = PROBE_TIMELINE_SECONDS,
+    navigation_url: str | None = None,
 ) -> ChatOpenProbeResult:
     """Synchronous implementation. It has no message parameter by design."""
 
     guard = NoSendGuard()
     guard.assert_intact()
+    product_navigation_url = product_url
+    if navigation_url is not None:
+        validated_navigation_url = validated_1688_global_navigation_url(
+            navigation_url,
+            canonical_url=product_url,
+        )
+        if validated_navigation_url is None:
+            return _probe_result(
+                "diagnostic_failed",
+                task_id,
+                requested_offer_id,
+                "",
+                "invalid_navigation_provenance",
+                False,
+                False,
+                guard,
+            )
+        product_navigation_url = validated_navigation_url
     artifact_dir, diagnostic_id = _create_artifact_dir(task_id)
     manifest: dict[str, Any] = {
         "schema_version": 1,
@@ -154,6 +187,7 @@ def _sync_diagnose_1688_chat_open_with_uc(
         "offer_id": str(requested_offer_id),
         "diagnostic_mode": True,
         "product_target": _safe_url_category(product_url),
+        "global_origin_navigation_preserved": product_navigation_url != product_url,
         "no_send_before_browser_launch": guard.snapshot(),
         "no_send_finally": {},
         "timeline": [],
@@ -212,7 +246,7 @@ def _sync_diagnose_1688_chat_open_with_uc(
         )
         product_open = browser._open_product_nonblocking(
             proxy,
-            product_url,
+            product_navigation_url,
             requested_offer_id=requested_offer_id,
             reusable_product_tab_handle=tab_cleanup.product_tab_handle,
             visible_debug=False,

@@ -9,7 +9,10 @@ import pytest
 
 from app.browser import chat_open_probe as probe
 from app.browser import hello_1688 as browser
-from app.services.supplier_message_planner import normalize_product_identity
+from app.services.supplier_message_planner import (
+    normalize_product_identity,
+    validated_1688_global_navigation_url,
+)
 from app.services import negotiation_1688_first_message_service as first_message_module
 
 
@@ -525,17 +528,29 @@ def test_no_send_probe_reaches_strict_chat_through_shared_helper_without_compose
 
     driver = Driver()
     resolver_calls: list[dict] = []
+    opened_urls: list[str] = []
     monkeypatch.setattr(probe, "ROOT_DIR", tmp_path)
     monkeypatch.setattr(browser, "_ensure_selenium_available", lambda: None)
     monkeypatch.setattr(browser, "_start_uc_driver_with_startup_retry", lambda *_args, **_kwargs: SimpleNamespace(driver=driver, failure=None))
     monkeypatch.setattr(browser, "_set_driver_implicit_wait", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(browser, "_set_driver_page_load_timeout", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(browser, "_prepare_1688_task_tabs", lambda *_args, **_kwargs: SimpleNamespace(product_tab_handle="main", existing_chat_tab_handles=()))
-    monkeypatch.setattr(
-        browser,
-        "_open_product_nonblocking",
-        lambda *_args, **_kwargs: browser.ProductOpenResult(False, driver.current_url, "main", ("main",), True, "complete", True, True, True, 1),
-    )
+    def open_product(*args, **_kwargs):
+        opened_urls.append(args[1])
+        return browser.ProductOpenResult(
+            False,
+            driver.current_url,
+            "main",
+            ("main",),
+            True,
+            "complete",
+            True,
+            True,
+            True,
+            1,
+        )
+
+    monkeypatch.setattr(browser, "_open_product_nonblocking", open_product)
     monkeypatch.setattr(browser, "click_supplier_help_button_fast", lambda *_args, **_kwargs: browser.HelpButtonClickResult(True, True, 1, method="seller_card"))
     monkeypatch.setattr(probe, "_classify_challenges", lambda _driver, **_kwargs: [])
     monkeypatch.setattr(
@@ -559,16 +574,20 @@ def test_no_send_probe_reaches_strict_chat_through_shared_helper_without_compose
     monkeypatch.setattr(browser, "resolve_1688_post_help_target", resolve)
     monkeypatch.setattr(browser, "_find_visible_1688_chat_input", lambda *_args, **_kwargs: pytest.fail("composer lookup must be unreachable"))
     monkeypatch.setattr(browser, "send_message_in_open_1688_chat", lambda *_args, **_kwargs: pytest.fail("send must be unreachable"))
+    canonical_url = "https://detail.1688.com/offer/810358821403.html"
+    global_url = f"{canonical_url}?offerId=810358821403&spm=1688global.home/2025.recommendpart.3"
     result = probe._sync_diagnose_1688_chat_open_with_uc(
-        "https://detail.1688.com/offer/810358821403.html",
+        canonical_url,
         str(tmp_path / "profile"),
         8,
         "810358821403",
         timeline_seconds=0,
+        navigation_url=global_url,
     )
     assert result.final_result == "chat_target_verified"
     assert result.no_send_flags == probe.NoSendGuard().snapshot()
     assert len(resolver_calls) == 1
+    assert opened_urls == [global_url]
 
 
 def _run_no_send_probe_with_settings_outcome(
@@ -882,6 +901,26 @@ def test_global_provenance_is_sanitized_and_never_changes_canonical_identity() -
     assert spoofed is not None
     assert spoofed.source_provenance["global_origin"] is False
     assert "spm=" not in spoofed.source_provenance["raw_source_url"]
+
+
+def test_global_navigation_validator_keeps_canonical_identity_fail_closed() -> None:
+    canonical = "https://detail.1688.com/offer/810358821403.html"
+    global_url = f"{canonical}?offerId=810358821403&spm=1688global.home/2025.recommendpart.3"
+
+    assert validated_1688_global_navigation_url(global_url, canonical_url=canonical) == global_url
+    rejected = (
+        global_url.replace("https://", "http://"),
+        global_url.replace("detail.1688.com", "detail.1688.com.evil.test"),
+        global_url.replace("offerId=810358821403", "offerId=999"),
+        f"{global_url}&token=secret",
+        f"{global_url}&session=secret",
+        f"{global_url}&unknown=value",
+        f"{global_url}#login",
+    )
+    assert all(
+        validated_1688_global_navigation_url(candidate, canonical_url=canonical) is None
+        for candidate in rejected
+    )
 
 
 def test_first_message_persists_provenance_beside_canonical_approved_target(

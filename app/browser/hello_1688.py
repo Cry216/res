@@ -93,7 +93,15 @@ _VISIBLE_1688_CHALLENGE_LOCATORS = (
     ("identity_verification", ((By.CSS_SELECTOR, "[class*='identity-verify']"),)),
     ("account_restriction", ((By.CSS_SELECTOR, "[class*='account-restriction']"),)),
     ("anti_bot_risk_control", ((By.CSS_SELECTOR, "[class*='risk-control']"), (By.CSS_SELECTOR, "[class*='security-verify']"))),
-    ("login_required", ((By.CSS_SELECTOR, "form[action*='login']"), (By.CSS_SELECTOR, "#fm-login-id"))),
+    (
+        "login_required",
+        (
+            (By.CSS_SELECTOR, "form[action*='login']"),
+            (By.CSS_SELECTOR, "#fm-login-id"),
+            (By.CSS_SELECTOR, ".unlogin-lead"),
+            (By.CSS_SELECTOR, "button.login-button"),
+        ),
+    ),
 )
 _VISIBLE_1688_CHALLENGE_PRIORITY = (
     "captcha", "slider", "phone_sms_confirmation", "identity_verification",
@@ -160,7 +168,7 @@ const hasContext = (category, el) => {
   const container = contextContainer(el);
   if (category === 'login_required') {
     return hasVisibleDescendant(container,
-      "input[type='password'],input[type='text'],input[type='tel'],input[type='email'],input[name*='login'],input[name*='phone'],button[type='submit'],input[type='submit'],[role='button'][data-testid*='login']");
+      "input[type='password'],input[type='text'],input[type='tel'],input[type='email'],input[name*='login'],input[name*='phone'],button[type='submit'],input[type='submit'],[role='button'][data-testid*='login'],.unlogin-lead,button.login-button");
   }
   if (category === 'qr_login') {
     return hasVisibleDescendant(container,

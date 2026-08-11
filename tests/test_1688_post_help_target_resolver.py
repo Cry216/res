@@ -213,6 +213,26 @@ def test_real_challenge_categories_fail_closed(monkeypatch: pytest.MonkeyPatch, 
     assert result.failure_category == category
 
 
+@pytest.mark.parametrize(
+    ("category", "status"),
+    [("login_required", "login_required"), ("qr_login", "manual_action_required")],
+)
+def test_same_handle_login_challenge_never_falls_through_to_unresolved(
+    monkeypatch: pytest.MonkeyPatch,
+    category: str,
+    status: str,
+) -> None:
+    driver = _Driver({"product": PRODUCT_URL}, ["product"])
+    _install_environment(monkeypatch, driver, challenges={"product": category})
+
+    result = _resolve(driver, baseline={"product"})
+
+    assert result.success is False
+    assert result.status == status
+    assert result.failure_category == category
+    assert result.failure_category != "post_help_target_unresolved"
+
+
 def test_unrelated_and_valid_new_handles_select_only_valid(monkeypatch: pytest.MonkeyPatch) -> None:
     driver = _Driver(
         {"product": PRODUCT_URL, "noise": "https://example.test/", "valid": STRICT_CHAT_URL},

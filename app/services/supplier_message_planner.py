@@ -238,6 +238,37 @@ def _sanitized_1688_source_provenance(raw_url: str, *, offer_id: str | None) -> 
     }
 
 
+def validated_1688_global_navigation_url(
+    raw_url: str,
+    *,
+    canonical_url: str,
+) -> str | None:
+    """Return only an exactly re-sanitized global-origin navigation URL.
+
+    The canonical URL remains the task/send identity.  This helper permits the
+    stored discovery URL only when it resolves to that same identity and its
+    query contains nothing beyond the existing global-origin allowlist.
+    """
+
+    candidate = str(raw_url or "").strip()
+    canonical_identity = normalize_product_identity(canonical_url)
+    candidate_identity = normalize_product_identity(candidate)
+    if canonical_identity is None or candidate_identity is None:
+        return None
+    if canonical_identity.normalized_url != str(canonical_url or "").strip():
+        return None
+    if candidate_identity.normalized_url != canonical_identity.normalized_url:
+        return None
+    provenance = candidate_identity.source_provenance
+    if not provenance or provenance.get("global_origin") is not True:
+        return None
+    if provenance.get("source_context") != "1688global.home":
+        return None
+    if provenance.get("raw_source_url") != candidate:
+        return None
+    return candidate
+
+
 def extract_1688_offer_id(raw_url: str | None) -> str | None:
     if not raw_url:
         return None
