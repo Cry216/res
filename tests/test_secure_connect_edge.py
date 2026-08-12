@@ -27,6 +27,13 @@ def _nginx_server_block(config: str, listen_directive: str) -> str:
     return config[start:] if end == -1 else config[start:end]
 
 
+def _nginx_location_block(config: str, location_directive: str) -> str:
+    marker = f"    {location_directive} {{\n"
+    start = config.index(marker)
+    end = config.find("\n    location", start + len(marker))
+    return config[start:] if end == -1 else config[start:end]
+
+
 class _FakeWebSocket:
     def __init__(self, *, origin: str | None) -> None:
         self.headers = {} if origin is None else {"origin": origin}
@@ -82,8 +89,17 @@ def test_novnc_authorization_rejects_wrong_runtime_session_id(
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(
+    "original_uri",
+    [
+        "/auth/1688/token_501/desktop/vnc.html?autoconnect=1",
+        "/auth/1688/token_501/desktop/app/styles/base.css?cache=0",
+        "/auth/1688/token_501/novnc-websocket",
+    ],
+)
 def test_internal_novnc_authorization_strictly_extracts_protected_uri(
     monkeypatch: pytest.MonkeyPatch,
+    original_uri: str,
 ) -> None:
     seen_tokens: list[str] = []
 
@@ -103,12 +119,7 @@ def test_internal_novnc_authorization_strictly_extracts_protected_uri(
                 "raw_path": b"/_internal/authorize-1688-novnc",
                 "query_string": b"",
                 "client": ("127.0.0.1", 41000),
-                "headers": [
-                    (
-                        b"x-original-uri",
-                        b"/auth/1688/token_501/desktop/app/styles/base.css?cache=0",
-                    )
-                ],
+                "headers": [(b"x-original-uri", original_uri.encode("ascii"))],
             }
         )
         response = await auth_route.authorize_internal_1688_novnc_session(request)
@@ -340,6 +351,21 @@ def test_repository_nginx_contract_is_fixed_fail_closed_and_token_private() -> N
     assert "location ^~ /.well-known/acme-challenge/" in bootstrap
     assert "access_log off;" in bootstrap
     assert "return 503;" in bootstrap
+
+
+def test_internal_nginx_auth_subrequest_preserves_loopback_peer_for_uvicorn() -> None:
+    final_config = (ROOT / "deploy/nginx/techno1688.conf").read_text(encoding="utf-8")
+    internal_authorizer = _nginx_location_block(
+        final_config,
+        "location = /_internal/authorize-1688-novnc",
+    )
+
+    assert 'proxy_set_header X-Forwarded-For "";' in internal_authorizer
+    assert "proxy_set_header X-Forwarded-For $remote_addr;" not in internal_authorizer
+    assert "proxy_set_header X-Original-URI $request_uri;" in internal_authorizer
+    assert "proxy_pass http://techno1688_api/_internal/authorize-1688-novnc;" in (
+        internal_authorizer
+    )
 
 
 def test_repository_nginx_118_tls_routing_requires_canonical_sni_and_host() -> None:
