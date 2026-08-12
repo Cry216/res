@@ -294,7 +294,7 @@ def test_novnc_authorization_requires_active_uc_display_ownership(
         seen_tokens.append(raw_token)
         return SimpleNamespace(id=501)
 
-    monkeypatch.setattr(auth_route, "_require_accessible_auth_session", accessible)
+    monkeypatch.setattr(auth_route, "get_accessible_auth_session_by_token", accessible)
 
     async def scenario() -> None:
         async def authorized(_session):

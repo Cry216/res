@@ -2,7 +2,8 @@
 
 Commercial `/connect_1688` uses the production UC/Chrome profile. The API process
 must inherit `DISPLAY=:99` (or set `SUPPLIER_1688_INTERACTIVE_DISPLAY` to the same
-X display) and must have write access to the display-lease directory.
+X display), must have write access to the display-lease directory, and must bind
+only to `127.0.0.1:8000` behind the trusted Nginx edge.
 
 ## Ownership
 
@@ -48,7 +49,7 @@ The noVNC client connects through the API route
 websockify target `ws://127.0.0.1:6080/websockify`. The browser owner revokes
 this authorization and drains all registered WebSocket viewers before closing
 Chrome and before releasing `:99`, preventing a prior user from seeing the next
-display owner. `websockets==15.0.1` is an explicit Uvicorn runtime dependency;
+display owner. `websockets==16.0` is the reviewed Uvicorn runtime dependency;
 `aiohttp` provides the fixed loopback upstream client.
 
 The HTTPS reverse proxy must implement this exact route contract:
@@ -76,6 +77,8 @@ the iframe cannot load and manual Connect is not deployment-ready.
 
 The expected VPS services are `techno1688-x11vnc.service` and
 `techno1688-novnc.service`, with ports 5900 and 6080 bound to loopback only.
+The reproducible Nginx/TLS configuration and gated deployment/rollback process
+are documented in `docs/SECURE_CONNECT_EDGE.md`.
 
 ## Authentication boundary
 

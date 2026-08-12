@@ -50,7 +50,7 @@ typing-inspection==0.4.2
 typing_extensions==4.15.0
 undetected-chromedriver==3.5.5
 uvicorn==0.46.0
-websockets==15.0.1
+websockets==16.0
 yarl==1.23.0
 taskiq==0.12.4
 taskiq-redis==1.2.2

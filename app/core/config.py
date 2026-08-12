@@ -22,7 +22,8 @@ TOKEN_PLACEHOLDERS = {
 }
 
 PUBLIC_1688_AUTH_CONFIG_ERROR = (
-    "1688 auth link is not configured. Set PUBLIC_1688_AUTH_BASE_URL to your VPS domain or public IP auth endpoint."
+    "1688 auth link is not configured. Set PUBLIC_1688_AUTH_BASE_URL to the trusted "
+    "HTTPS domain ending in /auth/1688."
 )
 
 
@@ -232,7 +233,16 @@ def get_supplier_1688_profile_root() -> Path:
 def _is_reachable_public_1688_auth_base_url(value: str) -> bool:
     parsed = urlparse(str(value or "").strip())
     host = (parsed.hostname or "").strip().lower()
-    if parsed.scheme.lower() not in {"http", "https"} or not host:
+    if parsed.scheme.lower() != "https" or not host:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.query or parsed.fragment or parsed.path.rstrip("/") != "/auth/1688":
+        return False
+    try:
+        if parsed.port not in {None, 443}:
+            return False
+    except ValueError:
         return False
     if host == "your-commercial-domain.example" or host.endswith(
         (".example", ".localhost", ".local", ".test", ".invalid")

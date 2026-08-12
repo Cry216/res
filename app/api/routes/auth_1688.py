@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import re
 from html import escape
@@ -11,6 +12,7 @@ from fastapi import APIRouter, HTTPException, Request, WebSocket
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from starlette.websockets import WebSocketDisconnect
 
+from app.core.config import require_public_1688_auth_base_url
 from app.services.interactive_connect_access import interactive_connect_access_registry
 from app.services.user_1688_auth_browser_service import (
     AuthBrowserEmailOtpError,
@@ -52,6 +54,10 @@ _EMAIL_OTP_ACTION_HEADER_VALUE = "email-otp"
 _FRESH_QR_ACTION_HEADER_VALUE = "fresh-qr"
 _EMAIL_OTP_PATTERN = re.compile(r"[0-9]{6}")
 _NOVNC_UPSTREAM_WEBSOCKET = "ws://127.0.0.1:6080/websockify"
+_PROTECTED_NOVNC_ORIGINAL_PATH = re.compile(
+    r"^/auth/1688/(?P<raw_token>[A-Za-z0-9_-]{1,128})/"
+    r"(?:novnc-websocket|desktop/(?P<asset>[A-Za-z0-9._~/-]+))$"
+)
 
 AUTH_1688_SUCCESS_TITLE = "Подключение 1688"
 AUTH_1688_SUCCESS_LINES = (
@@ -109,22 +115,22 @@ async def get_1688_auth_status(raw_token: str) -> JSONResponse:
 async def authorize_1688_novnc_session(raw_token: str) -> Response:
     """Authorization subrequest for the externally managed noVNC proxy."""
 
-    session = await _require_accessible_auth_session(raw_token)
-    status = await _get_runtime_state(session)
-    authorized = bool(
-        str(getattr(status, "connect_engine", "")) == "uc"
-        and getattr(status, "runtime_active", False)
-        and getattr(status, "interactive_access_authorized", False)
+    await _require_authorized_novnc_runtime(raw_token)
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/_internal/authorize-1688-novnc", include_in_schema=False)
+async def authorize_internal_1688_novnc_session(request: Request) -> Response:
+    """Authorize only a protected URI supplied by the loopback Nginx edge."""
+
+    if not _request_client_is_loopback(request):
+        raise _novnc_authorization_error()
+    raw_token = _protected_novnc_token_from_original_uri(
+        request.headers.get("x-original-uri", "")
     )
-    if not authorized:
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "code": "interactive_browser_not_authorized",
-                "message": "This Connect session does not own the interactive browser.",
-            },
-            headers={"Cache-Control": "no-store"},
-        )
+    if raw_token is None:
+        raise _novnc_authorization_error()
+    await _require_authorized_novnc_runtime(raw_token)
     return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 
@@ -133,16 +139,13 @@ async def proxy_1688_novnc_websocket(
     websocket: WebSocket,
     raw_token: str,
 ) -> None:
-    session = await get_accessible_auth_session_by_token(raw_token)
-    if session is None:
+    if not _websocket_origin_is_allowed(websocket):
         await websocket.close(code=1008)
         return
-    status = await _get_runtime_state(session)
-    if not (
-        str(getattr(status, "connect_engine", "")) == "uc"
-        and getattr(status, "runtime_active", False)
-        and getattr(status, "interactive_access_authorized", False)
-    ):
+
+    try:
+        session, _status = await _require_authorized_novnc_runtime(raw_token)
+    except HTTPException:
         await websocket.close(code=1008)
         return
     access_lease = await interactive_connect_access_registry.register_connection(
@@ -185,6 +188,109 @@ async def proxy_1688_novnc_websocket(
                 pass
     finally:
         await access_lease.release()
+
+
+async def _require_authorized_novnc_runtime(raw_token: str):
+    """Return the exact active UC runtime owned by this capability session."""
+
+    session = await get_accessible_auth_session_by_token(raw_token)
+    if session is None:
+        raise _novnc_authorization_error()
+
+    status = await _get_runtime_state(session)
+    try:
+        runtime_session_id = int(getattr(status, "auth_session_id", 0) or 0)
+        token_session_id = int(session.id)
+    except (TypeError, ValueError):
+        raise _novnc_authorization_error() from None
+
+    authorized = bool(
+        runtime_session_id == token_session_id
+        and str(getattr(status, "connect_engine", "")) == "uc"
+        and getattr(status, "runtime_active", False)
+        and getattr(status, "interactive_access_authorized", False)
+    )
+    if not authorized:
+        raise _novnc_authorization_error()
+    return session, status
+
+
+def _novnc_authorization_error() -> HTTPException:
+    # Nginx auth_request accepts only 2xx, 401, or 403. Normalize every invalid,
+    # expired, revoked, mismatched, and inactive capability to the same 403.
+    return HTTPException(
+        status_code=403,
+        detail={
+            "code": "interactive_browser_not_authorized",
+            "message": "This Connect session does not own the interactive browser.",
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _protected_novnc_token_from_original_uri(value: str) -> str | None:
+    parsed = urlsplit(str(value or "").strip())
+    if parsed.scheme or parsed.netloc or parsed.fragment:
+        return None
+    match = _PROTECTED_NOVNC_ORIGINAL_PATH.fullmatch(parsed.path)
+    if match is None:
+        return None
+    asset = match.group("asset")
+    if asset is not None and any(
+        segment in {"", ".", ".."} for segment in asset.split("/")
+    ):
+        return None
+    return match.group("raw_token")
+
+
+def _request_client_is_loopback(request: Request) -> bool:
+    client = request.client
+    if client is None:
+        return False
+    try:
+        return ipaddress.ip_address(str(client.host)).is_loopback
+    except ValueError:
+        return False
+
+
+def _websocket_origin_is_allowed(websocket: WebSocket) -> bool:
+    origin = str(websocket.headers.get("origin", "")).strip()
+    if not origin:
+        return False
+    try:
+        expected = _normalized_public_origin(require_public_1688_auth_base_url())
+        supplied = _normalized_websocket_origin(origin)
+    except Exception:
+        return False
+    return supplied == expected
+
+
+def _normalized_public_origin(value: str) -> tuple[str, str, int]:
+    parsed = urlsplit(str(value or "").strip())
+    return _normalized_origin_parts(parsed, require_origin_only=False)
+
+
+def _normalized_websocket_origin(value: str) -> tuple[str, str, int]:
+    parsed = urlsplit(str(value or "").strip())
+    return _normalized_origin_parts(parsed, require_origin_only=True)
+
+
+def _normalized_origin_parts(parsed, *, require_origin_only: bool) -> tuple[str, str, int]:
+    scheme = str(parsed.scheme or "").casefold()
+    host = str(parsed.hostname or "").rstrip(".").casefold()
+    if scheme not in {"http", "https"} or not host:
+        raise ValueError("invalid public origin")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("credentials are not allowed in public origins")
+    if require_origin_only and (
+        parsed.path not in {"", "/"} or parsed.query or parsed.fragment
+    ):
+        raise ValueError("WebSocket Origin must contain only scheme and authority")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("invalid public origin port") from None
+    return scheme, host, int(port or (443 if scheme == "https" else 80))
 
 
 async def _relay_revocable_novnc_websocket(
@@ -614,13 +720,19 @@ def _require_auth_action_request(request: Request, expected_action: str) -> None
         )
     origin = request.headers.get("origin", "").strip()
     if origin:
-        origin_host = urlsplit(origin).netloc.casefold()
-        request_host = (
-            request.headers.get("x-forwarded-host")
-            or request.headers.get("host")
-            or request.url.netloc
-        ).split(",", 1)[0].strip().casefold()
-        if not origin_host or origin_host != request_host:
+        # Never trust a client-supplied X-Forwarded-Host here. Nginx replaces
+        # Host with the configured public hostname, and Uvicorn accepts the
+        # forwarded scheme only from the loopback proxy.
+        request_host = (request.headers.get("host") or request.url.netloc).strip()
+        try:
+            supplied_origin = _normalized_websocket_origin(origin)
+            request_origin = _normalized_websocket_origin(
+                f"{request.url.scheme}://{request_host}"
+            )
+        except (TypeError, ValueError):
+            supplied_origin = None
+            request_origin = None
+        if supplied_origin is None or supplied_origin != request_origin:
             raise HTTPException(
                 status_code=403,
                 detail={"code": "csrf_check_failed", "message": "This action request is not allowed."},

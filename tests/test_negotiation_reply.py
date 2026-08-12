@@ -2688,11 +2688,14 @@ def test_connect_1688_handler_prepares_personal_session_without_browser_or_send(
                 latest_auth_session_status="created",
                 latest_auth_session_expires_at=datetime(2026, 6, 21, 10, 15, tzinfo=timezone.utc),
                 latest_auth_session_public_id="public-42",
-                latest_auth_link="http://93.170.73.239:8000/auth/1688/raw-token-42",
+                latest_auth_link="https://techno1688.duckdns.org/auth/1688/raw-token-42",
             )
 
     async def run() -> None:
-        monkeypatch.setenv("PUBLIC_1688_AUTH_BASE_URL", "http://93.170.73.239:8000/auth/1688")
+        monkeypatch.setenv(
+            "PUBLIC_1688_AUTH_BASE_URL",
+            "https://techno1688.duckdns.org/auth/1688",
+        )
         service = FakeUser1688SessionService()
         monkeypatch.setattr(bot_module, "user_1688_session_service", service)
         _install_exploding_1688_side_effects(monkeypatch, bot_module)
@@ -2709,16 +2712,19 @@ def test_connect_1688_handler_prepares_personal_session_without_browser_or_send(
                 latest_auth_session_status="created",
                 latest_auth_session_expires_at=datetime(2026, 6, 21, 10, 15, tzinfo=timezone.utc),
                 latest_auth_session_public_id="public-42",
-                latest_auth_link="http://93.170.73.239:8000/auth/1688/raw-token-42",
+                latest_auth_link="https://techno1688.duckdns.org/auth/1688/raw-token-42",
             )
         )
         text, kwargs = msg.answers[0]
         assert text == expected_text
         assert kwargs["disable_web_page_preview"] is True
-        assert kwargs["reply_markup"] is None
+        keyboard = kwargs["reply_markup"]
+        assert keyboard.inline_keyboard[0][0].url == (
+            "https://techno1688.duckdns.org/auth/1688/raw-token-42"
+        )
         assert "Your personal 1688 profile is prepared" in text
         assert "Login link:" in text
-        assert "\nhttp://93.170.73.239:8000/auth/1688/raw-token-42" in text
+        assert "\nhttps://techno1688.duckdns.org/auth/1688/raw-token-42" in text
         assert "Expiration time: 2026-06-21 10:15 UTC" in text
         assert "reachable public VPS/domain URL" in text
         assert "Check status: /browser_status_1688" in text
@@ -2839,6 +2845,7 @@ def test_connect_1688_button_bad_request_falls_back_without_second_session(monke
         None,
         "https://your-commercial-domain.example/auth/1688",
         "http://localhost:8000/auth/1688",
+        "http://93.170.73.239:8000/auth/1688",
     ),
 )
 def test_connect_1688_rejects_missing_or_placeholder_public_auth_base(
@@ -2863,7 +2870,7 @@ def test_connect_1688_rejects_missing_or_placeholder_public_auth_base(
 
         assert msg.answers == [
             (
-                "1688 auth link is not configured. Set PUBLIC_1688_AUTH_BASE_URL to your VPS domain or public IP auth endpoint.",
+                "1688 auth link is not configured. Set PUBLIC_1688_AUTH_BASE_URL to the trusted HTTPS domain ending in /auth/1688.",
                 {"disable_web_page_preview": True},
             )
         ]

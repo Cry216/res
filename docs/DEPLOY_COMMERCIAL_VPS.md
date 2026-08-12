@@ -79,28 +79,13 @@ For the current VPS layout, use the same profile root for the bot and auth-sessi
 SUPPLIER_1688_PROFILE_ROOT=/opt/techno1688/Research-products-commercial/browser_profiles_commercial
 ```
 
-For a temporary direct-IP test on the stated VPS, configure:
+The production Connect endpoint is HTTPS-only:
 
 ```text
-PUBLIC_1688_AUTH_BASE_URL=http://93.170.73.239:8000/auth/1688
+PUBLIC_1688_AUTH_BASE_URL=https://techno1688.duckdns.org/auth/1688
 ```
 
-For the real domain behind TLS, configure:
-
-```text
-PUBLIC_1688_AUTH_BASE_URL=https://<domain>/auth/1688
-```
-
-`run_auth_server.py` currently binds `127.0.0.1:8000`. This is the correct command when an HTTPS reverse proxy on the same VPS forwards `/auth/1688` to that loopback listener:
-
-```bash
-cd /opt/techno1688/Research-products-commercial
-source .venv/bin/activate
-python -B run_auth_server.py
-```
-
-For the temporary direct-IP test only, start the API with the
-version-controlled commercial VPS launcher:
+Start the API only with the version-controlled commercial VPS launcher:
 
 ```bash
 runuser -u bot1688 -- /opt/techno1688/Research-products-commercial/scripts/commercial/run_api_vps.sh
@@ -109,7 +94,8 @@ runuser -u bot1688 -- /opt/techno1688/Research-products-commercial/scripts/comme
 The launcher resolves the project and virtualenv from its own path, defaults
 `DISPLAY` to the commercial Xvfb display `:99`, verifies the display with
 `xdpyinfo`, and then replaces itself with exactly one Uvicorn worker on
-`0.0.0.0:8000`. It emits only categorical X11 startup diagnostics. If the
+`127.0.0.1:8000`. It accepts forwarded scheme/client metadata only from the
+loopback Nginx edge. It emits only categorical X11 startup diagnostics. If the
 display is missing or unreachable, it exits before API startup with
 `final_safe_reason=auth_browser_display_unavailable`.
 
@@ -118,7 +104,9 @@ rely on an operator to export `DISPLAY` manually. Stop the launcher-owned API
 with `SIGTERM`; because the launcher uses `exec`, the signal reaches Uvicorn
 directly.
 
-Open TCP port 8000 only for the direct-IP test and restrict it at the VPS firewall where possible. For production, use the HTTPS domain and reverse proxy; do not expose raw VNC or browser-debugging ports.
+Never expose TCP ports 8000, 5900, or 6080 publicly. The exact Nginx route,
+trusted TLS, deployment, acceptance, and rollback contract is in
+`docs/SECURE_CONNECT_EDGE.md`.
 
 Test the existing flow in this order:
 

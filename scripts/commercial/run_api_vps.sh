@@ -3,7 +3,7 @@ set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PYTHON_BIN="${PYTHON_BIN:-${PROJECT_ROOT}/.venv/bin/python}"
-API_HOST="${API_HOST:-0.0.0.0}"
+API_HOST="127.0.0.1"
 API_PORT="${API_PORT:-8000}"
 DISPLAY="${DISPLAY:-:99}"
 
@@ -51,6 +51,7 @@ echo \
   "runtime_user_category=${runtime_user_category}" \
   "display_configured=${display_configured}" \
   "display_category=${display_category}" \
+  "api_bind_category=loopback_ipv4" \
   "x_display_reachable=${x_display_reachable}" \
   "x_socket_present=${x_socket_present}" \
   "final_safe_reason=${final_safe_reason}"
@@ -66,4 +67,6 @@ export PYTHONPATH="${PROJECT_ROOT}:${PROJECT_ROOT}/src${PYTHONPATH:+:${PYTHONPAT
 exec "${PYTHON_BIN}" -B -m uvicorn app.api.main:app \
   --host "${API_HOST}" \
   --port "${API_PORT}" \
+  --proxy-headers \
+  --forwarded-allow-ips "127.0.0.1" \
   --workers 1
