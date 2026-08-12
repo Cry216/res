@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,6 +18,13 @@ from app.core.config import (
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC_AUTH_BASE = "https://techno1688.duckdns.org/auth/1688"
 PUBLIC_ORIGIN = "https://techno1688.duckdns.org"
+
+
+def _nginx_server_block(config: str, listen_directive: str) -> str:
+    marker = f"server {{\n    {listen_directive}\n"
+    start = config.index(marker)
+    end = config.find("\nserver {", start + len(marker))
+    return config[start:] if end == -1 else config[start:end]
 
 
 class _FakeWebSocket:
@@ -305,6 +313,7 @@ def test_repository_nginx_contract_is_fixed_fail_closed_and_token_private() -> N
     )
 
     assert "server_name techno1688.duckdns.org;" in final_config
+    assert "ssl_reject_handshake" not in final_config
     assert "server 127.0.0.1:8000;" in final_config
     assert "server 127.0.0.1:6080;" in final_config
     assert "0.0.0.0" not in final_config
@@ -331,6 +340,73 @@ def test_repository_nginx_contract_is_fixed_fail_closed_and_token_private() -> N
     assert "location ^~ /.well-known/acme-challenge/" in bootstrap
     assert "access_log off;" in bootstrap
     assert "return 503;" in bootstrap
+
+
+def test_repository_nginx_118_tls_routing_requires_canonical_sni_and_host() -> None:
+    final_config = (ROOT / "deploy/nginx/techno1688.conf").read_text(encoding="utf-8")
+    default_http = _nginx_server_block(final_config, "listen 80 default_server;")
+    default_tls = _nginx_server_block(final_config, "listen 443 ssl default_server;")
+    application_tls = _nginx_server_block(final_config, "listen 443 ssl;")
+    application_preamble = application_tls.split("\n    location", maxsplit=1)[0]
+
+    assert "server_name _;" in default_http
+    assert "access_log off;" in default_http
+    assert "error_log /var/log/nginx/techno1688_error.log crit;" in default_http
+    assert "return 444;" in default_http
+    assert "proxy_pass" not in default_http
+
+    certificate = "/etc/letsencrypt/live/techno1688.duckdns.org/fullchain.pem"
+    certificate_key = "/etc/letsencrypt/live/techno1688.duckdns.org/privkey.pem"
+    assert f"ssl_certificate {certificate};" in default_tls
+    assert f"ssl_certificate_key {certificate_key};" in default_tls
+    assert "ssl_protocols TLSv1.2 TLSv1.3;" in default_tls
+    assert "server_name _;" in default_tls
+    assert "access_log off;" in default_tls
+    assert "error_log /var/log/nginx/techno1688_error.log crit;" in default_tls
+    assert "return 444;" in default_tls
+    assert "ssl_reject_handshake" not in default_tls
+    assert "proxy_pass" not in default_tls
+    assert "auth_request" not in default_tls
+    assert "techno1688_api" not in default_tls
+    assert "techno1688_novnc" not in default_tls
+
+    assert "server_name techno1688.duckdns.org;" in application_tls
+    assert (
+        'if ($ssl_server_name != "techno1688.duckdns.org") { return 444; }'
+        in application_tls
+    )
+    assert (
+        'if ($http_host !~* "^techno1688\\.duckdns\\.org(?::443)?$") '
+        "{ return 444; }" in application_preamble
+    )
+    host_guard = re.search(
+        r'if \(\$http_host !~\* "(?P<pattern>[^"]+)"\) \{ return 444; \}',
+        application_preamble,
+    )
+    assert host_guard is not None
+    canonical_host_pattern = re.compile(host_guard.group("pattern"), re.IGNORECASE)
+    for allowed_host in (
+        "techno1688.duckdns.org",
+        "TECHNO1688.DUCKDNS.ORG",
+        "techno1688.duckdns.org:443",
+    ):
+        assert canonical_host_pattern.fullmatch(allowed_host) is not None
+    for rejected_host in (
+        "",
+        "attacker.example",
+        "93.170.73.239",
+        "techno1688.duckdns.org.attacker.example",
+        "techno1688.duckdns.org:80",
+        "techno1688.duckdns.org.",
+        "techno1688.duckdns.org:443@attacker.example",
+    ):
+        assert canonical_host_pattern.fullmatch(rejected_host) is None
+    assert "access_log off;" in application_preamble
+    assert "error_log /var/log/nginx/techno1688_error.log crit;" in application_preamble
+    assert "proxy_pass http://techno1688_api;" in application_tls
+    assert "proxy_pass http://techno1688_novnc;" in application_tls
+    assert application_tls.count("auth_request /_internal/authorize-1688-novnc;") == 2
+    assert "access_log off;" in application_tls
 
 
 def test_api_launcher_and_systemd_edge_contract_are_loopback_scoped() -> None:

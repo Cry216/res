@@ -27,6 +27,19 @@ forwarding rule. `scripts/commercial/run_api_vps.sh` fixes the API bind to
 `127.0.0.1` and permits Uvicorn proxy-header processing only from
 `127.0.0.1`. Nginx replaces, rather than appends, incoming forwarded headers.
 
+Ubuntu 22.04's supported Nginx 1.18 package does not provide
+`ssl_reject_handshake`. The default TLS server therefore uses the existing
+Certbot-managed trusted certificate only to complete TLS, disables its access
+log, and returns `444` without any proxy location. The application TLS server
+also requires both the negotiated SNI and raw Host header to identify
+`techno1688.duckdns.org` (with only the standard `:443` port accepted).
+Missing, malformed, and mismatched routing identities fail before any API,
+desktop, or WebSocket location can select an upstream. Access logging is off
+at the TLS server level so early SNI/Host rejection cannot log a capability URI
+before protected-location logging rules apply. TLS 1.2/1.3 is specified on the
+default TLS server as well as the named application server because Nginx chooses
+the effective protocol list during the handshake's default-server context.
+
 The public auth base is supplied to the existing API and bot units with the
 non-secret repository-managed systemd drop-ins under `deploy/systemd/`:
 
