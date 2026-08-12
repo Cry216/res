@@ -1,0 +1,28 @@
+# Techno1688 application/runtime delta manifest.
+# Proven live content baseline: b0a36b9fcd5cbeb60c6918769ba09d80e6ebe8d5
+# Target runtime content: 0f75ec9bed3801ee182c879558f3bd345bcb131f
+#
+# One repository-relative production path per line. Systemd, Nginx, and
+# Certbot artifacts are intentionally tracked in their separate deploy groups.
+app/api/access_log_privacy.py
+app/api/main.py
+app/api/routes/auth_1688.py
+app/bot/admin_logs.py
+app/browser/browser_session.py
+app/browser/hello_1688.py
+app/browser/profile_identity.py
+app/browser/uc_profile_session.py
+app/core/config.py
+app/db/models.py
+app/db/repositories.py
+app/services/browser_profile_lock.py
+app/services/check_1688_reply_service.py
+app/services/interactive_connect_access.py
+app/services/interactive_display_lease.py
+app/services/production_1688_auth_service.py
+app/services/send_1688_reply_service.py
+app/services/uc_connect_service.py
+app/services/user_1688_auth_browser_service.py
+app/services/user_1688_session_service.py
+requirements.txt
+scripts/commercial/run_api_vps.sh
