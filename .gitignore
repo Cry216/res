@@ -1,0 +1,21 @@
+# runtime / data / secrets — code-only repo
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+browser_profiles*/
+data/
+data_commercial/
+exports*/
+backups/
+logs/
+*.log
+*.db
+.env
+.env.local
+.env.*.local
+graphify-out/
+local_checkpoints/
+pytest_temp/
+tmppytest_cache_auth_broker/
+nohup.out

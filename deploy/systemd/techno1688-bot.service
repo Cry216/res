@@ -1,0 +1,24 @@
+[Unit]
+Description=Techno1688 Telegram Bot
+After=network-online.target redis-server.service techno1688-api.service
+Wants=network-online.target redis-server.service
+Requires=techno1688-api.service
+
+[Service]
+Type=simple
+User=bot1688
+Group=bot1688
+WorkingDirectory=/opt/techno1688/Research-products-commercial
+Environment=HOME=/home/bot1688
+Environment=DISPLAY=:99
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/etc/techno1688/provider.env
+ExecStart=/opt/techno1688/Research-products-commercial/.venv/bin/python /opt/techno1688/Research-products-commercial/src/main.py
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGINT
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

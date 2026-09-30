@@ -1,0 +1,2632 @@
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import logging
+import re
+from urllib.parse import parse_qs, unquote, urlparse
+
+from aiogram import Router
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import Command
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
+
+from app.bot.deal_brief import format_1688_deal_brief
+from app.core.config import (
+    PUBLIC_1688_AUTH_CONFIG_ERROR,
+    Public1688AuthBaseUrlConfigurationError,
+    get_public_1688_auth_base_url,
+    require_public_1688_auth_base_url,
+)
+from app.db.repositories import (
+    get_effective_negotiation_autonomy_mode,
+    get_pending_1688_reply_suggestion,
+    get_valid_pending_1688_reply_suggestion,
+    get_negotiation_task,
+    issue_pending_1688_send_approval,
+    list_active_1688_reply_watches,
+    list_auto_1688_tasks_for_user,
+    list_negotiation_tasks_for_user,
+    set_1688_auto_mode,
+    set_task_negotiation_autonomy_mode_override,
+    set_user_negotiation_autonomy_mode,
+    validate_pending_1688_reply_suggestion,
+)
+from app.domain.negotiation_memory import (
+    CANONICAL_NEGOTIATION_SCHEMA_VERSION,
+    NegotiationMemory,
+    parse_negotiation_memory,
+)
+from app.services.check_1688_reply_service import (
+    Check1688ReplyOutcome,
+    FINAL_PLATFORM_WAIT_NOTICE,
+    PLATFORM_WAIT_NOTICE_EXPLANATION_RU,
+    PLATFORM_WAIT_NOTICE_NO_DETAILS_RU,
+    check_1688_reply_service,
+)
+from app.services.chat_open_diagnostic_service import (
+    ChatOpenDiagnosticOutcome,
+    chat_open_diagnostic_service,
+)
+from app.services.heavy_job_guard import chrome_heavy_job_guard
+from app.services.watch_1688_reply_service import (
+    format_watch_1688_command_result,
+    format_watch_1688_status,
+    watch_1688_reply_service,
+)
+from app.services.local_owner_log_service import local_owner_log_service
+from app.services.repair_1688_chat_url_service import (
+    Repair1688ChatUrlOutcome,
+    repair_1688_chat_url_service,
+)
+from app.services.negotiation_1688_first_message_service import (
+    NegotiationFirstMessageOutcome,
+    negotiation_first_message_service,
+)
+from app.services.negotiation_check_service import (
+    NegotiationCheckOutcome,
+    negotiation_check_service,
+)
+from app.services.negotiation_deal_brief_service import build_canonical_deal_brief_view
+from app.services.negotiation_reply_service import negotiation_reply_service
+from app.services.negotiation_summary_service import negotiation_summary_service
+from app.services.security.sanitizer import sanitize_text
+from app.services.send_1688_reply_service import (
+    Send1688ReplyOutcome,
+    Send1688ReplyPreflightResult,
+    send_1688_reply_service,
+)
+from app.services.send_1688_guard_service import (
+    SEND_1688_AUTO_DISABLED_BEFORE_SEND,
+    SEND_1688_STOPPED_BEFORE_SEND,
+    SEND_1688_TASK_NOT_ACTIVE_BEFORE_SEND,
+    SEND_1688_TASK_NOT_FOUND_BEFORE_SEND,
+    SEND_1688_WATCH_DISABLED_BEFORE_SEND,
+)
+from app.services.user_1688_session_service import (
+    User1688SessionView,
+    user_1688_session_service,
+)
+
+router = Router()
+logger = logging.getLogger(__name__)
+
+NEGOTIATION_AUTONOMY_MODES = {"manual", "assisted", "autopilot"}
+
+URL_1688_RE = re.compile(r"(?:https?://)?[^\s<>]*1688\.com[^\s<>]*", flags=re.IGNORECASE)
+NEGOTIATION_LIST_STATUS_FILTERS = {"sent", "needs_review", "failed"}
+BROWSER_PROFILE_BUSY_MESSAGE = (
+    "Your 1688 browser profile is already open. Close the existing Chrome window for this bot profile, "
+    "then try again. No message was sent."
+)
+CHROME_HEAVY_JOB_BUSY_MESSAGE = "Сейчас уже выполняется другая проверка 1688. Попробуйте чуть позже."
+CHROME_HEAVY_JOB_SEND_BUSY_MESSAGE = "Сейчас уже выполняется другая операция 1688. Попробуйте чуть позже."
+BROWSER_PROFILE_LOCK_BUSY_MESSAGE = "Бот сейчас проверяет этого поставщика. Попробуй ещё раз через минуту."
+BUYER_NOTIFY_EMPTY_EVERY = 5
+BUYER_VISIBLE_REQUEST_LIMIT = 5
+BUYER_RECENT_REQUEST_FETCH_LIMIT = 10
+BUYER_WATCH_LIMIT_REACHED_MESSAGE = (
+    "У тебя уже {max_allowed} активные заявки под слежением. "
+    "Останови одну через /my или /stop <номер>, потом включи новую."
+)
+BUYER_NEW_HELP_MESSAGE = (
+    "Отправь ссылку на товар 1688 и что хочешь узнать у поставщика.\n\n"
+    "Пример:\n"
+    "/new https://detail.1688.com/offer/123.html Узнай цену за 20 шт, доставку, вес и сроки отправки"
+)
+BUYER_WATCH_HELP_MESSAGE = "Формат: /watch <номер>\nПример: /watch 81"
+BUYER_AUTO_HELP_MESSAGE = "Формат: /auto <номер>\nПример: /auto 81"
+BUYER_STOP_HELP_MESSAGE = "Формат: /stop <номер>\nПример: /stop 81"
+CONNECT_1688_AUTH_BUTTON_TEXT = "🔐 Открыть вход 1688"
+LOCAL_1688_AUTH_LINK_WARNING_LINES = (
+    "Локальная ссылка не может быть кнопкой Telegram.",
+    "Откройте ссылку на этом же компьютере, где запущен auth-server.",
+    "С телефона localhost не откроется до подключения VPS/домена.",
+)
+LOCAL_1688_AUTH_LINK_WARNING = "\n".join(LOCAL_1688_AUTH_LINK_WARNING_LINES)
+LOCAL_1688_STATUS_AUTH_LINK_WARNING = (
+    "Локальная ссылка работает только на компьютере с запущенным auth-server."
+)
+FIRST_CONTACT_AUTH_REQUIRED_MESSAGE = (
+    "❌ 1688 requires authorization.\n"
+    "Chrome was opened.\n"
+    "Please login manually, close Chrome, then repeat /negotiate_1688."
+)
+CONNECT_1688_MESSAGE = (
+    "Ваш личный профиль 1688 подготовлен.\n"
+    "На следующем этапе здесь появится временная ссылка для входа в 1688.\n"
+    "Важно: бот будет работать только с вашим личным аккаунтом 1688, не с общим аккаунтом."
+)
+DISCONNECT_1688_MESSAGE = (
+    "1688 отключен. Бот больше не будет использовать этот профиль, пока вы снова не подключите 1688."
+)
+USER_1688_AUTH_STATUS_LABELS_RU = {
+    "not_connected": "1688 не подключен",
+    "auth_link_pending": "профиль подготовлен, ожидается ссылка входа",
+    "waiting_for_login": "ожидаем вход в 1688",
+    "connected": "1688 подключен",
+    "expired": "сессия истекла, нужно войти заново",
+    "failed": "ошибка подключения",
+    "disconnected": "1688 отключен",
+}
+
+
+CONNECT_1688_MESSAGE = (
+    "Р’Р°С€ Р»РёС‡РЅС‹Р№ РїСЂРѕС„РёР»СЊ 1688 РїРѕРґРіРѕС‚РѕРІР»РµРЅ.\n"
+    "Р’СЂРµРјРµРЅРЅР°СЏ СЃСЃС‹Р»РєР° РґР»СЏ РІС…РѕРґР°:\n\n"
+    "{auth_link}\n\n"
+    "РЎСЃС‹Р»РєР° РґРµР№СЃС‚РІСѓРµС‚ 15 РјРёРЅСѓС‚.\n"
+    "Р’Р°Р¶РЅРѕ: РІС…РѕРґ РІС‹РїРѕР»РЅСЏРµС‚СЃСЏ С‚РѕР»СЊРєРѕ РІ РІР°С€ Р»РёС‡РЅС‹Р№ РїСЂРѕС„РёР»СЊ 1688. Р‘РѕС‚ РЅРµ РёСЃРїРѕР»СЊР·СѓРµС‚ РѕР±С‰РёР№ Р°РєРєР°СѓРЅС‚.\n"
+    "РќРµ РѕС‚РїСЂР°РІР»СЏР№С‚Рµ РїР°СЂРѕР»СЊ РІ Telegram.\n"
+    "РќР° СЃР»РµРґСѓСЋС‰РµРј СЌС‚Р°РїРµ СЌС‚Р° СЃСЃС‹Р»РєР° Р±СѓРґРµС‚ РѕС‚РєСЂС‹РІР°С‚СЊ СЃРµСЂРІРµСЂРЅС‹Р№ Р±СЂР°СѓР·РµСЂ РґР»СЏ РІС…РѕРґР° РІ 1688.\n"
+    "РџРѕРєР° СЌС‚Р° СЃСЃС‹Р»РєР° Р±СѓРґРµС‚ СЂР°Р±РѕС‚Р°С‚СЊ РїРѕСЃР»Рµ РїРѕРґРєР»СЋС‡РµРЅРёСЏ VPS/remote browser."
+)
+DISCONNECT_1688_MESSAGE = (
+    "1688 РѕС‚РєР»СЋС‡РµРЅ. РђРєС‚РёРІРЅС‹Рµ РІСЂРµРјРµРЅРЅС‹Рµ СЃСЃС‹Р»РєРё РѕС‚РѕР·РІР°РЅС‹. "
+    "Р¤Р°Р№Р»С‹ РїСЂРѕС„РёР»СЏ РЅРµ СѓРґР°Р»РµРЅС‹. Р‘РѕС‚ Р±РѕР»СЊС€Рµ РЅРµ Р±СѓРґРµС‚ РёСЃРїРѕР»СЊР·РѕРІР°С‚СЊ СЌС‚РѕС‚ РїСЂРѕС„РёР»СЊ, РїРѕРєР° РІС‹ СЃРЅРѕРІР° РЅРµ РїРѕРґРєР»СЋС‡РёС‚Рµ 1688."
+)
+REVOKE_1688_AUTH_LINK_MESSAGE = (
+    "РђРєС‚РёРІРЅС‹Рµ РІСЂРµРјРµРЅРЅС‹Рµ СЃСЃС‹Р»РєРё 1688 РѕС‚РѕР·РІР°РЅС‹. "
+    "Р›РёС‡РЅС‹Р№ РїСЂРѕС„РёР»СЊ 1688 РЅРµ РѕС‚РєР»СЋС‡РµРЅ."
+)
+USER_1688_AUTH_STATUS_LABELS_RU["auth_link_pending"] = "РѕР¶РёРґР°РµРј РІС…РѕРґ РІ 1688"
+USER_1688_AUTH_STATUS_LABELS_RU[
+    "auth_link_pending"
+] = "РїСЂРѕС„РёР»СЊ РїРѕРґРіРѕС‚РѕРІР»РµРЅ, РѕР¶РёРґР°РµС‚СЃСЏ СЃСЃС‹Р»РєР° РІС…РѕРґР°"
+CONNECT_1688_MESSAGE = (
+    CONNECT_1688_MESSAGE
+    + "\nР‘РѕС‚ Р±СѓРґРµС‚ СЂР°Р±РѕС‚Р°С‚СЊ С‚РѕР»СЊРєРѕ СЃ РІР°С€РёРј Р»РёС‡РЅС‹Рј Р°РєРєР°СѓРЅС‚РѕРј 1688, РЅРµ СЃ РѕР±С‰РёРј Р°РєРєР°СѓРЅС‚РѕРј."
+)
+
+
+def _repair_inserted_text(value: str) -> str:
+    try:
+        return value.encode("cp1251").decode("utf-8")
+    except UnicodeError:
+        return value
+
+
+CONNECT_1688_MESSAGE = _repair_inserted_text(CONNECT_1688_MESSAGE)
+DISCONNECT_1688_MESSAGE = _repair_inserted_text(DISCONNECT_1688_MESSAGE)
+REVOKE_1688_AUTH_LINK_MESSAGE = _repair_inserted_text(REVOKE_1688_AUTH_LINK_MESSAGE)
+USER_1688_AUTH_STATUS_LABELS_RU["auth_link_pending"] = _repair_inserted_text(
+    USER_1688_AUTH_STATUS_LABELS_RU["auth_link_pending"]
+)
+
+
+_NEGOTIATE_1688_BROWSER_LOCK = asyncio.Lock()
+
+
+@router.message(Command("connect_1688"))
+async def connect_1688_handler(message: Message) -> None:
+    try:
+        require_public_1688_auth_base_url()
+    except Public1688AuthBaseUrlConfigurationError:
+        await message.answer(PUBLIC_1688_AUTH_CONFIG_ERROR, disable_web_page_preview=True)
+        return
+    session = await user_1688_session_service.prepare_connection(_telegram_id(message))
+    text = format_connect_1688_result(session)
+    reply_markup = build_connect_1688_keyboard(session.latest_auth_link)
+    try:
+        await message.answer(text, disable_web_page_preview=True, reply_markup=reply_markup)
+    except TelegramBadRequest as exc:
+        if reply_markup is None or not _is_invalid_url_telegram_error(exc):
+            raise
+        logger.warning(
+            "connect_1688_inline_keyboard_invalid_url_fallback host=%s",
+            _safe_auth_link_host(session.latest_auth_link),
+        )
+        await message.answer(text, disable_web_page_preview=True)
+
+
+@router.message(Command("1688_status"))
+async def user_1688_status_handler(message: Message) -> None:
+    session = await user_1688_session_service.get_status(_telegram_id(message))
+    await message.answer(format_user_1688_status(session), disable_web_page_preview=True)
+
+
+@router.message(Command("disconnect_1688"))
+async def disconnect_1688_handler(message: Message) -> None:
+    session = await user_1688_session_service.disconnect(_telegram_id(message))
+    await message.answer(format_disconnect_1688_result(session), disable_web_page_preview=True)
+
+
+@router.message(Command("revoke_1688_auth_link"))
+async def revoke_1688_auth_link_handler(message: Message) -> None:
+    revoked_count = await user_1688_session_service.revoke_auth_link(_telegram_id(message))
+    await message.answer(format_revoke_1688_auth_link_result(revoked_count), disable_web_page_preview=True)
+
+
+@router.message(Command("negotiation_reply"))
+async def negotiation_reply_handler(message: Message) -> None:
+    """Retire the legacy free-form reply command with a safe redirect."""
+    print("[TRACE] negotiation_reply retired_handler_reached", flush=True)
+
+    telegram_id = _telegram_id(message)
+    payload = _command_payload(message.text)
+
+    # Parse task_id + instruction + optional --send
+    parsed = _parse_reply_payload(payload)
+    if parsed is None:
+        await message.answer(
+            "Format: /negotiation_reply <task_id> [legacy text] [--send]\n"
+            "Example: /negotiation_reply 45"
+        )
+        return
+
+    task_id, instruction, send_requested = parsed
+
+    outcome = await negotiation_reply_service.generate_draft(
+        task_id=task_id,
+        telegram_user_id=telegram_id,
+        instruction=instruction,
+        send_requested=send_requested,
+        username=_username(message),
+    )
+
+    await message.answer(
+        _format_negotiation_reply_result(outcome),
+        disable_web_page_preview=True,
+    )
+
+
+@router.message(Command("check_1688_reply"))
+async def check_1688_reply_handler(message: Message) -> None:
+    parsed = _parse_check_1688_reply_payload(_command_payload(message.text))
+    if parsed is None:
+        await message.answer(
+            "Format: /check_1688_reply <task_id> [force|--force]\n"
+            "Example: /check_1688_reply 57"
+        )
+        return
+
+    task_id, force_reanalyze = parsed
+    user_id = _telegram_id(message)
+    chrome_lease = await chrome_heavy_job_guard.try_acquire(
+        chrome_job_type="manual_check_1688_reply",
+        task_id=task_id,
+        user_id=user_id,
+    )
+    if chrome_lease is None:
+        await message.answer(CHROME_HEAVY_JOB_BUSY_MESSAGE)
+        return
+
+    try:
+        outcome = await check_1688_reply_service.check_reply(
+            task_id=task_id,
+            telegram_user_id=user_id,
+            force_reanalyze=force_reanalyze,
+        )
+        await local_owner_log_service.log_audit_from_message(
+            message,
+            event_type="1688_reply_check_completed",
+            feature="automated_1688_negotiation",
+            command="/check_1688_reply",
+            status=outcome.final_result,
+            mode="browser_read_only",
+            supplier_url=_product_url(outcome.task) if outcome.task is not None else None,
+            safe_guard_result="read_only_no_send",
+            sanitized_error=outcome.error,
+            metadata={
+                "task_id": task_id,
+                "offer_id": outcome.offer_id,
+                "strict_chat_url_valid": outcome.strict_chat_url_valid,
+                "is_new_reply": outcome.final_result == "reply_found",
+                "translation_failed": outcome.translation_failed,
+                "suggested_reply_failed": outcome.suggested_reply_failed,
+                "matching_profile_process_count": outcome.matching_profile_process_count,
+                "browser_profile_busy": outcome.browser_profile_busy,
+                "no_message_sent": True,
+                "force_reanalyze": force_reanalyze,
+            },
+        )
+        await message.answer(format_check_1688_reply_result(outcome), disable_web_page_preview=True)
+    finally:
+        chrome_lease.release()
+
+
+@router.message(Command("pending_1688_reply"))
+async def pending_1688_reply_handler(message: Message) -> None:
+    task_id = _parse_task_id(_command_payload(message.text))
+    if task_id is None:
+        await message.answer(
+            "Format: /pending_1688_reply <task_id>\n"
+            "Example: /pending_1688_reply 57"
+        )
+        return
+
+    task, pending = await get_valid_pending_1688_reply_suggestion(
+        task_id=task_id,
+        telegram_user_id=_telegram_id(message),
+    )
+    await message.answer(
+        format_pending_1688_reply_result(task_id=task_id, task=task, pending=pending),
+        disable_web_page_preview=True,
+    )
+
+
+@router.message(Command("preflight_1688_reply"))
+async def preflight_1688_reply_handler(message: Message) -> None:
+    task_id = _parse_task_id(_command_payload(message.text))
+    if task_id is None:
+        await message.answer(
+            "Format: /preflight_1688_reply <task_id>\n"
+            "Example: /preflight_1688_reply 57"
+        )
+        return
+
+    user_id = _telegram_id(message)
+    chrome_lease = await chrome_heavy_job_guard.try_acquire(
+        chrome_job_type="manual_preflight_1688_reply",
+        task_id=task_id,
+        user_id=user_id,
+    )
+    if chrome_lease is None:
+        await message.answer(CHROME_HEAVY_JOB_BUSY_MESSAGE)
+        return
+    try:
+        outcome = await send_1688_reply_service.preflight_latest_pending_reply(
+            task_id=task_id,
+            telegram_user_id=user_id,
+        )
+        await local_owner_log_service.log_audit_from_message(
+            message,
+            event_type="1688_pending_reply_preflight_completed",
+            feature="automated_1688_negotiation",
+            command="/preflight_1688_reply",
+            status=outcome.outcome,
+            mode="browser_read_only_preflight",
+            safe_guard_result="read_only_no_send",
+            metadata={
+                "task_id": task_id,
+                "canonical_profile": outcome.canonical_profile,
+                "strict_chat_valid": outcome.strict_chat_valid,
+                "conversation_readable": outcome.conversation_readable,
+                "composer_present": outcome.composer_present,
+                "no_message_sent": outcome.no_message_sent,
+                "cleanup_succeeded": outcome.cleanup_succeeded,
+            },
+        )
+    finally:
+        chrome_lease.release()
+    await message.answer(
+        format_send_1688_reply_preflight_result(outcome),
+        disable_web_page_preview=True,
+    )
+
+
+@router.message(Command("negotiation_mode"))
+async def negotiation_mode_handler(message: Message) -> None:
+    parts = [part.casefold() for part in _command_payload(message.text).split() if part]
+    telegram_user_id = _telegram_id(message)
+    task_id: int | None = None
+    selected_mode: str | None = None
+    if len(parts) == 1 and parts[0] in NEGOTIATION_AUTONOMY_MODES:
+        selected_mode = parts[0]
+        resolution = await set_user_negotiation_autonomy_mode(
+            telegram_user_id=telegram_user_id,
+            username=_username(message),
+            mode=selected_mode,
+        )
+        await message.answer(format_negotiation_mode_result(resolution, saved=True), disable_web_page_preview=True)
+        return
+    if len(parts) == 2 and parts[0].isdigit() and parts[1] in NEGOTIATION_AUTONOMY_MODES:
+        task_id = int(parts[0])
+        resolution = await set_task_negotiation_autonomy_mode_override(
+            task_id=task_id,
+            telegram_user_id=telegram_user_id,
+            mode=parts[1],
+        )
+        if resolution is None:
+            await message.answer("Заявка не найдена.", disable_web_page_preview=True)
+            return
+        await message.answer(format_negotiation_mode_result(resolution, saved=True, task_id=task_id), disable_web_page_preview=True)
+        return
+    if len(parts) == 1 and parts[0].isdigit():
+        task_id = int(parts[0])
+    elif parts:
+        await message.answer(
+            "Формат: /negotiation_mode [manual|assisted|autopilot] или /negotiation_mode <номер> <режим>",
+            disable_web_page_preview=True,
+        )
+        return
+
+    resolution = await get_effective_negotiation_autonomy_mode(
+        telegram_user_id=telegram_user_id,
+        task_id=task_id,
+    )
+    if resolution is None:
+        await message.answer("Заявка не найдена.", disable_web_page_preview=True)
+        return
+    await message.answer(format_negotiation_mode_result(resolution, task_id=task_id), disable_web_page_preview=True)
+
+
+@router.message(Command("send_1688_reply"))
+async def send_1688_reply_handler(message: Message) -> None:
+    task_id = _parse_task_id(_command_payload(message.text))
+    if task_id is None:
+        await message.answer(
+            "Format: /send_1688_reply <task_id>\n"
+            "Example: /send_1688_reply 57"
+        )
+        return
+
+    if _NEGOTIATE_1688_BROWSER_LOCK.locked():
+        await local_owner_log_service.log_audit_from_message(
+            message,
+            event_type="1688_pending_reply_send_blocked",
+            feature="automated_1688_negotiation",
+            command="/send_1688_reply",
+            status="browser_task_already_running",
+            mode="browser",
+            safe_guard_result="not_sent",
+            metadata={"task_id": task_id, "final_result": "browser_task_already_running"},
+        )
+        await message.answer(
+            f"Task ID: {task_id}\n"
+            "Status: browser_task_already_running\n\n"
+            "A 1688 browser task is already running. Please wait for it to finish and try again.\n"
+            "No message was sent.",
+            disable_web_page_preview=True,
+        )
+        return
+
+    await _NEGOTIATE_1688_BROWSER_LOCK.acquire()
+    try:
+        user_id = _telegram_id(message)
+        chrome_lease = await chrome_heavy_job_guard.try_acquire(
+            chrome_job_type="manual_send_1688_reply",
+            task_id=task_id,
+            user_id=user_id,
+        )
+        if chrome_lease is None:
+            await message.answer(CHROME_HEAVY_JOB_SEND_BUSY_MESSAGE)
+            return
+
+        try:
+            approval = await issue_pending_1688_send_approval(
+                task_id=task_id,
+                telegram_user_id=user_id,
+            )
+            outcome = await send_1688_reply_service.send_latest_pending_reply(
+                task_id=task_id,
+                telegram_user_id=user_id,
+                approval_token=getattr(approval, "approval_token", None),
+                approval_revision=getattr(approval, "draft_revision", None),
+                approval_draft_hash=getattr(approval, "draft_hash", None),
+            )
+        finally:
+            chrome_lease.release()
+    finally:
+        _NEGOTIATE_1688_BROWSER_LOCK.release()
+
+    await local_owner_log_service.log_audit_from_message(
+        message,
+        event_type="1688_pending_reply_send_completed",
+        feature="automated_1688_negotiation",
+        command="/send_1688_reply",
+        status=outcome.final_result,
+        mode="browser_send_after_user_approval",
+        safe_guard_result="human_approved_send" if outcome.sent else "not_sent",
+        sanitized_error=outcome.error,
+        metadata={
+            "task_id": task_id,
+            "offer_id": _offer_id_for_pending_task(outcome.task) if outcome.task is not None else "unknown",
+            "send_clicked": outcome.send_clicked,
+            "send_verified_by": outcome.send_verified_by,
+            "final_result": outcome.final_result,
+            "browser_profile_busy": outcome.browser_profile_busy,
+            "sent": outcome.sent,
+        },
+    )
+    await message.answer(format_send_1688_reply_result(outcome), disable_web_page_preview=True)
+
+
+@router.message(Command("new"))
+async def new_1688_request_handler(message: Message) -> None:
+    telegram_id = _telegram_id(message)
+    username = _username(message)
+    force, payload = _extract_force_flag(_command_payload(message.text))
+    parsed = _parse_payload(payload)
+    if not parsed:
+        await local_owner_log_service.log_audit_from_message(
+            message,
+            event_type="1688_buyer_new_invalid_command",
+            feature="automated_1688_negotiation",
+            command="/new",
+            status="blocked",
+            safe_guard_result="invalid_input",
+        )
+        await message.answer(BUYER_NEW_HELP_MESSAGE, disable_web_page_preview=True)
+        return
+
+    product_url, conditions = parsed
+    safe_conditions = sanitize_text(conditions, max_length=2000) or ""
+
+    if _NEGOTIATE_1688_BROWSER_LOCK.locked():
+        await local_owner_log_service.log_audit_from_message(
+            message,
+            event_type="1688_buyer_new_blocked",
+            feature="automated_1688_negotiation",
+            command="/new",
+            status="blocked",
+            mode="browser",
+            supplier_url=product_url,
+            safe_guard_result="negotiation_already_running",
+        )
+        await message.answer(
+            "Сейчас уже выполняется заявка на 1688. Дождитесь завершения и повторите /new.",
+            disable_web_page_preview=True,
+        )
+        return
+
+    await _NEGOTIATE_1688_BROWSER_LOCK.acquire()
+    try:
+        outcome = await negotiation_first_message_service.send_first_message(
+            telegram_id=telegram_id,
+            username=username,
+            product_url=product_url,
+            instruction=safe_conditions,
+            force=force,
+        )
+    finally:
+        _NEGOTIATE_1688_BROWSER_LOCK.release()
+
+    await local_owner_log_service.log_audit_from_message(
+        message,
+        event_type="1688_buyer_new_completed",
+        feature="automated_1688_negotiation",
+        command="/new",
+        status=outcome.status,
+        mode="browser",
+        supplier_url=product_url,
+        safe_guard_result="not_applicable",
+        sanitized_error=outcome.last_error,
+        metadata={
+            "task_id": outcome.task_id,
+            "supplier_chat_url_saved": bool(outcome.supplier_chat_url),
+            "message_strategy": outcome.message_strategy,
+            "duplicate_risk": outcome.duplicate_risk,
+            "duplicate_blocked": outcome.duplicate_blocked,
+            "matching_profile_process_count": outcome.matching_profile_process_count,
+            "browser_profile_busy": outcome.browser_profile_busy,
+            "browser_start_reason": getattr(outcome, "browser_start_reason", None),
+            "primary_startup_error": getattr(outcome, "primary_startup_error", None),
+            "fallback_startup_error": getattr(outcome, "fallback_startup_error", None),
+            "cleanup_attempted": bool(getattr(outcome, "cleanup_attempted", False)),
+            "cleanup_killed_process_count": int(getattr(outcome, "cleanup_killed_process_count", 0) or 0),
+            "cleanup_killed_process_ids": list(getattr(outcome, "cleanup_killed_process_ids", ()) or ()),
+            "no_message_sent": outcome.last_error in {"browser_profile_busy", "browser_start_failed"},
+        },
+    )
+
+    watch_result = None
+    auto_task = None
+    setup_errors: list[str] = []
+    if _buyer_defaults_allowed_for_new_request(outcome):
+        try:
+            watch_result = await watch_1688_reply_service.enable_watch(
+                task_id=outcome.task_id,
+                telegram_user_id=telegram_id,
+                notify_empty=BUYER_NOTIFY_EMPTY_EVERY,
+            )
+        except Exception as exc:
+            logger.warning(
+                "buyer_new_watch_enable_failed task_id=%s error=%s",
+                outcome.task_id,
+                sanitize_text(str(exc), max_length=300) or exc.__class__.__name__,
+            )
+            setup_errors.append("watch")
+        try:
+            auto_task = await set_1688_auto_mode(
+                task_id=outcome.task_id,
+                telegram_user_id=telegram_id,
+                enabled=True,
+            )
+        except Exception as exc:
+            logger.warning(
+                "buyer_new_auto_enable_failed task_id=%s error=%s",
+                outcome.task_id,
+                sanitize_text(str(exc), max_length=300) or exc.__class__.__name__,
+            )
+            setup_errors.append("auto")
+
+    await message.answer(
+        format_buyer_new_request_result(
+            outcome,
+            watch_result=watch_result,
+            auto_task=auto_task,
+            setup_errors=setup_errors,
+        ),
+        disable_web_page_preview=True,
+    )
+
+
+@router.message(Command("send_1688_initial"))
+async def send_1688_initial_handler(message: Message) -> None:
+    task_id = _parse_task_id(_command_payload(message.text))
+    if task_id is None:
+        await message.answer(
+            "Формат: /send_1688_initial <task_id>\n"
+            "Пример: /send_1688_initial 1"
+        )
+        return
+
+    if _NEGOTIATE_1688_BROWSER_LOCK.locked():
+        await message.answer("Сейчас уже выполняется другая отправка в 1688. Попробуйте чуть позже.")
+        return
+
+    telegram_id = _telegram_id(message)
+    await _NEGOTIATE_1688_BROWSER_LOCK.acquire()
+    try:
+        chrome_lease = await chrome_heavy_job_guard.try_acquire(
+            chrome_job_type="manual_send_1688_initial",
+            task_id=task_id,
+            user_id=telegram_id,
+        )
+        if chrome_lease is None:
+            await message.answer(CHROME_HEAVY_JOB_SEND_BUSY_MESSAGE)
+            return
+        try:
+            approval = await issue_pending_1688_send_approval(
+                task_id=task_id,
+                telegram_user_id=telegram_id,
+            )
+            outcome = await send_1688_reply_service.send_latest_pending_reply(
+                task_id=task_id,
+                telegram_user_id=telegram_id,
+                approval_token=getattr(approval, "approval_token", None),
+                approval_revision=getattr(approval, "draft_revision", None),
+                approval_draft_hash=getattr(approval, "draft_hash", None),
+            )
+        finally:
+            chrome_lease.release()
+    finally:
+        _NEGOTIATE_1688_BROWSER_LOCK.release()
+
+    await local_owner_log_service.log_audit_from_message(
+        message,
+        event_type="1688_initial_message_retry_completed",
+        feature="automated_1688_negotiation",
+        command="/send_1688_initial",
+        status=outcome.final_result,
+        mode="browser_send_after_user_retry",
+        safe_guard_result="human_approved_send" if outcome.sent else "not_sent",
+        sanitized_error=outcome.error,
+        metadata={
+            "task_id": task_id,
+            "browser_profile_busy": outcome.browser_profile_busy,
+        },
+    )
+    await message.answer(
+        format_send_1688_reply_result(outcome),
+        disable_web_page_preview=True,
+    )
+
+
+@router.message(Command("diagnose_1688_chat"))
+async def diagnose_1688_chat_handler(message: Message) -> None:
+    task_id = _parse_task_id(_command_payload(message.text))
+    if task_id is None:
+        await message.answer("Format: /diagnose_1688_chat <task_id>")
+        return
+
+    telegram_id = _telegram_id(message)
+    if not local_owner_log_service.is_admin(telegram_id):
+        await message.answer("Access denied: admin only.")
+        return
+
+    chrome_lease = await chrome_heavy_job_guard.try_acquire(
+        chrome_job_type="owner_chat_open_diagnostic",
+        task_id=task_id,
+        user_id=telegram_id,
+    )
+    if chrome_lease is None:
+        await message.answer(CHROME_HEAVY_JOB_BUSY_MESSAGE)
+        return
+    try:
+        outcome = await chat_open_diagnostic_service.diagnose(
+            task_id=task_id,
+            telegram_user_id=telegram_id,
+        )
+    finally:
+        chrome_lease.release()
+    await message.answer(_format_chat_open_diagnostic_result(outcome), disable_web_page_preview=True)
+
+
+@router.message(Command("watch"))
+async def buyer_watch_handler(message: Message) -> None:
+    task_id = _parse_task_id(_command_payload(message.text))
+    if task_id is None:
+        await message.answer(BUYER_WATCH_HELP_MESSAGE)
+        return
+
+    outcome = await watch_1688_reply_service.enable_watch(
+        task_id=task_id,
+        telegram_user_id=_telegram_id(message),
+        notify_empty=BUYER_NOTIFY_EMPTY_EVERY,
+    )
+    await message.answer(format_buyer_watch_result(outcome), disable_web_page_preview=True)
+
+
+@router.message(Command("auto"))
+async def buyer_auto_handler(message: Message) -> None:
+    task_id = _parse_task_id(_command_payload(message.text))
+    if task_id is None:
+        await message.answer(BUYER_AUTO_HELP_MESSAGE)
+        return
+
+    await message.answer(
+        "Автоотправка отключена до внедрения проверенной политики. Выберите предпочтение: /negotiation_mode.",
+        disable_web_page_preview=True,
+    )
+
+
+@router.message(Command("stop"))
+async def buyer_stop_handler(message: Message) -> None:
+    payload = _command_payload(message.text)
+    task_id = _parse_task_id(payload)
+    if task_id is None:
+        if payload.strip():
+            await message.answer(BUYER_STOP_HELP_MESSAGE)
+            return
+        watches = await list_active_1688_reply_watches(telegram_user_id=_telegram_id(message), limit=1000)
+        await message.answer(format_buyer_stop_without_id(watches), disable_web_page_preview=True)
+        return
+
+    watch_result = await watch_1688_reply_service.disable_watch(
+        task_id=task_id,
+        telegram_user_id=_telegram_id(message),
+    )
+    task = await set_1688_auto_mode(
+        task_id=task_id,
+        telegram_user_id=_telegram_id(message),
+        enabled=False,
+    )
+    await message.answer(
+        format_buyer_stop_result(task_id=task_id, watch_result=watch_result, task=task),
+        disable_web_page_preview=True,
+    )
+
+
+@router.message(Command("my"))
+async def buyer_my_requests_handler(message: Message) -> None:
+    telegram_user_id = _telegram_id(message)
+    tasks = await list_negotiation_tasks_for_user(
+        telegram_id=telegram_user_id,
+        status_filter=None,
+        limit=BUYER_RECENT_REQUEST_FETCH_LIMIT,
+    )
+    watches = await list_active_1688_reply_watches(telegram_user_id=telegram_user_id, limit=1000)
+    auto_tasks = await list_auto_1688_tasks_for_user(telegram_user_id=telegram_user_id, limit=1000)
+    await message.answer(
+        format_buyer_my_requests(
+            tasks,
+            active_watches=watches,
+            auto_task_ids=_task_ids_from_objects(auto_tasks),
+        ),
+        disable_web_page_preview=True,
+    )
+
+
+@router.message(Command("status"))
+async def buyer_status_handler(message: Message) -> None:
+    telegram_user_id = _telegram_id(message)
+    watches = await list_active_1688_reply_watches(telegram_user_id=telegram_user_id, limit=1000)
+    auto_tasks = await list_auto_1688_tasks_for_user(telegram_user_id=telegram_user_id, limit=1000)
+    await message.answer(
+        format_buyer_status(watches, auto_task_ids=_task_ids_from_objects(auto_tasks)),
+        disable_web_page_preview=True,
+    )
+
+
+@router.message(Command("auto_1688_on"))
+async def auto_1688_on_handler(message: Message) -> None:
+    task_id = _parse_task_id(_command_payload(message.text))
+    if task_id is None:
+        await message.answer(
+            "Format: /auto_1688_on <task_id>\n"
+            "Example: /auto_1688_on 57"
+        )
+        return
+
+    task = await set_1688_auto_mode(
+        task_id=task_id,
+        telegram_user_id=_telegram_id(message),
+        enabled=False,
+    )
+    if task is None:
+        await message.answer(f"Task ID: {task_id}\nStatus: task_not_found")
+        return
+    await message.answer(
+        "Автоотправка пока недоступна. Предпочтение можно сохранить через /negotiation_mode; подтверждение сообщений остаётся обязательным."
+    )
+
+
+@router.message(Command("auto_1688_off"))
+async def auto_1688_off_handler(message: Message) -> None:
+    task_id = _parse_task_id(_command_payload(message.text))
+    if task_id is None:
+        await message.answer(
+            "Format: /auto_1688_off <task_id>\n"
+            "Example: /auto_1688_off 57"
+        )
+        return
+
+    task = await set_1688_auto_mode(
+        task_id=task_id,
+        telegram_user_id=_telegram_id(message),
+        enabled=False,
+    )
+    await message.answer(format_auto_1688_command_result(task_id=task_id, task=task, enabled=False))
+
+
+@router.message(Command("auto_1688_status"))
+async def auto_1688_status_handler(message: Message) -> None:
+    telegram_user_id = _telegram_id(message)
+    tasks = await list_auto_1688_tasks_for_user(telegram_user_id=telegram_user_id, limit=100)
+    watches = await list_active_1688_reply_watches(telegram_user_id=telegram_user_id, limit=1000)
+    watched_task_ids = {int(getattr(watch, "task_id", 0) or 0) for watch in watches}
+    await message.answer(
+        format_auto_1688_status(tasks, watched_task_ids=watched_task_ids),
+        disable_web_page_preview=True,
+    )
+
+
+@router.message(Command("watch_1688"))
+async def watch_1688_handler(message: Message) -> None:
+    parsed = _parse_watch_1688_payload(_command_payload(message.text))
+    if parsed is None:
+        await message.answer(
+            "Format: /watch_1688 <task_id> [notify_empty=N]\n"
+            "Example: /watch_1688 57 notify_empty=3"
+        )
+        return
+
+    task_id, notify_empty = parsed
+    outcome = await watch_1688_reply_service.enable_watch(
+        task_id=task_id,
+        telegram_user_id=_telegram_id(message),
+        notify_empty=notify_empty,
+    )
+    await message.answer(
+        format_watch_1688_command_result(outcome),
+        disable_web_page_preview=True,
+    )
+
+
+@router.message(Command("unwatch_1688"))
+async def unwatch_1688_handler(message: Message) -> None:
+    task_id = _parse_task_id(_command_payload(message.text))
+    if task_id is None:
+        await message.answer(
+            "Format: /unwatch_1688 <task_id>\n"
+            "Example: /unwatch_1688 57"
+        )
+        return
+
+    outcome = await watch_1688_reply_service.disable_watch(
+        task_id=task_id,
+        telegram_user_id=_telegram_id(message),
+    )
+    await message.answer(
+        format_watch_1688_command_result(outcome),
+        disable_web_page_preview=True,
+    )
+
+
+@router.message(Command("watch_1688_status"))
+async def watch_1688_status_handler(message: Message) -> None:
+    watches = await watch_1688_reply_service.list_user_watches(telegram_user_id=_telegram_id(message))
+    await message.answer(format_watch_1688_status(watches), disable_web_page_preview=True)
+
+
+@router.message(Command("repair_1688_chat_url"))
+async def repair_1688_chat_url_handler(message: Message) -> None:
+    task_id = _parse_task_id(_command_payload(message.text))
+    if task_id is None:
+        await message.answer(
+            "Format: /repair_1688_chat_url <task_id>\n"
+            "Example: /repair_1688_chat_url 55"
+        )
+        return
+
+    outcome = await repair_1688_chat_url_service.repair_chat_url(
+        task_id=task_id,
+        telegram_user_id=_telegram_id(message),
+    )
+    await local_owner_log_service.log_audit_from_message(
+        message,
+        event_type="1688_repair_chat_url_completed",
+        feature="automated_1688_negotiation",
+        command="/repair_1688_chat_url",
+        status=outcome.final_result,
+        mode="browser_read_only",
+        supplier_url=outcome.product_url,
+        safe_guard_result="read_only_no_send",
+        sanitized_error=outcome.error,
+        metadata={
+            "task_id": task_id,
+            "offer_id": outcome.offer_id,
+            "previous_url_type": outcome.previous_url_type,
+            "strict_chat_url_valid": outcome.strict_chat_url_valid,
+            "saved_to_db": outcome.saved_to_db,
+            "matching_profile_process_count": outcome.matching_profile_process_count,
+            "browser_profile_busy": outcome.browser_profile_busy,
+            "no_message_sent": True,
+        },
+    )
+    await message.answer(format_repair_1688_chat_url_result(outcome), disable_web_page_preview=True)
+
+
+@router.message(Command("negotiation_summary"))
+async def negotiation_summary_handler(message: Message) -> None:
+    _log_negotiation_summary("[NEGOTIATION_SUMMARY] handler_reached=true")
+    parsed = _parse_summary_task_id(_command_payload(message.text))
+    if parsed[1] == "missing":
+        _log_negotiation_summary_empty(task_id="missing")
+        await message.answer(
+            "Format: /negotiation_summary <task_id>\n"
+            "Example: /negotiation_summary 45"
+        )
+        return
+    if parsed[1] == "invalid" or parsed[0] is None:
+        _log_negotiation_summary_empty(task_id="invalid")
+        await message.answer(
+            "Task ID must be a positive number.\n"
+            "Format: /negotiation_summary <task_id>"
+        )
+        return
+
+    outcome = await negotiation_summary_service.build_summary(
+        task_id=parsed[0],
+        telegram_user_id=_telegram_id(message),
+    )
+    await message.answer(outcome.telegram_text, disable_web_page_preview=True)
+
+
+@router.message(Command("summary_1688"))
+async def summary_1688_handler(message: Message) -> None:
+    parsed = _parse_summary_task_id(_command_payload(message.text))
+    if parsed[1] == "missing":
+        await message.answer(
+            "Format: /summary_1688 <task_id>\n"
+            "Example: /summary_1688 72"
+        )
+        return
+    if parsed[1] == "invalid" or parsed[0] is None:
+        await message.answer(
+            "Task ID must be a positive number.\n"
+            "Format: /summary_1688 <task_id>"
+        )
+        return
+
+    outcome = await negotiation_summary_service.build_1688_summary(
+        task_id=parsed[0],
+        telegram_user_id=_telegram_id(message),
+    )
+    await message.answer(outcome.telegram_text, disable_web_page_preview=True)
+
+
+@router.message(Command("negotiate_1688"))
+async def negotiate_1688_handler(message: Message) -> None:
+    print("[TRACE] negotiate_1688 handler reached", flush=True)
+    print(f"[TRACE] negotiate_1688 raw_text={message.text!r}", flush=True)
+    telegram_id = _telegram_id(message)
+    username = _username(message)
+    force, payload = _extract_force_flag(_command_payload(message.text))
+    parsed = _parse_payload(payload)
+    if not parsed:
+        await local_owner_log_service.log_audit_from_message(
+            message,
+            event_type="1688_negotiation_invalid_command",
+            feature="automated_1688_negotiation",
+            command="/negotiate_1688",
+            status="blocked",
+            safe_guard_result="invalid_input",
+        )
+        await message.answer(
+            "Format: /negotiate_1688 <1688_url> <conditions>\n"
+            "Example: /negotiate_1688 https://detail.1688.com/offer/123.html consoles, 100pcs, free shipping"
+        )
+        return
+
+    product_url, conditions = parsed
+    safe_conditions = sanitize_text(conditions, max_length=2000) or ""
+
+    if _NEGOTIATE_1688_BROWSER_LOCK.locked():
+        await local_owner_log_service.log_audit_from_message(
+            message,
+            event_type="1688_negotiation_first_message_blocked",
+            feature="automated_1688_negotiation",
+            command="/negotiate_1688",
+            status="blocked",
+            mode="browser",
+            supplier_url=product_url,
+            safe_guard_result="negotiation_already_running",
+        )
+        await message.answer(
+            "Result: negotiation_already_running\n"
+            "A 1688 browser negotiation is already running. Please wait for it to finish and try again.",
+            disable_web_page_preview=True,
+        )
+        return
+
+    await _NEGOTIATE_1688_BROWSER_LOCK.acquire()
+    try:
+        outcome = await negotiation_first_message_service.send_first_message(
+            telegram_id=telegram_id,
+            username=username,
+            product_url=product_url,
+            instruction=safe_conditions,
+            force=force,
+        )
+    finally:
+        _NEGOTIATE_1688_BROWSER_LOCK.release()
+    await local_owner_log_service.log_audit_from_message(
+        message,
+        event_type="1688_negotiation_first_message_completed",
+        feature="automated_1688_negotiation",
+        command="/negotiate_1688",
+        status=outcome.status,
+        mode="browser",
+        supplier_url=product_url,
+        safe_guard_result="not_applicable",
+        sanitized_error=outcome.last_error,
+        metadata={
+            "task_id": outcome.task_id,
+            "supplier_chat_url_saved": bool(outcome.supplier_chat_url),
+            "message_strategy": outcome.message_strategy,
+            "duplicate_risk": outcome.duplicate_risk,
+            "duplicate_blocked": outcome.duplicate_blocked,
+            "matching_profile_process_count": outcome.matching_profile_process_count,
+            "browser_profile_busy": outcome.browser_profile_busy,
+            "browser_start_reason": getattr(outcome, "browser_start_reason", None),
+            "primary_startup_error": getattr(outcome, "primary_startup_error", None),
+            "fallback_startup_error": getattr(outcome, "fallback_startup_error", None),
+            "cleanup_attempted": bool(getattr(outcome, "cleanup_attempted", False)),
+            "cleanup_killed_process_count": int(getattr(outcome, "cleanup_killed_process_count", 0) or 0),
+            "cleanup_killed_process_ids": list(getattr(outcome, "cleanup_killed_process_ids", ()) or ()),
+            "no_message_sent": outcome.last_error in {"browser_profile_busy", "browser_start_failed"},
+        },
+    )
+
+    await message.answer(
+        format_negotiation_first_message_result(outcome),
+        disable_web_page_preview=True,
+    )
+
+
+@router.message(Command("negotiation_status"))
+async def negotiation_status_handler(message: Message) -> None:
+    task_id = _parse_task_id(_command_payload(message.text))
+    if task_id is None:
+        await message.answer("Format: /negotiation_status <task_id>")
+        return
+
+    task = await get_negotiation_task(task_id=task_id)
+    found = task is not None
+    logger.info("[NEGOTIATION_STATUS] task_id=%s found=%s", task_id, str(found).lower())
+    if task is None:
+        await message.answer(f"Task ID: {task_id}\nStatus: not_found")
+        return
+
+    await message.answer(format_negotiation_status(task), disable_web_page_preview=True)
+
+
+@router.message(Command("negotiation_list"))
+async def negotiation_list_handler(message: Message) -> None:
+    telegram_id = _telegram_id(message)
+    status_filter = _parse_list_status_filter(_command_payload(message.text))
+    if status_filter == "invalid":
+        _log_negotiation_list(telegram_id=telegram_id, count=0, status_filter="invalid")
+        await message.answer("Format: /negotiation_list [sent|needs_review|failed]")
+        return
+
+    tasks = await list_negotiation_tasks_for_user(
+        telegram_id=telegram_id,
+        status_filter=status_filter,
+        limit=10,
+    )
+    _log_negotiation_list(
+        telegram_id=telegram_id,
+        count=len(tasks),
+        status_filter=status_filter or "none",
+    )
+    await message.answer(
+        format_negotiation_list(tasks, status_filter=status_filter),
+        disable_web_page_preview=True,
+    )
+
+
+@router.message(Command("negotiation_check"))
+async def negotiation_check_handler(message: Message) -> None:
+    task_id = _parse_task_id(_command_payload(message.text))
+    if task_id is None:
+        await message.answer("Format: /negotiation_check <task_id>")
+        return
+
+    outcome = await negotiation_check_service.check_task(
+        task_id=task_id,
+        telegram_user_id=_telegram_id(message),
+    )
+    await local_owner_log_service.log_audit_from_message(
+        message,
+        event_type="1688_negotiation_check_completed",
+        feature="automated_1688_negotiation",
+        command="/negotiation_check",
+        status=outcome.status,
+        mode="browser",
+        supplier_url=_product_url(outcome.task) if outcome.task is not None else None,
+        safe_guard_result="read_only_no_send",
+        sanitized_error=outcome.error,
+        metadata={
+            "task_id": task_id,
+            "manual_required": outcome.manual_required,
+            "decision": outcome.analysis.decision if outcome.analysis else None,
+        },
+    )
+    await message.answer(format_negotiation_check_result(outcome), disable_web_page_preview=True)
+
+
+def _command_payload(text: str | None) -> str:
+    if not text:
+        return ""
+    parts = text.split(maxsplit=1)
+    return parts[1].strip() if len(parts) > 1 else ""
+
+
+def _extract_force_flag(payload: str) -> tuple[bool, str]:
+    force = bool(re.search(r"(?<!\S)--force(?!\S)", payload or ""))
+    cleaned = re.sub(r"(?<!\S)--force(?!\S)", " ", payload or "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return force, cleaned
+
+
+def _parse_payload(payload: str) -> tuple[str, str] | None:
+    match = URL_1688_RE.search(payload.strip())
+    if not match:
+        return None
+
+    url = match.group(0).rstrip(").,]")
+    if not url.lower().startswith(("http://", "https://")):
+        url = f"https://{url}"
+    if not _is_allowed_1688_url(url):
+        return None
+
+    conditions = (payload[: match.start()] + " " + payload[match.end() :]).strip()
+    if len(conditions) < 3:
+        return None
+
+    return url, conditions
+
+
+def _parse_task_id(payload: str) -> int | None:
+    value = (payload or "").strip()
+    if not value.isdigit():
+        return None
+    return int(value)
+
+
+def _parse_watch_1688_payload(payload: str) -> tuple[int, int | None] | None:
+    parts = (payload or "").strip().split()
+    if len(parts) not in {1, 2}:
+        return None
+    if not parts[0].isdigit():
+        return None
+    task_id = int(parts[0])
+    if len(parts) == 1:
+        return task_id, None
+
+    match = re.fullmatch(r"notify_empty=(\d+)", parts[1], flags=re.IGNORECASE)
+    if not match:
+        return None
+    notify_empty = int(match.group(1))
+    if notify_empty <= 0:
+        return None
+    return task_id, notify_empty
+
+
+def _parse_check_1688_reply_payload(payload: str) -> tuple[int, bool] | None:
+    parts = (payload or "").strip().split()
+    if len(parts) not in {1, 2}:
+        return None
+    if not parts[0].isdigit():
+        return None
+    if len(parts) == 1:
+        return int(parts[0]), False
+    flag = parts[1].casefold()
+    if flag not in {"force", "--force"}:
+        return None
+    return int(parts[0]), True
+
+
+def _parse_summary_task_id(payload: str) -> tuple[int | None, str | None]:
+    value = (payload or "").strip()
+    if not value:
+        return None, "missing"
+    if not value.isdigit():
+        return None, "invalid"
+    task_id = int(value)
+    if task_id <= 0:
+        return None, "invalid"
+    return task_id, None
+
+
+def _parse_reply_payload(payload: str) -> tuple[int, str, bool] | None:
+    """Parse the legacy command without assigning meaning to its free text.
+
+    Returns (task_id, ignored_legacy_text, send_requested) or None.
+    """
+    text = (payload or "").strip()
+    if not text:
+        return None
+
+    # Extract --send flag
+    send_requested = bool(re.search(r"(?<!\S)--send(?!\S)", text))
+    text = re.sub(r"(?<!\S)--send(?!\S)", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+
+    parts = text.split(maxsplit=1)
+    if not parts:
+        return None
+
+    if not parts[0].isdigit():
+        return None
+
+    task_id = int(parts[0])
+    return task_id, (parts[1].strip() if len(parts) > 1 else ""), send_requested
+
+
+def _parse_list_status_filter(payload: str) -> str | None:
+    value = (payload or "").strip().lower()
+    if not value:
+        return None
+    return value if value in NEGOTIATION_LIST_STATUS_FILTERS else "invalid"
+
+
+def _format_negotiation_reply_result(outcome) -> str:
+    """Format the legacy-command retirement redirect without draft content."""
+    task_id = int(getattr(outcome, "task_id", 0) or 0)
+    send_note = (
+        "\n\nThe legacy --send flag is inactive. "
+        "Use /send_1688_reply only after reviewing the current pending draft."
+        if bool(getattr(outcome, "send_requested", False))
+        else ""
+    )
+    return (
+        f"Task ID: {task_id}\n"
+        "Status: legacy_command_retired\n\n"
+        "This legacy command no longer creates negotiation drafts or sends supplier messages.\n"
+        "Run the canonical workflow:\n"
+        f"/check_1688_reply {task_id}\n"
+        f"/pending_1688_reply {task_id}\n"
+        f"/send_1688_reply {task_id}"
+        f"{send_note}"
+    )
+
+
+def format_check_1688_reply_result(outcome: Check1688ReplyOutcome) -> str:
+    if outcome.final_result == "task_not_found":
+        return f"Task ID: {outcome.task_id}\nResult: task_not_found"
+
+    if outcome.final_result == "browser_profile_busy":
+        return BROWSER_PROFILE_BUSY_MESSAGE
+
+    if outcome.final_result in {"supplier_chat_url_missing", "supplier_chat_url_invalid"}:
+        return "This task has no valid saved supplier chat URL. Run /repair_1688_chat_url <task_id> first. No message was sent."
+
+    if outcome.final_result in {"chat_not_loaded", "chat_not_ready"}:
+        return (
+            f"Task ID: {outcome.task_id}\n"
+            "Status: chat_not_loaded\n\n"
+            "Chat opened, but the conversation did not fully load yet. "
+            "No message was sent. Please retry in a minute."
+        )
+
+    if outcome.final_result in {
+        "chat_open_failed",
+        "login_required",
+        "manual_action_required",
+        "extraction_failed",
+    }:
+        return (
+            f"Task ID: {outcome.task_id}\n"
+            f"Result: {outcome.final_result}\n"
+            f"Reason: {outcome.error or outcome.final_result}\n"
+            "No message was sent."
+        )
+
+    if outcome.final_result == "no_new_reply":
+        if outcome.canonical_state is not None:
+            return (
+                "Новых ответов после последней проверки нет.\n"
+                "Показываю актуальный разбор переговоров.\n\n"
+                + format_1688_deal_brief(outcome, include_event_header=False)
+            )
+        return (
+            f"Task ID: {outcome.task_id}\n"
+            "Status: canonical_state_unavailable\n\n"
+            "Canonical negotiation state is unavailable, so no legacy commercial reconstruction "
+            "or supplier draft is shown.\n"
+            f"Run /check_1688_reply {outcome.task_id} to refresh canonical state.\n\n"
+            "No message was sent."
+        )
+
+    if outcome.final_result == FINAL_PLATFORM_WAIT_NOTICE:
+        supplier_line = f"Supplier: {outcome.supplier_name}\n" if outcome.supplier_name else ""
+        offer_line = f"Offer ID: {outcome.offer_id}\n" if outcome.offer_id else ""
+        translation = outcome.translation_ru or PLATFORM_WAIT_NOTICE_EXPLANATION_RU
+        return (
+            "Platform notice detected.\n\n"
+            f"Task ID: {outcome.task_id}\n"
+            f"{supplier_line}"
+            f"{offer_line}"
+            "\n"
+            "Original:\n"
+            f"{outcome.original_text or ''}\n\n"
+            "Translation:\n"
+            f"{translation}\n\n"
+            f"{PLATFORM_WAIT_NOTICE_EXPLANATION_RU}\n"
+            f"{PLATFORM_WAIT_NOTICE_NO_DETAILS_RU}\n\n"
+            "No message was sent."
+        )
+
+    if outcome.final_result == "reply_found":
+        return format_1688_deal_brief(outcome)
+
+    return (
+        f"Task ID: {outcome.task_id}\n"
+        f"Result: {outcome.final_result or 'unknown'}\n"
+        "No message was sent."
+    )
+
+
+def format_connect_1688_result(session: User1688SessionView) -> str:
+    auth_link = str(session.latest_auth_link or "").strip() or "(auth link unavailable)"
+    expires_at = _datetime_short_text(session.latest_auth_session_expires_at) or "unknown"
+    return "\n".join(
+        (
+            "Your personal 1688 profile is prepared",
+            "Login link:",
+            auth_link,
+            "",
+            f"Expiration time: {expires_at} UTC",
+            "Warning: open this link only through a reachable public VPS/domain URL.",
+            "Check status: /browser_status_1688",
+        )
+    )
+
+
+def build_connect_1688_keyboard(auth_link: str | None) -> InlineKeyboardMarkup | None:
+    link = str(auth_link or "").strip()
+    if not _is_public_https_auth_link(link):
+        return None
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=CONNECT_1688_AUTH_BUTTON_TEXT, url=link)],
+        ]
+    )
+
+
+def format_negotiation_mode_result(
+    resolution: object,
+    *,
+    saved: bool = False,
+    task_id: int | None = None,
+) -> str:
+    mode = str(getattr(resolution, "mode", "manual") or "manual")
+    scope = f"для заявки #{task_id}" if task_id is not None else "для новых переговоров"
+    lines = [f"Текущий режим {scope}: {mode}."]
+    if saved:
+        if mode in {"assisted", "autopilot"}:
+            lines.append(
+                "Предпочтение сохранено. Автоматическая отправка пока не включена: "
+                "до готовности классификатора все сообщения требуют подтверждения."
+            )
+        else:
+            lines.append("Предпочтение сохранено. Каждое сообщение поставщику требует подтверждения.")
+    lines.extend(
+        [
+            "",
+            "Manual — каждое сообщение отправляется только после подтверждения.",
+            "Assisted — сохранён для будущих низкорисковых ответов; сейчас подтверждение обязательно.",
+            "Autopilot — сохранён для будущих переговоров в заданных лимитах; сейчас подтверждение обязательно.",
+            "",
+            "Выбрать режим: /negotiation_mode manual, /negotiation_mode assisted или /negotiation_mode autopilot.",
+            "Для одной заявки: /negotiation_mode <номер> <режим>.",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def format_user_1688_status(session: User1688SessionView) -> str:
+    status = str(session.auth_status or "not_connected")
+    status_text = USER_1688_AUTH_STATUS_LABELS_RU.get(status, status)
+    lines = [
+        f"Статус 1688: {status_text}",
+        "Режим профиля: только личный аккаунт.",
+        f"Профиль: {session.profile_dir}",
+    ]
+    auth_link_status = _format_latest_auth_link_status(session)
+    if auth_link_status:
+        lines.append(f"Р’СЂРµРјРµРЅРЅР°СЏ СЃСЃС‹Р»РєР°: {auth_link_status}")
+    if auth_link_status:
+        lines[-1] = _repair_inserted_text(lines[-1])
+    if _latest_auth_session_is_active(session) and _current_1688_auth_base_is_local():
+        lines.append(LOCAL_1688_STATUS_AUTH_LINK_WARNING)
+    if status == "failed" and session.last_auth_error:
+        lines.append(f"Ошибка: {_one_line_text(session.last_auth_error, max_length=500)}")
+    return "\n".join(lines)
+
+
+def format_disconnect_1688_result(session: User1688SessionView) -> str:
+    return DISCONNECT_1688_MESSAGE
+
+
+def format_revoke_1688_auth_link_result(revoked_count: int) -> str:
+    if revoked_count > 0:
+        return REVOKE_1688_AUTH_LINK_MESSAGE
+    return "РђРєС‚РёРІРЅС‹С… РІСЂРµРјРµРЅРЅС‹С… СЃСЃС‹Р»РѕРє 1688 РЅРµС‚. Р›РёС‡РЅС‹Р№ РїСЂРѕС„РёР»СЊ 1688 РЅРµ РѕС‚РєР»СЋС‡РµРЅ."
+
+
+def format_pending_1688_reply_result(
+    *,
+    task_id: int,
+    task: object | None,
+    pending: dict[str, object] | None,
+) -> str:
+    if task is None:
+        return f"Task ID: {task_id}\nStatus: task_not_found"
+
+    validated_pending = validate_pending_1688_reply_suggestion(
+        task=task,
+        pending=pending,
+        task_id=task_id,
+    )
+    if validated_pending is None:
+        return (
+            f"Task ID: {task_id}\n"
+            "Status: no_valid_pending_reply\n\n"
+            "Нет целостного сохранённого черновика для отправки.\n"
+            f"Сначала выполните /check_1688_reply {task_id}.\n\n"
+            "No browser was opened. No message was sent."
+        )
+
+    canonical_state = _canonical_state_for_pending(task=task, task_id=task_id)
+    if canonical_state is None:
+        return (
+            f"Task ID: {task_id}\n"
+            "Status: canonical_state_unavailable\n\n"
+            "Каноническое состояние переговоров недоступно, поэтому черновик не показан.\n"
+            f"Выполните /check_1688_reply {task_id} для обновления.\n\n"
+            "No browser was opened. No message was sent."
+        )
+
+    view = build_canonical_deal_brief_view(
+        state=canonical_state,
+        authoritative_suggested_reply_zh=validated_pending["suggested_reply_text"],
+        read_only_note="Браузер не открывался. Сообщение поставщику не отправлялось.",
+    )
+    return format_1688_deal_brief(view)
+
+
+def _canonical_state_for_pending(*, task: object, task_id: int) -> NegotiationMemory | None:
+    state = parse_negotiation_memory(getattr(task, "negotiation_memory_json", None))
+    if (
+        state.schema_version != CANONICAL_NEGOTIATION_SCHEMA_VERSION
+        or state.task_id != task_id
+        or state.revision <= 0
+        or state.negotiation_status
+        not in {"needs_clarification", "needs_review", "requirements_confirmed"}
+        or not state.recommendation
+    ):
+        return None
+    return state
+
+
+def format_send_1688_reply_result(outcome: Send1688ReplyOutcome) -> str:
+    if outcome.final_result == "sent":
+        task = outcome.task
+        return (
+            f"Task ID: {outcome.task_id}\n"
+            "Status: sent\n"
+            f"Supplier: {_supplier_text(task) if task is not None else 'unknown'}\n"
+            f"Offer ID: {_offer_id_for_pending_task(task) if task is not None else 'unknown'}\n\n"
+            f"Message sent to supplier: {outcome.message}\n\n"
+            "Message was sent after user approval."
+        )
+
+    if outcome.final_result == "task_not_found":
+        return f"Task ID: {outcome.task_id}\nStatus: task_not_found\n\nNo message was sent."
+
+    if outcome.final_result == "no_pending_reply":
+        return (
+            f"Task ID: {outcome.task_id}\n"
+            "Status: no_pending_reply\n\n"
+            f"No saved pending suggested reply exists. Run /check_1688_reply {outcome.task_id} first.\n"
+            "No message was sent."
+        )
+
+    if outcome.final_result == "empty_pending_reply":
+        return (
+            f"Task ID: {outcome.task_id}\n"
+            "Status: empty_pending_reply\n\n"
+            "Saved suggested reply is empty.\n"
+            "No message was sent."
+        )
+
+    if outcome.final_result == "already_sent":
+        return (
+            f"Task ID: {outcome.task_id}\n"
+            "Status: already_sent\n\n"
+            "Latest saved suggested reply is already marked sent.\n"
+            "No message was sent."
+        )
+
+    if outcome.final_result == "browser_profile_busy":
+        if outcome.error == "profile_lock_busy":
+            return (
+                f"Task ID: {outcome.task_id}\n"
+                "Status: browser_profile_busy\n\n"
+                f"{BROWSER_PROFILE_LOCK_BUSY_MESSAGE}"
+            )
+        return (
+            f"Task ID: {outcome.task_id}\n"
+            "Status: browser_profile_busy\n\n"
+            f"{BROWSER_PROFILE_BUSY_MESSAGE}"
+        )
+
+    if outcome.final_result == "login_required":
+        return (
+            f"Task ID: {outcome.task_id}\n"
+            "Status: login_required\n\n"
+            "1688 requires authorization. Please login manually, then retry /send_1688_reply.\n"
+            "No message was sent."
+        )
+
+    if outcome.final_result == "chat_not_loaded_retry_later":
+        return (
+            f"Task ID: {outcome.task_id}\n"
+            "Status: chat_not_loaded_retry_later\n\n"
+            "Chat opened, but the conversation did not fully load yet. "
+            "No message was sent. Please retry in a minute."
+        )
+
+    if outcome.final_result in {
+        SEND_1688_STOPPED_BEFORE_SEND,
+        SEND_1688_AUTO_DISABLED_BEFORE_SEND,
+        SEND_1688_WATCH_DISABLED_BEFORE_SEND,
+        SEND_1688_TASK_NOT_ACTIVE_BEFORE_SEND,
+        SEND_1688_TASK_NOT_FOUND_BEFORE_SEND,
+    }:
+        return (
+            f"Task ID: {outcome.task_id}\n"
+            f"Status: {outcome.final_result}\n\n"
+            "Автоотправка отменена: заявка уже остановлена или автоответы выключены.\n"
+            "No message was sent."
+        )
+
+    reason = sanitize_text(outcome.error or outcome.final_result, max_length=500) or "unknown"
+    return (
+        f"Task ID: {outcome.task_id}\n"
+        f"Status: {outcome.final_result or 'send_failed'}\n"
+        f"Reason: {reason}\n"
+        "No message was sent."
+    )
+
+
+def format_send_1688_reply_preflight_result(outcome: Send1688ReplyPreflightResult) -> str:
+    return "\n".join(
+        (
+            f"Task ID: {outcome.task_id}",
+            f"Status: {outcome.outcome}",
+            f"Canonical profile: {'yes' if outcome.canonical_profile else 'no'}",
+            f"Strict chat: {'yes' if outcome.strict_chat_valid else 'no'}",
+            f"Conversation readable: {'yes' if outcome.conversation_readable else 'no'}",
+            f"Composer ready: {'yes' if outcome.composer_present else 'no'}",
+            f"Browser cleanup: {'yes' if outcome.cleanup_succeeded else 'no'}",
+            f"Would require mutation next: {'yes' if outcome.would_require_mutation_next else 'no'}",
+            "No message was sent.",
+        )
+    )
+
+
+def format_auto_1688_command_result(*, task_id: int, task: object | None, enabled: bool) -> str:
+    if task is None:
+        return f"Task ID: {task_id}\nStatus: task_not_found"
+
+    if enabled:
+        return (
+            f"Task ID: {task_id}\n"
+            "Status: auto_enabled\n"
+            "Auto mode is enabled with safety gates. Pause state was cleared."
+        )
+
+    return f"Task ID: {task_id}\nStatus: auto_disabled"
+
+
+def _format_chat_open_diagnostic_result(outcome: ChatOpenDiagnosticOutcome) -> str:
+    if outcome.final_result == "task_not_found":
+        return f"Task ID: {outcome.task_id}\nResult: task_not_found"
+    if outcome.final_result == "forbidden":
+        return f"Task ID: {outcome.task_id}\nResult: forbidden"
+    no_send_flags = outcome.no_send_flags or {}
+    no_send_intact = bool(no_send_flags.get("diagnostic_mode")) and not any(
+        value for key, value in no_send_flags.items() if key != "diagnostic_mode"
+    )
+    lines = [
+        f"Task ID: {outcome.task_id}",
+        f"Result: {outcome.final_result}",
+        f"No-send guard: {'intact' if no_send_intact else 'failed'}",
+        f"Browser closed: {'yes' if outcome.browser_closed else 'no'}",
+    ]
+    if outcome.diagnostic_id:
+        lines.append(f"Diagnostics: {outcome.diagnostic_id}")
+    if outcome.error:
+        lines.append(f"Error category: {outcome.error}")
+    return "\n".join(lines)
+
+
+def format_auto_1688_status(tasks: list[object], *, watched_task_ids: set[int] | None = None) -> str:
+    if not tasks:
+        return "No 1688 auto-enabled tasks."
+
+    watched = watched_task_ids or set()
+    lines = ["Auto-enabled 1688 tasks:"]
+    for task in tasks:
+        task_id = int(getattr(task, "task_id", 0) or 0)
+        watch_state = "enabled" if task_id in watched else "disabled"
+        pause_reason = _one_line_text(getattr(task, "auto_1688_paused_reason", None), max_length=500)
+        last_status = _one_line_text(getattr(task, "last_negotiation_status", None), max_length=200)
+        auto_state = "paused" if pause_reason else "enabled"
+        lines.extend(
+            [
+                "",
+                f"Task ID: {task_id}",
+                f"Supplier: {_supplier_text(task)}",
+                f"Offer ID: {_offer_id_for_pending_task(task)}",
+                f"Watch: {watch_state}",
+                f"Auto: {auto_state}",
+            ]
+        )
+        if pause_reason:
+            lines.extend(
+                [
+                    f"Pause reason: {pause_reason}",
+                    f"Last negotiation status: {last_status or 'unknown'}",
+                ]
+            )
+    return "\n".join(lines)
+
+
+def _format_buyer_watch_limit_reached(result: object) -> str:
+    decision = getattr(result, "limit_decision", None)
+    max_allowed = int(getattr(decision, "max_allowed", 3) or 3)
+    return BUYER_WATCH_LIMIT_REACHED_MESSAGE.format(max_allowed=max_allowed)
+
+
+def format_buyer_new_request_result(
+    outcome: NegotiationFirstMessageOutcome,
+    *,
+    watch_result: object | None = None,
+    auto_task: object | None = None,
+    setup_errors: list[str] | None = None,
+) -> str:
+    task_id = int(getattr(outcome, "task_id", 0) or 0)
+    if getattr(outcome, "duplicate_blocked", False):
+        return (
+            f"Заявка #{task_id} уже есть.\n"
+            "Повторное сообщение поставщику не отправлял.\n\n"
+            "/my - мои заявки\n"
+            "/status - что сейчас делает бот"
+        )
+
+    if getattr(outcome, "last_error", None) == "browser_profile_busy":
+        return (
+            "Не смог запустить новую заявку: 1688 уже открыт для этого профиля.\n"
+            "Закройте окно Chrome с этим профилем и повторите /new."
+        )
+
+    if getattr(outcome, "last_error", None) == "browser_start_failed":
+        return (
+            f"Заявка #{task_id} создана, но я не смог открыть Chrome для 1688.\n"
+            "Сообщение поставщику не отправлено."
+        )
+
+    if getattr(outcome, "last_error", None) == "approval_required":
+        return (
+            f"Заявка #{task_id} создана.\n"
+            "Черновик первого сообщения сохранён, но ничего не было отправлено.\n\n"
+            f"Черновик на китайском:\n{getattr(outcome, 'sent_message_zh', None) or ''}\n\n"
+            f"Проверьте текст и подтвердите отправку: /send_1688_initial {task_id}"
+        )
+
+    if not _buyer_defaults_allowed_for_new_request(outcome):
+        status = _one_line_text(getattr(outcome, "status", None), max_length=100) or "не запущена"
+        last_error = _one_line_text(getattr(outcome, "last_error", None), max_length=200)
+        if last_error == "login_required":
+            return (
+                f"Заявка #{task_id} создана, но сообщение поставщику пока не отправлено.\n"
+                f"Статус: {status}.\n\n"
+                "Сначала авторизуйтесь в открытом окне 1688, затем повторите отправку:\n"
+                f"/send_1688_initial {task_id}"
+            )
+        if not last_error.startswith("planner_"):
+            return (
+                f"Заявка #{task_id} создана, но сообщение поставщику пока не отправлено.\n"
+                f"Статус: {status}.\n\n"
+                "После устранения причины повторите отправку:\n"
+                f"/send_1688_initial {task_id}"
+            )
+        return (
+            f"Заявка #{task_id} создана, но сообщение поставщику пока не отправлено.\n"
+            f"Статус: {status}.\n\n"
+            f"Заявка требует ручной проверки: /negotiation_status {task_id}"
+        )
+
+    watch_status = getattr(watch_result, "status", None)
+    watch_enabled = bool(watch_result is not None and watch_status in {"watch_enabled", "already_watched"})
+    auto_enabled = bool(auto_task is not None and getattr(auto_task, "auto_1688_enabled", True))
+    setup_errors = setup_errors or []
+    watch_limit_reached = watch_status == "watch_limit_reached"
+
+    lines = [
+        f"Заявка #{task_id} создана.",
+        (
+            "Я написал поставщику. Слежение для новой заявки не включено."
+            if watch_limit_reached
+            else "Я написал поставщику и буду следить за ответом. Когда будет важно - напишу."
+        ),
+        "",
+        f"Слежение: {'включено' if watch_enabled else 'не включено'}",
+        f"Автоответы: {'включены' if auto_enabled else 'не включены'}",
+        "Пустыми проверками спамить не буду.",
+    ]
+    if watch_limit_reached:
+        lines.extend(["", _format_buyer_watch_limit_reached(watch_result)])
+    if setup_errors:
+        lines.extend(
+            [
+                "",
+                f"Если нужно, включите вручную: /watch {task_id} и /auto {task_id}",
+            ]
+        )
+    return "\n".join(lines)
+
+
+def format_buyer_watch_result(result: object) -> str:
+    task_id = int(getattr(result, "task_id", 0) or 0)
+    status = getattr(result, "status", None)
+    if status in {"watch_enabled", "already_watched"}:
+        return (
+            f"Слежение включено для заявки #{task_id}.\n"
+            "Я буду сам проверять поставщика. Если он ответит - сразу пришлю результат.\n"
+            "Пустыми проверками спамить не буду."
+        )
+    if status == "watch_limit_reached":
+        return _format_buyer_watch_limit_reached(result)
+    if status == "task_not_found":
+        return f"Заявка #{task_id} не найдена."
+    return f"Не удалось включить слежение для заявки #{task_id}."
+
+
+def format_buyer_auto_result(*, task_id: int, task: object | None) -> str:
+    if task is None:
+        return f"Заявка #{task_id} не найдена."
+    return (
+        f"Автоответы включены для заявки #{task_id}.\n"
+        "Если поставщик ответит неполно, я сам задам безопасный уточняющий вопрос."
+    )
+
+
+def format_buyer_stop_result(*, task_id: int, watch_result: object | None, task: object | None) -> str:
+    watch_status = getattr(watch_result, "status", None)
+    if task is None and watch_status == "not_watched":
+        return f"Заявка #{task_id} не найдена или уже остановлена."
+    return (
+        f"Остановил заявку #{task_id}.\n"
+        "Я больше не буду проверять этого поставщика и отправлять автоответы."
+    )
+
+
+def format_buyer_stop_without_id(watches: list[object]) -> str:
+    active = _buyer_active_watches(watches)
+    if not active:
+        return "Сейчас нет активных заявок под слежением."
+
+    if len(active) == 1:
+        task_id = _object_task_id(active[0])
+        return f"У тебя активна заявка #{task_id}. Чтобы остановить её, отправь /stop {task_id}"
+
+    lines = ["Какую заявку остановить?"]
+    for watch in active[:BUYER_VISIBLE_REQUEST_LIMIT]:
+        task_id = _object_task_id(watch)
+        lines.append(f"#{task_id} — /stop {task_id}")
+    hidden_count = len(active) - BUYER_VISIBLE_REQUEST_LIMIT
+    if hidden_count > 0:
+        lines.append(f"Ещё {hidden_count} скрыто. Открой /my, чтобы выбрать нужную заявку.")
+    return "\n".join(lines)
+
+
+def format_buyer_my_requests(
+    tasks: list[object],
+    *,
+    active_watches: list[object],
+    auto_task_ids: set[int],
+    visible_limit: int = BUYER_VISIBLE_REQUEST_LIMIT,
+) -> str:
+    active = _buyer_active_watches(active_watches)
+    recent = _buyer_recent_tasks_excluding_active(tasks, active)
+    total_count = len(active) + len(recent)
+    if total_count == 0:
+        return (
+            "У вас пока нет заявок.\n"
+            "Создайте заявку: /new <ссылка> <что узнать>"
+        )
+
+    lines: list[str] = []
+    visible_count = 0
+    if active:
+        lines.append("Ваши активные заявки:")
+        for watch in active:
+            if visible_count >= visible_limit:
+                break
+            lines.append(_buyer_request_line_from_watch(watch, auto_task_ids=auto_task_ids))
+            visible_count += 1
+
+    if recent and visible_count < visible_limit:
+        if lines:
+            lines.append("")
+        lines.append("Недавние заявки:")
+        for task in recent:
+            if visible_count >= visible_limit:
+                break
+            lines.append(_buyer_request_line_from_task(task, watched=False, auto_task_ids=auto_task_ids))
+            visible_count += 1
+
+    if total_count > visible_count:
+        lines.extend(
+            [
+                "",
+                f"Показано {visible_count} из {total_count}. Старые заявки скрыты, чтобы не засорять чат.",
+            ]
+        )
+
+    first_active_id = _object_task_id(active[0]) if active else 0
+    if first_active_id:
+        lines.extend(["", f"Действия: /status, /stop {first_active_id}, /auto {first_active_id}"])
+    return "\n".join(lines)
+
+
+def format_buyer_status(watches: list[object], *, auto_task_ids: set[int]) -> str:
+    active = _buyer_active_watches(watches)
+    if not active:
+        return (
+            "Сейчас я не слежу ни за одной заявкой.\n"
+            "Создайте заявку: /new <ссылка> <что узнать>"
+        )
+
+    lines = ["Сейчас я слежу за:"]
+    for watch in active:
+        task = getattr(watch, "task", None)
+        task_id = _object_task_id(watch)
+        state = _buyer_task_state(task)
+        auto_state = (
+            "автоответы включены"
+            if _buyer_auto_enabled(task=task, task_id=task_id, auto_task_ids=auto_task_ids)
+            else "автоответы выключены"
+        )
+        last_checked = _buyer_last_checked_text(getattr(watch, "last_checked_at", None))
+        line = f"#{task_id} — {state}, {auto_state}, последняя проверка: {last_checked}"
+        last_error = _one_line_text(getattr(watch, "last_error_key", None), max_length=120)
+        if last_error:
+            line = f"{line}, нужна проверка: {last_error}"
+        lines.append(line)
+    first_task_id = _object_task_id(active[0])
+    if first_task_id:
+        lines.extend(["", f"Действия: /my, /stop {first_task_id}, /auto {first_task_id}"])
+    lines.append("Пустыми проверками не спамлю. Если поставщик ответит - напишу сразу.")
+    return "\n".join(lines)
+
+
+def _buyer_defaults_allowed_for_new_request(outcome: NegotiationFirstMessageOutcome) -> bool:
+    return (
+        int(getattr(outcome, "task_id", 0) or 0) > 0
+        and getattr(outcome, "status", None) == "sent"
+        and not getattr(outcome, "last_error", None)
+        and not getattr(outcome, "duplicate_blocked", False)
+    )
+
+
+def _task_ids_from_objects(items: list[object]) -> set[int]:
+    task_ids: set[int] = set()
+    for item in items:
+        task_id = _object_task_id(item)
+        if task_id:
+            task_ids.add(task_id)
+    return task_ids
+
+
+def _buyer_active_watches(watches: list[object]) -> list[object]:
+    active = [watch for watch in watches if _object_task_id(watch)]
+    return sorted(
+        active,
+        key=lambda watch: (
+            _sort_time_value(getattr(watch, "last_checked_at", None)),
+            _object_task_id(watch),
+        ),
+        reverse=True,
+    )
+
+
+def _buyer_recent_tasks_excluding_active(tasks: list[object], active_watches: list[object]) -> list[object]:
+    active_ids = _task_ids_from_objects(active_watches)
+    recent: list[object] = []
+    seen: set[int] = set()
+    for task in tasks:
+        task_id = _object_task_id(task)
+        if not task_id or task_id in active_ids or task_id in seen:
+            continue
+        recent.append(task)
+        seen.add(task_id)
+    return recent
+
+
+def _buyer_request_line_from_watch(watch: object, *, auto_task_ids: set[int]) -> str:
+    task = getattr(watch, "task", None)
+    return _buyer_request_line_from_task(task, watched=True, auto_task_ids=auto_task_ids, fallback=watch)
+
+
+def _buyer_request_line_from_task(
+    task: object | None,
+    *,
+    watched: bool,
+    auto_task_ids: set[int],
+    fallback: object | None = None,
+) -> str:
+    source = task if task is not None else fallback
+    task_id = _object_task_id(source)
+    details = [_buyer_task_state(task)]
+    if watched:
+        details.append("слежение включено")
+    if _buyer_auto_enabled(task=task, task_id=task_id, auto_task_ids=auto_task_ids):
+        details.append("автоответы включены")
+    return f"#{task_id} — {', '.join(details)}"
+
+
+def _object_task_id(value: object | None) -> int:
+    try:
+        return int(getattr(value, "task_id", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _sort_time_value(value: object | None) -> float:
+    if hasattr(value, "timestamp"):
+        try:
+            return float(value.timestamp())
+        except (TypeError, ValueError, OSError):
+            return 0.0
+    return 0.0
+
+
+def _buyer_auto_enabled(*, task: object | None, task_id: int, auto_task_ids: set[int]) -> bool:
+    return task_id in auto_task_ids or bool(getattr(task, "auto_1688_enabled", False))
+
+
+def _buyer_task_state(task: object | None) -> str:
+    if task is None:
+        return "поставщик пока не ответил"
+
+    last_status = _one_line_text(getattr(task, "last_negotiation_status", None), max_length=100)
+    if last_status == "ready_for_user_decision":
+        return "ответ получен, нужно решение"
+    if last_status == "blocked_by_supplier":
+        return "поставщик отказал, нужна проверка"
+    if last_status == "needs_manual_review":
+        return "нужна ручная проверка"
+    if last_status == "needs_more_info":
+        return "уточняем детали у поставщика"
+    if last_status == "waiting_supplier":
+        return "ждём ответ поставщика"
+
+    status = getattr(task, "status", None)
+    status_value = _one_line_text(getattr(status, "value", status), max_length=100)
+    if status_value == "sent":
+        return "ждём ответ поставщика"
+    if status_value == "needs_review":
+        return "нужно проверить вручную"
+    if status_value == "failed":
+        return "остановлена"
+    if status_value == "queued":
+        return "создаётся"
+    return "в работе"
+
+
+def _buyer_last_checked_text(value: object | None) -> str:
+    if hasattr(value, "strftime"):
+        return value.strftime("%H:%M")
+    return "ещё не проверял"
+
+
+def format_repair_1688_chat_url_result(outcome: Repair1688ChatUrlOutcome) -> str:
+    if outcome.final_result == "repaired":
+        return (
+            f"Supplier chat URL repaired for task {outcome.task_id}. "
+            f"You can now run /check_1688_reply {outcome.task_id}. No message was sent."
+        )
+
+    if outcome.final_result == "already_valid":
+        return (
+            f"Supplier chat URL is already valid for task {outcome.task_id}. "
+            "No browser was started. No message was sent."
+        )
+
+    if outcome.final_result == "task_not_found":
+        return f"Task ID: {outcome.task_id}\nResult: task_not_found"
+
+    if outcome.final_result == "browser_profile_busy":
+        return BROWSER_PROFILE_BUSY_MESSAGE
+
+    return (
+        f"Task ID: {outcome.task_id}\n"
+        f"Result: {outcome.final_result or 'unknown'}\n"
+        f"Reason: {outcome.error or outcome.final_result or 'unknown'}\n"
+        "No message was sent."
+    )
+
+
+def format_send_1688_initial_result(outcome: NegotiationFirstMessageOutcome) -> str:
+    task_id = int(getattr(outcome, "task_id", 0) or 0)
+    status = _one_line_text(getattr(outcome, "status", None), max_length=100) or "unknown"
+    error = _one_line_text(getattr(outcome, "last_error", None), max_length=300)
+
+    if error == "task_not_found":
+        return f"Заявка #{task_id} не найдена. Первое сообщение не отправлено."
+    if error == "initial_message_already_sent":
+        return f"Заявка #{task_id}: первое сообщение уже было отправлено. Повторную отправку не выполнял."
+    if error == "initial_retry_not_allowed":
+        return (
+            f"Заявка #{task_id}: повторная отправка сейчас недоступна.\n"
+            f"Текущий статус: {status}."
+        )
+    if error == "initial_retry_requires_manual_review":
+        return (
+            f"Заявка #{task_id} заблокирована планировщиком и требует ручной проверки.\n"
+            "Автоматическая отправка сохранённого сообщения не выполнена."
+        )
+    if error in {"initial_message_missing", "initial_product_url_missing"}:
+        return (
+            f"Заявка #{task_id}: недостаточно сохранённых данных для повторной отправки.\n"
+            f"Причина: {error}. Сообщение не отправлено."
+        )
+    if status == "sent" and not error:
+        return (
+            f"Заявка #{task_id}\n"
+            "Статус: sent\n\n"
+            "Первое сообщение поставщику успешно отправлено."
+        )
+    if error == "browser_profile_busy":
+        return BROWSER_PROFILE_BUSY_MESSAGE
+    if error == "login_required":
+        return (
+            f"Заявка #{task_id}\n"
+            "Статус: needs_review\n\n"
+            "Авторизация 1688 ещё не завершена. Войдите в аккаунт в открытом окне Chrome, затем повторите:\n"
+            f"/send_1688_initial {task_id}"
+        )
+    if error == "browser_session_died_before_product_open":
+        return (
+            f"Заявка #{task_id}\n"
+            "Статус: failed\n\n"
+            "Сессия Chrome завершилась до открытия товара. Сообщение точно не отправлено.\n"
+            "Закройте открытое окно Chrome и повторите:\n"
+            f"/send_1688_initial {task_id}"
+        )
+    return (
+        f"Заявка #{task_id}\n"
+        f"Статус: {status}\n\n"
+        "Первое сообщение поставщику не отправлено.\n"
+        f"Причина: {error or 'send_not_verified'}\n"
+        "После устранения причины повторите:\n"
+        f"/send_1688_initial {task_id}"
+    )
+
+
+def format_negotiation_first_message_result(outcome: NegotiationFirstMessageOutcome) -> str:
+    if outcome.duplicate_blocked:
+        return (
+            "⚠️ Duplicate blocked.\n"
+            "A message was already sent for this product/supplier.\n\n"
+            f"Existing Task ID: {outcome.task_id}\n"
+            f"Status: {outcome.status}\n\n"
+            "Use:\n"
+            f"/negotiation_status {outcome.task_id}\n\n"
+            "If you really want to send again, use --force."
+        )
+
+    if outcome.last_error == "browser_profile_busy":
+        return BROWSER_PROFILE_BUSY_MESSAGE
+
+    if outcome.last_error == "browser_start_failed":
+        technical_reason = _browser_start_technical_reason(outcome)
+        technical_line = f"\nTechnical reason: {technical_reason}" if technical_reason else ""
+        return (
+            f"Task ID: {outcome.task_id}\n"
+            f"Status: {outcome.status}\n"
+            "Result: browser_start_failed\n"
+            "Browser could not start. No message was sent."
+            f"{technical_line}"
+        )
+
+    if outcome.last_error == "approval_required":
+        return (
+            f"Task ID: {outcome.task_id}\n"
+            "Status: approval_required\n\n"
+            f"Chinese draft:\n{outcome.sent_message_zh or ''}\n\n"
+            f"No browser was opened. No message was sent. Use /send_1688_initial {outcome.task_id} to approve."
+        )
+
+    if outcome.status == "sent":
+        duration_line = _duration_line(outcome.duration_seconds)
+        return (
+            f"Task ID: {outcome.task_id}\n"
+            f"Status: {outcome.status}\n"
+            "Result: sent\n"
+            f"{duration_line}"
+            f"Planner strategy: {outcome.message_strategy or 'unknown'}\n"
+            f"Message sent to supplier: {outcome.sent_message_zh or ''}"
+        )
+
+    if outcome.last_error == "browser_version_mismatch":
+        return (
+            f"Task ID: {outcome.task_id}\n"
+            f"Status: {outcome.status}\n"
+            "Result: browser_version_mismatch\n"
+            "Meaning: ChromeDriver version does not match installed Chrome. "
+            "Update Chrome or set UC_CHROME_VERSION_MAIN correctly."
+        )
+
+    if outcome.last_error == "chat_opened":
+        return (
+            f"Task ID: {outcome.task_id}\n"
+            f"Status: {outcome.status}\n"
+            "Result: chat_opened\n"
+            "Chrome opened the 1688 supplier chat.\n"
+            "No message was typed or sent."
+        )
+
+    if outcome.last_error == "window_closed":
+        return (
+            f"Task ID: {outcome.task_id}\n"
+            f"Status: {outcome.status}\n"
+            "Result: window_closed\n"
+            "Chrome window handle was lost before supplier chat could be opened.\n"
+            "No message was typed or sent."
+        )
+
+    if outcome.last_error == "automation_timeout":
+        duration_line = _duration_line(outcome.duration_seconds)
+        return (
+            f"Task ID: {outcome.task_id}\n"
+            f"Status: {outcome.status}\n"
+            "Result: automation_timeout\n"
+            f"{duration_line}"
+            "Meaning: first contact automation exceeded the allowed time budget."
+        )
+
+    if outcome.last_error == "wrong_product_tab":
+        return (
+            f"Task ID: {outcome.task_id}\n"
+            f"Status: {outcome.status}\n"
+            "Result: wrong_product_tab\n"
+            "Meaning: browser switched to a tab for a different offerId."
+        )
+
+    if outcome.status == "needs_review":
+        if outcome.last_error == "login_required":
+            return (
+                f"Task ID: {outcome.task_id}\n"
+                f"Status: {outcome.status}\n\n"
+                "Result: login_required\n\n"
+                f"{FIRST_CONTACT_AUTH_REQUIRED_MESSAGE}"
+            )
+        if outcome.last_error in {
+            "product_not_usable",
+            "help_button_not_found",
+            "chat_button_not_found",
+            "manual_action_required",
+            "chat_open_failed",
+            "chat_not_ready",
+            "input_not_found",
+            "input_insert_timeout",
+            "message_insert_failed",
+            "send_button_not_found",
+            "send_click_ignored",
+            "send_verify_timeout",
+            "sent_text_mismatch",
+            "send_not_verified",
+            "send_failed",
+        }:
+            return (
+                f"Task ID: {outcome.task_id}\n"
+                f"Status: {outcome.status}\n"
+                f"Result: {outcome.last_error}\n"
+                "Manual review is needed.\n"
+                f"Planner strategy: {outcome.message_strategy or 'unknown'}\n"
+                f"Planned message: {outcome.sent_message_zh or ''}\n"
+                f"Last error: {outcome.last_error or ''}"
+            )
+        return (
+            f"Task ID: {outcome.task_id}\n"
+            f"Status: {outcome.status}\n"
+            "Manual review is needed.\n"
+            f"Planner strategy: {outcome.message_strategy or 'unknown'}\n"
+            f"Planned message: {outcome.sent_message_zh or ''}\n"
+            f"Last error: {outcome.last_error or ''}"
+        )
+
+    return (
+        f"Task ID: {outcome.task_id}\n"
+        f"Status: {outcome.status}\n"
+        f"Planner strategy: {outcome.message_strategy or 'unknown'}\n"
+        f"Planned message: {outcome.sent_message_zh or ''}\n"
+        f"Last error: {outcome.last_error or ''}"
+    )
+
+
+def _duration_line(duration_seconds: float | None) -> str:
+    if duration_seconds is None:
+        return ""
+    try:
+        seconds = float(duration_seconds)
+    except (TypeError, ValueError):
+        return ""
+    if seconds < 0:
+        return ""
+    text = f"{seconds:.1f}".rstrip("0").rstrip(".")
+    return f"Duration: {text}s\n"
+
+
+def _browser_start_technical_reason(outcome: object) -> str:
+    candidates = [
+        getattr(outcome, "browser_start_reason", None),
+        getattr(outcome, "fallback_startup_error", None),
+        getattr(outcome, "primary_startup_error", None),
+    ]
+    normalized = [str(item) for item in candidates if item]
+    if "SessionNotCreatedException" in normalized:
+        return "Chrome not reachable / SessionNotCreatedException"
+    if "browser_start_timeout" in normalized:
+        return "Chrome startup timed out"
+    return normalized[0] if normalized else ""
+
+
+def format_negotiation_status(task: object) -> str:
+    supplier_chat_url = getattr(task, "supplier_chat_url", None)
+    return (
+        f"Task ID: {getattr(task, 'task_id')}\n"
+        f"Status: {_status_text(getattr(task, 'status', 'unknown'))}\n"
+        f"Product URL: {_product_url(task)}\n"
+        f"Supplier chat URL exists: {'yes' if supplier_chat_url else 'no'}\n"
+        f"Sent message zh: {getattr(task, 'sent_message_zh', None) or ''}\n"
+        f"Last error: {getattr(task, 'last_error', None) or ''}\n"
+        f"Updated at: {_datetime_text(getattr(task, 'updated_at', None))}"
+    )
+
+
+def format_negotiation_list(tasks: list[object], *, status_filter: str | None = None) -> str:
+    if not tasks:
+        return "No saved negotiations yet."
+
+    title = "Recent negotiations:"
+    if status_filter:
+        title = f"Recent negotiations ({status_filter}):"
+
+    blocks = [title]
+    for index, task in enumerate(tasks, start=1):
+        task_id = getattr(task, "task_id")
+        product_url = _product_url(task)
+        blocks.append(
+            f"{index}) Task ID: {task_id}\n"
+            f"Status: {_status_text(getattr(task, 'status', 'unknown'))}\n"
+            f"Offer: {_offer_text(product_url)}\n"
+            f"Product URL: {_shorten(product_url, limit=86)}\n"
+            f"Chat saved: {'yes' if getattr(task, 'supplier_chat_url', None) else 'no'}\n"
+            f"Message: {_shorten(getattr(task, 'sent_message_zh', None) or '', limit=48)}\n"
+            f"Updated: {_datetime_short_text(getattr(task, 'updated_at', None))}\n\n"
+            f"Status: /negotiation_status {task_id}\n"
+            f"Check: /negotiation_check {task_id}"
+        )
+    return "\n\n".join(blocks)
+
+
+def format_negotiation_check_result(outcome: NegotiationCheckOutcome) -> str:
+    if outcome.status == "not_found":
+        return f"Task ID: {outcome.task_id}\nStatus: not_found"
+
+    if outcome.status == "forbidden":
+        return (
+            f"Task ID: {outcome.task_id}\n"
+            "Status: forbidden\n"
+            "This negotiation task belongs to another Telegram user."
+        )
+
+    if outcome.manual_required and outcome.analysis is None:
+        return (
+            f"Task ID: {outcome.task_id}\n"
+            "Status: manual_required\n\n"
+            "Could not safely open or read the 1688 supplier chat.\n"
+            f"Reason: {outcome.error or 'unknown'}\n"
+            "\n"
+            "No message was sent."
+        )
+
+    analysis = outcome.analysis
+    if analysis is None:
+        return (
+            f"Task ID: {outcome.task_id}\n"
+            "Status: manual_required\n"
+            "No analysis was produced. No message was sent."
+        )
+
+    if outcome.canonical_state_available:
+        facts_text = _canonical_facts_text(analysis.extracted_facts)
+        return (
+            f"Task ID: {outcome.task_id}\n\n"
+            "Supplier reply summary:\n"
+            f"{analysis.supplier_reply_summary_ru}\n\n"
+            "Canonical supplier facts:\n"
+            f"{facts_text}\n\n"
+            "Canonical actionable missing info:\n"
+            f"{_list_text(list(outcome.actionable_fields))}\n\n"
+            "Deferred info (not an immediate question):\n"
+            f"{_list_text(list(outcome.deferred_fields))}\n\n"
+            "Risk notes:\n"
+            f"{_list_text(analysis.risk_notes)}\n\n"
+            "Canonical recommendation:\n"
+            f"{analysis.recommended_next_step_ru or 'not specified'}\n"
+            f"Decision: {analysis.decision}\n\n"
+            "Chinese draft reply:\n"
+            f"{analysis.chinese_draft_reply or 'not needed'}\n\n"
+            "No message was sent."
+        )
+
+    if analysis.decision == "WAIT_FOR_SUPPLIER":
+        return (
+            f"Task ID: {outcome.task_id}\n\n"
+            "No supplier reply yet. Check again later.\n\n"
+            "No message was sent."
+        )
+
+    facts = analysis.extracted_facts
+    return (
+        f"Task ID: {outcome.task_id}\n\n"
+        "Supplier reply summary:\n"
+        f"{analysis.supplier_reply_summary_ru}\n\n"
+        "Extracted facts:\n"
+        f"Price: {_fact_text(facts.get('price'), facts.get('currency'))}\n"
+        f"MOQ: {_fact_text(facts.get('moq'))}\n"
+        f"Discount: {_fact_text(facts.get('discount'))}\n"
+        f"Packaging: {_fact_text(facts.get('packaging'))}\n"
+        f"Weight: {_fact_text(facts.get('weight'))}\n"
+        f"Photos/video: {_fact_text(facts.get('photos'))}\n"
+        f"Shipping: {_fact_text(facts.get('shipping'))}\n"
+        f"Production time: {_fact_text(facts.get('production_time'))}\n\n"
+        "Missing info:\n"
+        f"{_list_text(analysis.missing_info)}\n\n"
+        "Risk notes:\n"
+        f"{_list_text(analysis.risk_notes)}\n\n"
+        "AI recommendation:\n"
+        f"{analysis.recommended_next_step_ru}\n"
+        f"Decision: {analysis.decision}\n"
+        f"Confidence: {analysis.confidence}\n\n"
+        "Chinese draft reply:\n"
+        f"{analysis.chinese_draft_reply or 'not needed'}\n\n"
+        "No message was sent."
+    )
+
+
+def _fact_text(value: object, currency: object | None = None) -> str:
+    if value is None or value == "":
+        return "not specified"
+    if currency:
+        return f"{value} {currency}"
+    return str(value)
+
+
+def _canonical_facts_text(facts: dict[str, object]) -> str:
+    if not facts:
+        return "not specified"
+    return "\n".join(f"- {key}: {_fact_text(value)}" for key, value in facts.items())
+
+
+def _list_text(values: list[str]) -> str:
+    if not values:
+        return "none"
+    return "\n".join(f"- {value}" for value in values)
+
+
+def _status_text(status: object) -> str:
+    return str(getattr(status, "value", status) or "unknown")
+
+
+def _is_local_auth_link(auth_link: str | None) -> bool:
+    parsed = urlparse(str(auth_link or "").strip())
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+    if host in {"localhost", "127.0.0.1", "0.0.0.0", "::1", "host.docker.internal"}:
+        return True
+    if host.endswith((".localhost", ".local", ".test", ".invalid", ".example")):
+        return True
+    if "." not in host and ":" not in host:
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return address.is_loopback or address.is_private or address.is_link_local or address.is_unspecified
+
+
+def _is_public_https_auth_link(auth_link: str | None) -> bool:
+    parsed = urlparse(str(auth_link or "").strip())
+    return parsed.scheme.lower() == "https" and bool(parsed.hostname) and not _is_local_auth_link(auth_link)
+
+
+def _is_invalid_url_telegram_error(exc: TelegramBadRequest) -> bool:
+    text = str(getattr(exc, "message", exc) or "").lower()
+    return ("button url" in text and "invalid" in text) or "wrong http url" in text
+
+
+def _safe_auth_link_host(auth_link: str | None) -> str:
+    parsed = urlparse(str(auth_link or "").strip())
+    return (parsed.hostname or "missing").lower()
+
+
+def _current_1688_auth_base_is_local() -> bool:
+    return _is_local_auth_link(get_public_1688_auth_base_url() or "http://localhost:8000/auth/1688")
+
+
+def _latest_auth_session_is_active(session: User1688SessionView) -> bool:
+    status = str(session.latest_auth_session_status or "").strip()
+    return status in {"created", "waiting_for_login"} and not session.latest_auth_session_is_expired
+
+
+def _format_latest_auth_link_status(session: User1688SessionView) -> str:
+    status = str(session.latest_auth_session_status or "").strip()
+    if not status:
+        return ""
+    if session.latest_auth_session_is_expired or status == "expired":
+        return "РёСЃС‚РµРєР»Р°"
+    if status == "revoked":
+        return "РѕС‚РѕР·РІР°РЅР°"
+    if status == "failed":
+        return "РѕС€РёР±РєР°"
+    if status == "connected":
+        return "РёСЃРїРѕР»СЊР·РѕРІР°РЅР°"
+    if status in {"created", "waiting_for_login"}:
+        expires_at = _datetime_short_text(session.latest_auth_session_expires_at)
+        if expires_at:
+            return f"Р°РєС‚РёРІРЅР° РґРѕ {expires_at}"
+        return "Р°РєС‚РёРІРЅР°"
+    return status
+
+
+def _one_line_text(value: object, *, max_length: int) -> str:
+    text = str(value or "").strip().replace("\r", " ").replace("\n", " ")
+    if len(text) > max_length:
+        return text[: max_length - 3].rstrip() + "..."
+    return text
+
+
+def _product_url(task: object) -> str:
+    return str(getattr(task, "product_url", None) or getattr(task, "supplier_url", "") or "")
+
+
+def _supplier_text(task: object) -> str:
+    for attr in ("supplier_name", "seller_name", "shop_name"):
+        value = sanitize_text(getattr(task, attr, None), max_length=200)
+        if value:
+            return value
+
+    chat_url = str(getattr(task, "supplier_chat_url", None) or "")
+    params = parse_qs(urlparse(chat_url).query)
+    for key in ("targetLoginId", "loginId", "sellerLoginId", "touid"):
+        values = params.get(key)
+        if values:
+            value = sanitize_text(unquote(values[0]), max_length=200)
+            if value:
+                return value
+
+    return _shorten(getattr(task, "supplier_url", None) or chat_url or "unknown", limit=100) or "unknown"
+
+
+def _offer_id_for_pending_task(task: object) -> str:
+    for value in (
+        getattr(task, "product_url", None),
+        getattr(task, "supplier_url", None),
+        getattr(task, "supplier_chat_url", None),
+    ):
+        offer_id = _offer_id_from_url(str(value or ""))
+        if offer_id:
+            return offer_id
+    return "unknown"
+
+
+def _datetime_text(value: object) -> str:
+    isoformat = getattr(value, "isoformat", None)
+    if callable(isoformat):
+        return str(isoformat())
+    return str(value or "")
+
+
+def _datetime_short_text(value: object) -> str:
+    strftime = getattr(value, "strftime", None)
+    if callable(strftime):
+        return str(strftime("%Y-%m-%d %H:%M"))
+    text = _datetime_text(value).replace("T", " ")
+    return text[:16] if text else ""
+
+
+def _offer_text(product_url: str) -> str:
+    return _offer_id_from_url(product_url) or "unknown"
+
+
+def _offer_id_from_url(raw_url: str | None) -> str | None:
+    if not raw_url:
+        return None
+    parsed = urlparse(raw_url)
+    path_match = re.search(r"/offer/(\d+)(?:\.html)?", parsed.path)
+    if path_match:
+        return path_match.group(1)
+    query_match = re.search(r"(?:offerId|offer_id|itemId|item_id|id)=(\d+)", parsed.query)
+    return query_match.group(1) if query_match else None
+
+
+def _shorten(value: object, *, limit: int) -> str:
+    text = re.sub(r"\s+", " ", str(value or "").strip())
+    if not text:
+        return ""
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 3)].rstrip() + "..."
+
+
+def _log_negotiation_list(*, telegram_id: int, count: int, status_filter: str) -> None:
+    logger.info("[NEGOTIATION_LIST] telegram_user_id=%s", telegram_id)
+    logger.info("[NEGOTIATION_LIST] count=%s", count)
+    logger.info("[NEGOTIATION_LIST] status_filter=%s", status_filter)
+
+
+def _log_negotiation_summary_empty(*, task_id: str) -> None:
+    _log_negotiation_summary("[NEGOTIATION_SUMMARY] task_id=%s", task_id)
+    _log_negotiation_summary("[NEGOTIATION_SUMMARY] task_loaded=false")
+    _log_negotiation_summary("[NEGOTIATION_SUMMARY] check_context_exists=false")
+    _log_negotiation_summary("[NEGOTIATION_SUMMARY] supplier_messages_count=0")
+    _log_negotiation_summary("[NEGOTIATION_SUMMARY] followup_messages_count=0")
+    _log_negotiation_summary("[NEGOTIATION_SUMMARY] browser_opened=false")
+    _log_negotiation_summary("[NEGOTIATION_SUMMARY] message_sent=false")
+
+
+def _log_negotiation_summary(message: str, *args: object) -> None:
+    rendered = message % args if args else message
+    logger.info(rendered)
+    print(rendered, flush=True)
+
+
+def _is_allowed_1688_url(url: str) -> bool:
+    parsed = urlparse(url)
+    hostname = (parsed.hostname or "").lower()
+    return hostname == "1688.com" or hostname.endswith(".1688.com")
+
+
+def _telegram_id(message: Message) -> int:
+    if message.from_user:
+        return message.from_user.id
+    return message.chat.id
+
+
+def _username(message: Message) -> str | None:
+    return message.from_user.username if message.from_user else None

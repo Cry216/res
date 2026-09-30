@@ -1,0 +1,20 @@
+[Unit]
+Description=Techno1688 API
+After=network-online.target redis-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bot1688
+Group=bot1688
+WorkingDirectory=/opt/techno1688/Research-products-commercial
+Environment=HOME=/home/bot1688
+Environment=DISPLAY=:99
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/etc/techno1688/provider.env
+ExecStart=/opt/techno1688/Research-products-commercial/.venv/bin/uvicorn app.api.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips=127.0.0.1
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
