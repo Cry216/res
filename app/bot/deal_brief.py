@@ -6,7 +6,13 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from app.domain.negotiation_memory import parse_negotiation_memory
-from app.services.negotiation_brain_service import build_canonical_draft_guard_plan
+from app.services.negotiation_brain_service import (
+    build_canonical_draft_guard_plan,
+    draft_has_owner_answer_part,
+    owner_topic_hint_key,
+    owner_topic_label_ru,
+    supplier_question_topics_waiting_owner_data,
+)
 from app.services.security.sanitizer import sanitize_text
 
 
@@ -43,6 +49,7 @@ _FACT_LABELS_RU = {
     "transit_time": "Срок доставки",
     "shipping_method": "Способ доставки",
     "packaging_details": "Детали упаковки",
+    "transit_warehouse_logistics": "Доставка через склад/карго в Китае",
 }
 
 _MISSING_LABELS_RU = {
@@ -221,7 +228,13 @@ def _format_canonical_1688_deal_brief(
             draft_ru = exact_preview_ru
         else:
             draft_heading = "Смысл следующего сообщения:"
-            draft_ru = _semantic_draft_explanation_ru(
+            state_pending = state.get("pending_draft")
+            state_pending_ru = (
+                _text(state_pending.get("russian"), limit=900)
+                if isinstance(state_pending, Mapping) and draft_has_owner_answer_part(draft_zh)
+                else ""
+            )
+            draft_ru = state_pending_ru or _semantic_draft_explanation_ru(
                 draft_zh=draft_zh,
                 fields=(
                     getattr(outcome, "draft_explanation_fields", None)
@@ -286,6 +299,14 @@ def _format_canonical_1688_deal_brief(
             else "Ответ покупателя не требуется."
         )
         sections.append(f"Вопрос поставщика:\n{question_lines}\n{response_note}")
+    waiting_owner_topics = supplier_question_topics_waiting_owner_data(canonical)
+    if waiting_owner_topics:
+        waiting_lines = "\n".join(
+            f"- {owner_topic_label_ru(key)} — пришли данные: "
+            f"/data {task_id} {owner_topic_hint_key(key)}=<значение>"
+            for key in waiting_owner_topics
+        )
+        sections.append(f"Поставщик ждёт от тебя:\n{waiting_lines}")
     sections.append("Моя рекомендация:\n" + recommendation)
     if supplier_content_missing:
         sections.append(

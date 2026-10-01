@@ -4,6 +4,7 @@ import asyncio
 import ipaddress
 import logging
 import re
+from datetime import datetime, timezone
 from urllib.parse import parse_qs, unquote, urlparse
 
 from aiogram import Router
@@ -28,6 +29,7 @@ from app.db.repositories import (
     list_auto_1688_tasks_for_user,
     list_negotiation_tasks_for_user,
     set_1688_auto_mode,
+    save_negotiation_memory,
     set_task_negotiation_autonomy_mode_override,
     set_user_negotiation_autonomy_mode,
     validate_pending_1688_reply_suggestion,
@@ -62,6 +64,12 @@ from app.services.repair_1688_chat_url_service import (
 from app.services.negotiation_1688_first_message_service import (
     NegotiationFirstMessageOutcome,
     negotiation_first_message_service,
+)
+from app.services.negotiation_brain_service import (
+    OWNER_DATA_ORIGIN,
+    build_negotiation_observation,
+    owner_topic_label_ru,
+    parse_owner_data_entries,
 )
 from app.services.negotiation_check_service import (
     NegotiationCheckOutcome,
@@ -343,6 +351,72 @@ async def pending_1688_reply_handler(message: Message) -> None:
         format_pending_1688_reply_result(task_id=task_id, task=task, pending=pending),
         disable_web_page_preview=True,
     )
+
+
+@router.message(Command("data"))
+async def owner_data_1688_handler(message: Message) -> None:
+    """Store task-owner numbers/timing as canonical buyer observations."""
+
+    parsed = _parse_owner_data_payload(_command_payload(message.text))
+    if parsed is None:
+        await message.answer(
+            "Format: /data <task_id> <данные>\n"
+            "Example: /data 4 количество=100, срок=2 недели"
+        )
+        return
+
+    task_id, owner_payload = parsed
+    user_id = _telegram_id(message)
+    task = await get_negotiation_task(task_id=task_id)
+    if task is None or int(getattr(task, "telegram_user_id", 0) or 0) != int(user_id):
+        await message.answer(f"Заявка #{task_id} не найдена среди твоих задач.")
+        return
+
+    entries, unrecognized = parse_owner_data_entries(owner_payload)
+    memory = parse_negotiation_memory(getattr(task, "negotiation_memory_json", None))
+    observation = build_negotiation_observation(
+        actor="buyer",
+        origin=OWNER_DATA_ORIGIN,
+        raw_text=owner_payload,
+        observed_at=datetime.now(timezone.utc),
+        source_kind="telegram_owner_input",
+        source_trust="owner_direct_input",
+    )
+    if observation is not None:
+        memory.observations.append(observation)
+    memory.revision = int(memory.revision or 0) + 1
+    try:
+        saved = await save_negotiation_memory(
+            task_id=task_id,
+            memory=memory,
+            updated_at=datetime.now(timezone.utc),
+        )
+    except Exception as exc:
+        logger.warning(
+            "owner_data_1688_save_failed task_id=%s error=%s",
+            task_id,
+            exc.__class__.__name__,
+        )
+        saved = None
+    if saved is None:
+        await message.answer(f"Не смог записать данные в заявку #{task_id}. Попробуй ещё раз.")
+        return
+    if not entries:
+        await message.answer(
+            f"Сохранил текст, но не распознал данные по заявке #{task_id}.\n"
+            "Format: /data <task_id> <ключ>=<значение>\n"
+            "Example: /data 4 количество=100, срок=2 недели"
+        )
+        return
+    recognized = "; ".join(
+        f"{owner_topic_label_ru(entry.semantic_key)}: {entry.value_text}"
+        for entry in entries
+    )
+    answer = f"Записал в заявку #{task_id}: {recognized}."
+    if unrecognized:
+        answer += " Не распознал: " + "; ".join(unrecognized[:5]) + "."
+    answer += f"\nВыполни /check_1688_reply {task_id}, чтобы обновить черновик."
+    await message.answer(answer)
 
 
 @router.message(Command("preflight_1688_reply"))
@@ -1206,6 +1280,16 @@ def _parse_task_id(payload: str) -> int | None:
     if not value.isdigit():
         return None
     return int(value)
+
+
+def _parse_owner_data_payload(payload: str) -> tuple[int, str] | None:
+    match = re.match(r"^(\d{1,9})\s+(\S.*)$", (payload or "").strip(), flags=re.DOTALL)
+    if match is None:
+        return None
+    task_id = int(match.group(1))
+    if task_id <= 0:
+        return None
+    return task_id, match.group(2).strip()
 
 
 def _parse_watch_1688_payload(payload: str) -> tuple[int, int | None] | None:

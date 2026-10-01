@@ -34,6 +34,12 @@ _PRODUCT_METADATA = "product_metadata"
 _INTERNAL_DEFAULT = "internal_default"
 _SUPPLIER_REPLY = "supplier_reply"
 _CONSOLIDATION_WAREHOUSE_ROUTE = "supplier_to_consolidation_warehouse"
+# Conditional follow-up slot: only live once the direct-shipping question is
+# closed with a confirmed NEGATIVE supplier fact and the forwarder route exists.
+_TRANSIT_WAREHOUSE_FOLLOWUP_KEY = "transit_warehouse_logistics"
+# Fixed normalized substring that identifies the follow-up inside any sent
+# outbound text, so it is never proposed twice even when the address changes.
+_TRANSIT_WAREHOUSE_FOLLOWUP_SENT_CORE = "发货到转运仓库的国内运费是多少"
 
 _REQUIREMENT_ORDER = (
     "box_dimensions",
@@ -92,8 +98,11 @@ _REQUIREMENT_MARKERS: dict[str, tuple[str, ...]] = {
         "发货时间",
         "多久发货",
         "几天发货",
+        "什么时候发货",
+        "什么时候要货",
         "交期",
         "货期",
+        "交货时间",
         "срок отправ",
         "когда отправ",
         "shipping time",
@@ -254,6 +263,17 @@ _REQUIREMENT_MARKERS: dict[str, tuple[str, ...]] = {
         "separate box for every pair",
     ),
     "customization_available": ("定制", "кастомизац", "customization", "customisation"),
+    "quantity_context": (
+        "多少数量",
+        "数量是多少",
+        "需要多少数量",
+        "要多少数量",
+        "订多少",
+        "多少双",
+        "多少个",
+        "订单数量",
+        "数量要求",
+    ),
     "domestic_shipping_cost": (
         "国内运费",
         "доставка по китаю",
@@ -319,6 +339,10 @@ _QUESTION_RU = {
     "production_cycle": "Уточните, пожалуйста, производственный цикл.",
     "individual_pair_box": "Предусмотрена ли отдельная коробка для каждой пары?",
     "customization_available": "Возможна ли кастомизация?",
+    _TRANSIT_WAREHOUSE_FOLLOWUP_KEY: (
+        "Подскажите, пожалуйста: возможна ли отправка на наш склад/карго в Китае "
+        "и сколько стоит доставка по Китаю до этого склада?"
+    ),
 }
 
 _QUESTION_ZH = {
@@ -347,6 +371,7 @@ _QUESTION_ZH = {
     "production_cycle": "请确认生产周期。",
     "individual_pair_box": "请确认是否每双单独装盒。",
     "customization_available": "请问支持定制吗？",
+    _TRANSIT_WAREHOUSE_FOLLOWUP_KEY: "请问可以发货到我们指定的转运仓库吗？如果可以，发货到转运仓库的国内运费是多少？",
 }
 
 _NATURAL_DRAFT_WORDING_VARIANTS: dict[str, dict[str, str]] = {
@@ -359,6 +384,7 @@ _NATURAL_DRAFT_WORDING_VARIANTS: dict[str, dict[str, str]] = {
     "individual_pair_box": {"natural_1": "请问是否每双单独装盒？"},
     "size_chart": {"natural_1": "请问可以提供尺码表吗？"},
     "protective_packaging": {"natural_1": "请问国际运输可以加固包装吗？"},
+    _TRANSIT_WAREHOUSE_FOLLOWUP_KEY: {"natural_1": "请问能发货到我们的转运仓库吗？国内运费到仓库怎么算？"},
 }
 
 # The model selects only these IDs. It never supplies Chinese draft text.
@@ -451,6 +477,8 @@ class CanonicalDraftGuardPlan:
     deferred_requirement_ids: tuple[str, ...]
     fallback_draft_zh: str
     sent_question_fields: tuple[str, ...] = ()
+    answer_part_ru: str = ""
+    answer_part_zh: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -510,6 +538,25 @@ class CanonicalDraftContractValidation:
         )
 
 
+def _transit_warehouse_followup_slot(
+    owner_answers: Mapping[str, OwnerTopicAnswer],
+) -> CanonicalDraftQuestionSlot:
+    """Application-owned conditional slot; wording stays inside the catalog."""
+
+    address = owner_answers.get("transit_warehouse_address")
+    suffix = f"仓库地址：{address.value_text}。" if address is not None else ""
+    catalog = _CANONICAL_DRAFT_WORDING_VARIANT_CATALOG.get(_TRANSIT_WAREHOUSE_FOLLOWUP_KEY, {})
+    return CanonicalDraftQuestionSlot(
+        requirement_id=f"requirement:owner_slot:{_TRANSIT_WAREHOUSE_FOLLOWUP_KEY}",
+        semantic_key=_TRANSIT_WAREHOUSE_FOLLOWUP_KEY,
+        canonical_question_zh=_QUESTION_ZH[_TRANSIT_WAREHOUSE_FOLLOWUP_KEY] + suffix,
+        variants=tuple(
+            CanonicalDraftWordingVariant(variant_id=variant_id, chinese=variant_text + suffix)
+            for variant_id, variant_text in catalog.items()
+        ),
+    )
+
+
 def build_canonical_draft_guard_plan(
     state: NegotiationMemory,
     *,
@@ -544,8 +591,29 @@ def build_canonical_draft_guard_plan(
         and requirement.status == "confirmed"
         and requirement.semantic_key not in deferred_fields
     )
+    owner_answers_map = owner_topic_answers(state)
+    supplier_texts = [
+        item.raw_text
+        for item in state.observations
+        if item.actor == "supplier" and item.validity == "active"
+    ]
+    answer_ru, answer_zh = _owner_answer_composition(supplier_texts, owner_answers_map)
+    followup_already_sent = any(
+        _TRANSIT_WAREHOUSE_FOLLOWUP_SENT_CORE in _normalized_supplier_text_key(text)
+        for text in already_sent_question_texts
+    )
+    include_followup = (
+        not followup_already_sent
+        and _forwarder_route_confirmed(state.supplier_facts)
+        and _direct_shipping_closed_negative(state.supplier_facts)
+    )
     pending = state.pending_draft
-    if sent_question_fields or pending is None or pending.based_on_state_revision != state.revision:
+    if (
+        sent_question_fields
+        or followup_already_sent
+        or pending is None
+        or pending.based_on_state_revision != state.revision
+    ):
         pending_source_requirements = (
             [
                 requirement
@@ -559,7 +627,13 @@ def build_canonical_draft_guard_plan(
             pending_source_requirements,
             state.supplier_facts,
             revision=state.revision,
+            supplier_texts=supplier_texts,
+            owner_answers=owner_answers_map,
+            include_transit_warehouse_question=not followup_already_sent,
         )
+    conditional_slots: tuple[CanonicalDraftQuestionSlot, ...] = ()
+    if include_followup:
+        conditional_slots = (_transit_warehouse_followup_slot(owner_answers_map),)
     return CanonicalDraftGuardPlan(
         actionable_fields=actionable,
         deferred_fields=tuple(sorted(deferred_fields, key=_semantic_sort_key)),
@@ -583,7 +657,8 @@ def build_canonical_draft_guard_plan(
                 ),
             )
             for requirement in actionable_requirements
-        ),
+        )
+        + conditional_slots,
         known_requirement_ids=tuple(
             requirement.requirement_id for requirement in known_requirements
         ),
@@ -592,6 +667,8 @@ def build_canonical_draft_guard_plan(
         ),
         fallback_draft_zh=pending.chinese,
         sent_question_fields=tuple(sorted(sent_question_fields, key=_semantic_sort_key)),
+        answer_part_ru=answer_ru,
+        answer_part_zh=answer_zh,
     )
 
 
@@ -689,6 +766,7 @@ def assemble_canonical_draft_wording(
     return _compose_pending_draft_chinese(
         question_texts=question_texts,
         deferred_fields=plan.deferred_fields,
+        answer_part_zh=plan.answer_part_zh,
     )
 
 
@@ -753,7 +831,19 @@ class CanonicalNegotiationBrain:
             supplier_facts,
             supplier_questions=supplier_questions,
         )
-        draft_template = _pending_draft(requirements, supplier_facts, revision=0)
+        owner_answers_map = owner_topic_answers_from_observations(active_observations)
+        supplier_texts = [
+            item.raw_text
+            for item in commercial_supplier_observations
+            if item.actor == "supplier"
+        ]
+        draft_template = _pending_draft(
+            requirements,
+            supplier_facts,
+            revision=0,
+            supplier_texts=supplier_texts,
+            owner_answers=owner_answers_map,
+        )
 
         semantic_payload = _semantic_payload(
             requirements=requirements,
@@ -766,6 +856,7 @@ class CanonicalNegotiationBrain:
             pending_draft=draft_template,
             supplier_questions=supplier_questions,
             buyer_response_required=buyer_response_required,
+            owner_answers=_owner_answer_payload(active_observations),
         )
         previous_semantic_payload = _semantic_payload(
             requirements=previous.requirements,
@@ -778,13 +869,22 @@ class CanonicalNegotiationBrain:
             pending_draft=previous.pending_draft,
             supplier_questions=previous.supplier_questions,
             buyer_response_required=previous.buyer_response_required,
+            owner_answers=_owner_answer_payload(
+                [item for item in previous.observations if item.validity == "active"]
+            ),
         )
         semantic_changed = (
             previous.schema_version < CANONICAL_NEGOTIATION_SCHEMA_VERSION
             or semantic_payload != previous_semantic_payload
         )
         revision = max(1, previous.revision + (1 if semantic_changed else 0))
-        pending_draft = _pending_draft(requirements, supplier_facts, revision=revision)
+        pending_draft = _pending_draft(
+            requirements,
+            supplier_facts,
+            revision=revision,
+            supplier_texts=supplier_texts,
+            owner_answers=owner_answers_map,
+        )
 
         legacy_values, legacy_evidence, legacy_confidence, legacy_conflicts = _legacy_fact_projection(
             supplier_facts,
@@ -1668,6 +1768,395 @@ def _supplier_questions_from_observations(
     return questions
 
 
+# --- Owner-provided data (Phase 2B) ---------------------------------------
+#
+# Numbers, prices and timing belong to the task owner, never to the bot.
+# The owner enters them with the Telegram /data command; the payload is stored
+# verbatim as a canonical buyer observation (actor=buyer, origin=owner_provided)
+# and parsed deterministically here.  No LLM and no DB schema change: the only
+# storage is the existing negotiation_memory_json observation list.
+
+OWNER_DATA_ACTOR = "buyer"
+OWNER_DATA_ORIGIN = "owner_provided"
+OWNER_DATA_SOURCE_KIND = "telegram_owner_input"
+OWNER_DATA_SOURCE_TRUST = "owner_direct_input"
+
+# Fixed evasive default: with no owner data the draft promises to come back
+# with figures instead of inventing them.
+EVASIVE_ANSWER_RU = "Сейчас уточню и вернусь с цифрами."
+EVASIVE_ANSWER_ZH = "这个问题我需要确认一下，稍后回复您具体数字。"
+
+# Owner key dictionary: priority order matters (most specific keys first).
+# Keys are matched case-folded with ё folded to е.
+_OWNER_TOPIC_KEYS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "transit_warehouse_address",
+        ("адрес склада", "адрес карго", "адрес консолидации", "транзитный склад", "адрес", "склад", "карго"),
+    ),
+    ("quantity_context", ("количество", "кол-во", "объем")),
+    ("lead_time", ("срок отправки", "срок производства", "срок", "сроки", "дедлайн")),
+    ("unit_price", ("цена за единицу", "цена за штуку", "стоимость за штуку", "цена")),
+    ("total_price", ("общая стоимость", "общая цена", "сумма", "итого")),
+    ("payment_terms", ("оплата", "предоплата")),
+    ("shipping_method", ("способ доставки", "доставка")),
+)
+
+_OWNER_TOPIC_LABELS_RU = {
+    "quantity_context": "Количество",
+    "lead_time": "Срок отправки",
+    "unit_price": "Цена за единицу",
+    "total_price": "Общая стоимость заказа",
+    "payment_terms": "Оплата",
+    "shipping_method": "Способ доставки",
+    "transit_warehouse_address": "Адрес склада/карго в Китае",
+}
+
+_OWNER_TOPIC_HINT_KEYS = {
+    "quantity_context": "количество",
+    "lead_time": "срок",
+    "unit_price": "цена",
+    "total_price": "сумма",
+    "payment_terms": "оплата",
+    "shipping_method": "доставка",
+    "transit_warehouse_address": "адрес",
+}
+
+# Deterministic Chinese answer templates.  A topic without a template can
+# carry owner data but never produces a Chinese answer line.
+_OWNER_TOPIC_TEMPLATES_ZH = {
+    "quantity_context": "数量",
+    "lead_time": "交货期",
+    "unit_price": "单价",
+    "total_price": "总价",
+}
+
+_OWNER_VALUE_UNIT_ZH = {
+    "день": "天",
+    "дня": "天",
+    "дней": "天",
+    "неделя": "周",
+    "недели": "周",
+    "недель": "周",
+    "месяц": "个月",
+    "месяца": "个月",
+    "месяцев": "个月",
+    "час": "小时",
+    "часа": "小时",
+    "часов": "小时",
+    "шт": "件",
+    "шт.": "件",
+    "штука": "件",
+    "штуки": "件",
+    "штук": "件",
+    "пара": "双",
+    "пары": "双",
+    "пар": "双",
+    "юань": "元",
+    "юаня": "元",
+    "юаней": "元",
+    "тенге": "坚戈",
+    "доллар": "美元",
+    "доллара": "美元",
+    "долларов": "美元",
+    "usd": "美元",
+    "$": "美元",
+    "руб": "卢布",
+    "руб.": "卢布",
+    "рубля": "卢布",
+    "рублей": "卢布",
+}
+
+_OWNER_TOPIC_ALTERNATION = "|".join(
+    re.escape(key)
+    for _, keys in _OWNER_TOPIC_KEYS
+    for key in sorted(keys, key=len, reverse=True)
+)
+# A comma starts a new entry only when a known owner key follows it, so an
+# address value such as "ул. Ленина 5, офис 3" stays one value.
+_OWNER_TOPIC_SPLIT_RE = re.compile(
+    r"[;\n\r]+|,(?=\s*(?:" + _OWNER_TOPIC_ALTERNATION + r")\s*[=:：])",
+    flags=re.IGNORECASE,
+)
+_OWNER_TOPIC_ENTRY_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = tuple(
+    (
+        topic,
+        re.compile(
+            r"^(?:"
+            + "|".join(re.escape(key) for key in sorted(keys, key=len, reverse=True))
+            + r")(?:\s*[=:：]\s*|\s+)(?P<value>\S.*?)\s*$",
+            flags=re.IGNORECASE,
+        ),
+    )
+    for topic, keys in _OWNER_TOPIC_KEYS
+)
+_OWNER_NUMBER_TOKEN_RE = re.compile(r"[0-9]+(?:[.,][0-9]+)?(?:-[0-9]+(?:[.,][0-9]+)?)?")
+
+
+@dataclass(frozen=True, slots=True)
+class OwnerTopicAnswer:
+    """One owner-provided value mapped to a canonical topic."""
+
+    semantic_key: str
+    value_text: str
+    chinese: str | None
+
+
+def _parse_owner_data_part(fragment: str) -> tuple[str, str] | None:
+    folded = fragment.casefold().replace("ё", "е")
+    for topic, pattern in _OWNER_TOPIC_ENTRY_PATTERNS:
+        match = pattern.match(folded)
+        if match is None:
+            continue
+        if len(folded) == len(fragment):
+            value = fragment[match.start("value") : match.end("value")].strip()
+        else:
+            value = match.group("value").strip()
+        return topic, value
+    return None
+
+
+def parse_owner_data_entries(text: object) -> tuple[list[OwnerTopicAnswer], list[str]]:
+    """Deterministic /data payload parsing into owner topic answers.
+
+    Returns the recognized entries plus the fragments that carried no
+    recognizable owner key (they stay stored verbatim inside the observation).
+    """
+
+    raw = _clean_text(str(text or ""))
+    if not raw:
+        return [], []
+    entries: list[OwnerTopicAnswer] = []
+    unrecognized: list[str] = []
+    for part in _OWNER_TOPIC_SPLIT_RE.split(raw):
+        fragment = " ".join(part.split())
+        if not fragment:
+            continue
+        parsed = _parse_owner_data_part(fragment)
+        if parsed is None:
+            unrecognized.append(fragment)
+            continue
+        key, value_text = parsed
+        entries.append(
+            OwnerTopicAnswer(
+                semantic_key=key,
+                value_text=value_text,
+                chinese=_owner_value_chinese(key, value_text),
+            )
+        )
+    return entries, unrecognized
+
+
+def _owner_number_zh(value_text: str) -> str | None:
+    """Render digits plus a closed unit dictionary; anything else is unrenderable."""
+
+    rendered: list[str] = []
+    for token in _clean_text(value_text).casefold().replace("ё", "е").split(" "):
+        stripped = token.strip(".,")
+        if not stripped:
+            continue
+        if _OWNER_NUMBER_TOKEN_RE.fullmatch(stripped):
+            rendered.append(stripped.replace(",", "."))
+            continue
+        mapped = _OWNER_VALUE_UNIT_ZH.get(stripped)
+        if mapped is None:
+            return None
+        rendered.append(mapped)
+    return "".join(rendered) or None
+
+
+def _owner_value_chinese(key: str, value_text: str) -> str | None:
+    if key == "transit_warehouse_address":
+        return f"转运仓库地址：{_clean_text(value_text)}"
+    template = _OWNER_TOPIC_TEMPLATES_ZH.get(key)
+    if template is None:
+        return None
+    rendered = _owner_number_zh(value_text)
+    return f"{template}：{rendered}" if rendered else None
+
+
+def owner_topic_answers_from_observations(
+    observations: Sequence[NegotiationObservation],
+) -> dict[str, OwnerTopicAnswer]:
+    """Latest active owner observation wins per topic."""
+
+    answers: dict[str, OwnerTopicAnswer] = {}
+    for observation in _ordered_observations(list(observations)):
+        if (
+            observation.actor != OWNER_DATA_ACTOR
+            or observation.origin != OWNER_DATA_ORIGIN
+            or observation.validity != "active"
+        ):
+            continue
+        entries, _ = parse_owner_data_entries(observation.raw_text)
+        for entry in entries:
+            answers[entry.semantic_key] = entry
+    return answers
+
+
+def owner_topic_answers(state: NegotiationMemory) -> dict[str, OwnerTopicAnswer]:
+    return owner_topic_answers_from_observations(state.observations)
+
+
+def owner_topic_label_ru(semantic_key: str) -> str:
+    return _OWNER_TOPIC_LABELS_RU.get(semantic_key, semantic_key)
+
+
+def owner_topic_hint_key(semantic_key: str) -> str:
+    return _OWNER_TOPIC_HINT_KEYS.get(semantic_key, semantic_key)
+
+
+def _owner_answer_payload(
+    observations: Sequence[NegotiationObservation],
+) -> tuple[tuple[str, str], ...]:
+    """Stable semantic fingerprint of the owner data for change detection."""
+
+    answers = owner_topic_answers_from_observations(observations)
+    return tuple(sorted((key, answer.value_text) for key, answer in answers.items()))
+
+
+# Supplier messages that REQUEST buyer data are answer topics even when they
+# are polite imperatives rather than syntactic questions ("请告诉我们您的订单
+# 数量和交货时间要求" — the 1688 auto-greeting form).
+_SUPPLIER_DATA_REQUEST_MARKERS = (
+    "请告诉我们",
+    "请告知",
+    "请提供",
+    "麻烦提供",
+    "请说明",
+    "请发我",
+    "请发给我",
+    "提供一下",
+)
+
+
+def _supplier_data_request_topic_keys(
+    supplier_texts: Sequence[str],
+) -> list[str]:
+    """Topics the supplier asked the buyer to provide, in message order."""
+
+    keys: list[str] = []
+    for text in supplier_texts:
+        normalized = text or ""
+        if not (
+            _is_supplier_question(normalized)
+            or any(marker in normalized for marker in _SUPPLIER_DATA_REQUEST_MARKERS)
+        ):
+            continue
+        for key in _semantic_keys(normalized):
+            if key not in keys:
+                keys.append(key)
+    return keys
+
+
+def _owner_answer_composition(
+    supplier_texts: Sequence[str],
+    owner_answers: Mapping[str, OwnerTopicAnswer],
+) -> tuple[str, str]:
+    """Deterministic ANSWER part for the topics the supplier asked about.
+
+    Returns (ru, zh).  Topics with renderable owner data become explicit
+    answer lines; topics without usable data get the single fixed evasive
+    sentence — the bot never invents numbers.  The address topic is answered
+    inside the transit-warehouse follow-up question instead.
+    """
+
+    topics = [
+        key
+        for key in _supplier_data_request_topic_keys(supplier_texts)
+        if key in _OWNER_TOPIC_LABELS_RU and key != "transit_warehouse_address"
+    ]
+    if not topics:
+        return "", ""
+    ru_lines: list[str] = []
+    zh_lines: list[str] = []
+    missing = False
+    for key in topics:
+        answer = owner_answers.get(key)
+        if answer is not None and answer.chinese is not None:
+            ru_lines.append(f"{owner_topic_label_ru(key)}: {answer.value_text}")
+            zh_lines.append(answer.chinese)
+        else:
+            missing = True
+    ru_part = ""
+    if ru_lines:
+        ru_part = "По вашим вопросам: " + "; ".join(ru_lines) + "."
+    if missing:
+        ru_part = (ru_part + " " if ru_part else "") + EVASIVE_ANSWER_RU
+    zh_part = "".join(zh_lines) + (EVASIVE_ANSWER_ZH if missing else "")
+    return ru_part, zh_part
+
+
+def _forwarder_route_confirmed(supplier_facts: Sequence[SupplierFact]) -> bool:
+    return any(
+        fact.semantic_key == "china_forwarder_shipping"
+        and fact.status == "confirmed"
+        and fact.normalized_value is True
+        for fact in supplier_facts
+    )
+
+
+def _direct_shipping_closed_negative(supplier_facts: Sequence[SupplierFact]) -> bool:
+    return any(
+        fact.semantic_key == "direct_kazakhstan_shipping"
+        and fact.status == "confirmed"
+        and fact.normalized_value is False
+        for fact in supplier_facts
+    )
+
+
+def _transit_warehouse_followup_question(
+    supplier_facts: Sequence[SupplierFact],
+    owner_answers: Mapping[str, OwnerTopicAnswer],
+) -> tuple[str, str]:
+    """Conditional follow-up: only after the direct-shipping question closed negative."""
+
+    if not _forwarder_route_confirmed(supplier_facts):
+        return "", ""
+    if not _direct_shipping_closed_negative(supplier_facts):
+        return "", ""
+    ru = _QUESTION_RU[_TRANSIT_WAREHOUSE_FOLLOWUP_KEY]
+    zh = _QUESTION_ZH[_TRANSIT_WAREHOUSE_FOLLOWUP_KEY]
+    address = owner_answers.get("transit_warehouse_address")
+    if address is not None:
+        ru += f" Адрес склада: {address.value_text}."
+        zh += f"仓库地址：{address.value_text}。"
+    return ru, zh
+
+
+def supplier_question_topics_waiting_owner_data(
+    state: NegotiationMemory,
+) -> tuple[str, ...]:
+    """Supplier data-request topics (plus the transit-warehouse address) the owner must fill."""
+
+    supplier_texts = [
+        item.raw_text
+        for item in state.observations
+        if item.actor == "supplier" and item.validity == "active"
+    ]
+    answers = owner_topic_answers(state)
+    waiting = [
+        key
+        for key in _supplier_data_request_topic_keys(supplier_texts)
+        if key in _OWNER_TOPIC_LABELS_RU
+        and key != "transit_warehouse_address"
+        and key not in answers
+    ]
+    if (
+        _forwarder_route_confirmed(state.supplier_facts)
+        and _direct_shipping_closed_negative(state.supplier_facts)
+        and "transit_warehouse_address" not in answers
+    ):
+        waiting.append("transit_warehouse_address")
+    return tuple(waiting)
+
+
+def draft_has_owner_answer_part(draft_zh: object) -> bool:
+    text = draft_zh if isinstance(draft_zh, str) else ""
+    return bool(text) and any(
+        f"{template}：" in text for template in _OWNER_TOPIC_TEMPLATES_ZH.values()
+    )
+
+
 def _supplier_facts_from_observations(
     observations: Sequence[NegotiationObservation],
     *,
@@ -1680,17 +2169,19 @@ def _supplier_facts_from_observations(
             continue
         proposals.extend(_supplier_fact_proposals(observation, relevant_keys=relevant_keys))
         previous = previous_by_id.get(observation.observation_id)
-        target = _contextual_affirmative_target(previous, observation)
-        if target is not None and target in relevant_keys:
-            proposals.append(
-                _FactProposal(
-                    semantic_key=target,
-                    normalized_value=True,
-                    raw_value=observation.raw_text,
-                    status="confirmed",
-                    evidence_id=observation.observation_id,
+        short_answer = _contextual_short_answer_target(previous, observation)
+        if short_answer is not None:
+            target, positive = short_answer
+            if target in relevant_keys:
+                proposals.append(
+                    _FactProposal(
+                        semantic_key=target,
+                        normalized_value=positive,
+                        raw_value=observation.raw_text,
+                        status="confirmed",
+                        evidence_id=observation.observation_id,
+                    )
                 )
-            )
 
     grouped: dict[str, list[_FactProposal]] = {}
     for proposal in proposals:
@@ -1983,7 +2474,7 @@ def _supplier_fact_proposals(
 
     if any(marker in compact for marker in ("货代仓库", "转运仓", "中国仓库")):
         forwarder_clause = _clause_containing(text, ("货代仓库", "转运仓", "中国仓库"))
-        negative = any(marker in forwarder_clause for marker in ("不能", "不可以", "无法", "不支持"))
+        negative = bool(_TOPIC_NEGATIVE_RE.search(forwarder_clause))
         add("china_forwarder_shipping", not negative)
 
     domestic_match = re.search(
@@ -2010,7 +2501,7 @@ def _supplier_fact_proposals(
         )
 
     if any(marker in compact for marker in ("加固包装", "包装加固")):
-        negative = any(marker in compact for marker in ("不能", "不可以", "无法", "不支持"))
+        negative = bool(_TOPIC_NEGATIVE_RE.search(compact))
         add("protective_packaging", not negative)
 
     material = re.search(r"(?:材质|材料)\s*(?:是|为|[:：])?\s*([A-Za-z0-9\u4e00-\u9fff]{1,40})", text)
@@ -2028,6 +2519,12 @@ def _supplier_fact_proposals(
                 status="partial",
             )
     return proposals
+
+
+# Negated topic clauses close the matching requirement in the negative
+# polarity.  没有 is not counted before 问题/关系/影响 so that
+# "转运仓库没有问题" stays an affirmative statement.
+_TOPIC_NEGATIVE_RE = re.compile(r"不能|不可以|无法|不支持|发不了|没有(?!问题|关系|影响)|不发(?!货款)")
 
 
 def _is_acknowledgement_only(text: str) -> bool:
@@ -2086,6 +2583,12 @@ def _explicit_seller_kazakhstan_shipping(text: str) -> bool | None:
         actor in text.casefold()
         for actor in ("货代", "转运商", "物流公司", "forwarder", "экспедитор")
     )
+    # "We only ship domestically" (我们只发国内快递) is a complete negative
+    # answer to any direct international-shipping question, even when the
+    # destination country is never named in the same message.
+    compact_text = re.sub(r"\s+", "", text.casefold())
+    if re.search(r"只(?:发|走|寄|做|送)国内", compact_text):
+        return False
     for clause in re.split(r"(?<=[?？])|[，。；;,.!！]|然后|随后|之后|再由|并由", text.casefold()):
         compact = re.sub(r"\s+", "", clause).lstrip("”’\"'")
         if (
@@ -2125,14 +2628,48 @@ def _explicit_seller_kazakhstan_shipping(text: str) -> bool | None:
     return None
 
 
-def _contextual_affirmative_target(
+_CONTEXTUAL_AFFIRMATIVE_ANSWERS = {
+    "可以",
+    "可以的",
+    "亲可以的",
+    "是的",
+    "好的",
+    "没问题",
+    "能",
+    "有",
+    "可以的哦",
+}
+_CONTEXTUAL_NEGATIVE_ANSWERS = {
+    "不能",
+    "不能哦",
+    "不能哦亲",
+    "不可以",
+    "不可以的",
+    "不行",
+    "无法",
+    "发不了",
+    "没有",
+    "没有的",
+    "不发货",
+    "不做",
+    "亲不能",
+}
+
+
+def _contextual_short_answer_target(
     previous: NegotiationObservation | None,
     supplier: NegotiationObservation,
-) -> str | None:
-    """Accept a short yes only for the immediately adjacent, provable single question."""
+) -> tuple[str, bool] | None:
+    """Accept a short yes/no only for the immediately adjacent, provable single question."""
 
-    affirmative = re.sub(r"[\s，。,.!！?？:：;；]+", "", supplier.normalized_text)
-    if affirmative not in {"可以", "可以的", "亲可以的", "是的", "好的", "没问题"} or previous is None:
+    if previous is None:
+        return None
+    answer = re.sub(r"[\s，。,.!！?？:：;；]+", "", supplier.normalized_text)
+    if answer in _CONTEXTUAL_AFFIRMATIVE_ANSWERS:
+        positive = True
+    elif answer in _CONTEXTUAL_NEGATIVE_ANSWERS:
+        positive = False
+    else:
         return None
     if (
         previous.actor != "buyer"
@@ -2177,7 +2714,7 @@ def _contextual_affirmative_target(
     subject = single_question_patterns.get(target)
     if subject is None or not re.fullmatch(prefix + subject + r"吗[?？]", question):
         return None
-    return target
+    return target, positive
 
 
 def _bounded_contextual_question(text: str) -> str | None:
@@ -2513,8 +3050,11 @@ def _compose_pending_draft_chinese(
     *,
     question_texts: Sequence[str],
     deferred_fields: Sequence[str],
+    answer_part_zh: str = "",
 ) -> str:
     chinese_parts = ["感谢您的回复。"]
+    if answer_part_zh:
+        chinese_parts.append(answer_part_zh)
     if question_texts:
         chinese_parts.append("".join(question_texts))
     deferred_field_set = set(deferred_fields)
@@ -2530,6 +3070,9 @@ def _pending_draft(
     supplier_facts: Sequence[SupplierFact],
     *,
     revision: int,
+    supplier_texts: Sequence[str] = (),
+    owner_answers: Mapping[str, OwnerTopicAnswer] | None = None,
+    include_transit_warehouse_question: bool = True,
 ) -> PendingNegotiationDraft:
     remaining = _remaining_requirements(requirements)
     deferred_keys = _deferred_fact_keys(supplier_facts)
@@ -2538,10 +3081,34 @@ def _pending_draft(
         for requirement in remaining
         if requirement.semantic_key not in deferred_keys
     ]
+    answers_map = owner_answers if owner_answers is not None else {}
+    answer_ru, answer_zh = _owner_answer_composition(supplier_texts, answers_map)
     if not actionable and not deferred_keys:
+        followup_ru, followup_zh = ("", "")
+        if include_transit_warehouse_question:
+            followup_ru, followup_zh = _transit_warehouse_followup_question(
+                supplier_facts,
+                answers_map,
+            )
+        if not answer_ru and not followup_ru:
+            return PendingNegotiationDraft(
+                russian="Спасибо, информация зафиксирована.",
+                chinese="谢谢，已记录这些信息。",
+                addresses_requirement_ids=(),
+                based_on_state_revision=revision,
+            )
+        russian_parts = ["Спасибо за ответ."]
+        if answer_ru:
+            russian_parts.append(answer_ru)
+        if followup_ru:
+            russian_parts.append(followup_ru)
         return PendingNegotiationDraft(
-            russian="Спасибо, информация зафиксирована.",
-            chinese="谢谢，已记录这些信息。",
+            russian=" ".join(russian_parts),
+            chinese=_compose_pending_draft_chinese(
+                question_texts=[followup_zh] if followup_zh else [],
+                deferred_fields=(),
+                answer_part_zh=answer_zh,
+            ),
             addresses_requirement_ids=(),
             based_on_state_revision=revision,
         )
@@ -2572,7 +3139,17 @@ def _pending_draft(
             0,
             "请问集运仓具体在哪里？从集运仓到哈萨克斯坦由谁负责运输，贵方是否负责国际段？",
         )
+    if include_transit_warehouse_question:
+        followup_ru, followup_zh = _transit_warehouse_followup_question(
+            supplier_facts,
+            answers_map,
+        )
+        if followup_ru:
+            russian_questions.insert(0, followup_ru)
+            chinese_questions.insert(0, followup_zh)
     russian_parts = ["Спасибо за ответ."]
+    if answer_ru:
+        russian_parts.append(answer_ru)
     if russian_questions:
         russian_parts.append(" ".join(russian_questions))
     if deferred_keys.intersection({"box_dimensions", "carton_weight"}):
@@ -2587,6 +3164,7 @@ def _pending_draft(
     chinese = _compose_pending_draft_chinese(
         question_texts=chinese_questions,
         deferred_fields=tuple(sorted(deferred_keys, key=_semantic_sort_key)),
+        answer_part_zh=answer_zh,
     )
     return PendingNegotiationDraft(
         russian=russian,
@@ -2668,6 +3246,7 @@ def _semantic_payload(
     pending_draft: PendingNegotiationDraft | None,
     supplier_questions: Sequence[SupplierQuestion],
     buyer_response_required: bool,
+    owner_answers: Sequence[tuple[str, str]] = (),
 ) -> str:
     return _stable_json(
         {
@@ -2701,6 +3280,7 @@ def _semantic_payload(
             "risks": list(risks),
             "supplier_questions": [item.to_dict() for item in supplier_questions],
             "buyer_response_required": buyer_response_required,
+            "owner_answers": [[key, value] for key, value in owner_answers],
             "negotiation_status": negotiation_status,
             "recommendation": recommendation,
             "recommendation_reason": recommendation_reason,

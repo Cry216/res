@@ -989,3 +989,528 @@ def test_send_path_proceeds_when_draft_differs_from_sent_outbound(
         assert calls["mark"] == 1
 
     asyncio.run(run())
+
+
+# --- Phase 2B additions (2026-10-01): owner-in-the-loop negotiation intelligence.
+# Bases in backups/phase2b_20261001.  Positive AND negative answer recognition,
+# /data owner observations, draft answer part with the fixed evasive default,
+# and the conditional transit-warehouse follow-up slot.
+
+from app.services.check_1688_reply_service import (
+    _canonical_pending_state_text,
+    _pending_canonical_revision_stale,
+)
+from app.services.negotiation_brain_service import (
+    EVASIVE_ANSWER_RU,
+    supplier_question_topics_waiting_owner_data,
+    EVASIVE_ANSWER_ZH,
+    owner_topic_answers,
+    parse_owner_data_entries,
+)
+
+_2B_SCOPE = "https://air.1688.com/app/ocms-fusion-components-1688/def_cbu_web_im/?offerId=4"
+_2B_SNAPSHOT = "snapshot-phase2b"
+
+BUYER_KZ_QUESTION_ZH = "请问可以直接发货到哈萨克斯坦吗？"
+SUPPLIER_NEGATIVE_SHORT_ZH = "不能哦亲"
+SUPPLIER_ONLY_DOMESTIC_ZH = "我们只发国内快递"
+SUPPLIER_FORWARDER_POSITIVE_ZH = "可以发到到您的转运仓库"
+SUPPLIER_GREETING_QUESTIONS_ZH = "您好，请问您需要多少数量？什么时候要货？"
+
+
+def _2b_conversation_observation(
+    *,
+    actor: str,
+    origin: str,
+    text: str,
+    order: int,
+    at: str,
+    translation_ru: str | None = None,
+) -> Any:
+    observation = build_negotiation_observation(
+        actor=actor,
+        origin=origin,
+        raw_text=text,
+        translation_ru=translation_ru,
+        observed_at=at,
+        order=order,
+        source_kind="browser_chat_reader",
+        source_scope=_2B_SCOPE,
+        source_snapshot_id=_2B_SNAPSHOT,
+        source_trust="owner_validated_conversation_snapshot",
+        source_hash=f"2b-hash-{order}",
+    )
+    assert observation is not None
+    return observation
+
+
+def _2b_owner_observation(text: str, *, order: int = 90) -> Any:
+    observation = build_negotiation_observation(
+        actor="buyer",
+        origin="owner_provided",
+        raw_text=text,
+        observed_at="2026-10-01T09:00:00+00:00",
+        order=order,
+        source_kind="telegram_owner_input",
+        source_trust="owner_direct_input",
+    )
+    assert observation is not None
+    return observation
+
+
+def _2b_battle_conversation() -> list[Any]:
+    """Task-4 battle shape: buyer KZ question, negative answer, forwarder offer."""
+
+    return [
+        _2b_conversation_observation(
+            actor="buyer",
+            origin="sent_buyer_question",
+            text=BUYER_KZ_QUESTION_ZH,
+            order=1,
+            at="2026-10-01T05:00:00+00:00",
+        ),
+        _2b_conversation_observation(
+            actor="supplier",
+            origin="supplier_reply",
+            text=SUPPLIER_NEGATIVE_SHORT_ZH,
+            order=2,
+            at="2026-10-01T05:03:00+00:00",
+        ),
+        _2b_conversation_observation(
+            actor="supplier",
+            origin="supplier_reply",
+            text=SUPPLIER_ONLY_DOMESTIC_ZH,
+            order=3,
+            at="2026-10-01T05:03:10+00:00",
+        ),
+        _2b_conversation_observation(
+            actor="supplier",
+            origin="supplier_reply",
+            text=SUPPLIER_FORWARDER_POSITIVE_ZH,
+            order=4,
+            at="2026-10-01T05:03:20+00:00",
+        ),
+    ]
+
+
+def _2b_ingest(observations: list[Any]) -> Any:
+    return CanonicalNegotiationBrain().ingest(
+        task_id=4,
+        previous_state=None,
+        observations=observations,
+    )
+
+
+def test_negative_short_answer_closes_direct_kz_requirement() -> None:
+    result = _2b_ingest(_2b_battle_conversation())
+    facts = {fact.semantic_key: fact for fact in result.state.supplier_facts}
+
+    direct = facts["direct_kazakhstan_shipping"]
+    assert direct.normalized_value is False
+    assert direct.status == "confirmed"
+    # The answer text is recorded as evidence on the fact.
+    assert SUPPLIER_NEGATIVE_SHORT_ZH in direct.raw_value
+
+    requirement = next(
+        item
+        for item in result.state.requirements
+        if item.semantic_key == "direct_kazakhstan_shipping"
+        and item.origin == "sent_buyer_question"
+    )
+    assert requirement.status == "confirmed"
+
+    plan = build_canonical_draft_guard_plan(result.state)
+    assert "direct_kazakhstan_shipping" not in [
+        slot.semantic_key for slot in plan.actionable_question_slots
+    ]
+
+
+def test_only_domestic_answer_is_a_negative_direct_shipping_fact() -> None:
+    result = _2b_ingest(_2b_battle_conversation())
+    facts = {fact.semantic_key: fact for fact in result.state.supplier_facts}
+    assert facts["direct_kazakhstan_shipping"].normalized_value is False
+    assert SUPPLIER_ONLY_DOMESTIC_ZH in facts["direct_kazakhstan_shipping"].raw_value
+
+
+def test_forwarder_offer_stays_confirmed_positive() -> None:
+    result = _2b_ingest(_2b_battle_conversation())
+    facts = {fact.semantic_key: fact for fact in result.state.supplier_facts}
+    assert facts["china_forwarder_shipping"].normalized_value is True
+
+
+def test_hypothetical_kz_clause_does_not_close_direct_shipping() -> None:
+    observation = _2b_conversation_observation(
+        actor="supplier",
+        origin="supplier_reply",
+        text="如果可以直接发货到哈萨克斯坦就好了",
+        order=1,
+        at="2026-10-01T05:03:00+00:00",
+    )
+    result = _2b_ingest([observation])
+    facts = {fact.semantic_key: fact for fact in result.state.supplier_facts}
+    assert "direct_kazakhstan_shipping" not in facts
+
+
+def test_positive_domestic_phrase_is_not_a_negative_direct_answer() -> None:
+    observation = _2b_conversation_observation(
+        actor="supplier",
+        origin="supplier_reply",
+        text="国内快递我们可以发的",
+        order=1,
+        at="2026-10-01T05:03:00+00:00",
+    )
+    result = _2b_ingest([observation])
+    facts = {fact.semantic_key: fact for fact in result.state.supplier_facts}
+    assert "direct_kazakhstan_shipping" not in facts
+
+
+def test_forwarder_clause_negatives_and_problem_guard() -> None:
+    negative = _2b_ingest(
+        [
+            _2b_conversation_observation(
+                actor="supplier",
+                origin="supplier_reply",
+                text="我们没有转运仓库",
+                order=1,
+                at="2026-10-01T05:03:00+00:00",
+            )
+        ]
+    )
+    facts = {fact.semantic_key: fact for fact in negative.state.supplier_facts}
+    assert facts["china_forwarder_shipping"].normalized_value is False
+
+    positive = _2b_ingest(
+        [
+            _2b_conversation_observation(
+                actor="supplier",
+                origin="supplier_reply",
+                text="转运仓库没有问题",
+                order=1,
+                at="2026-10-01T05:03:00+00:00",
+            )
+        ]
+    )
+    facts = {fact.semantic_key: fact for fact in positive.state.supplier_facts}
+    assert facts["china_forwarder_shipping"].normalized_value is True
+
+
+def test_owner_data_entries_parse_key_value_pairs() -> None:
+    entries, unrecognized = parse_owner_data_entries("количество=100, срок=2 недели")
+    assert unrecognized == []
+    by_key = {entry.semantic_key: entry for entry in entries}
+    assert by_key["quantity_context"].value_text == "100"
+    assert by_key["quantity_context"].chinese == "数量：100"
+    assert by_key["lead_time"].value_text == "2 недели"
+    assert by_key["lead_time"].chinese == "交货期：2周"
+
+
+def test_owner_address_value_survives_inner_comma() -> None:
+    entries, unrecognized = parse_owner_data_entries("адрес=ул. Ленина 5, офис 3")
+    assert unrecognized == []
+    assert len(entries) == 1
+    assert entries[0].semantic_key == "transit_warehouse_address"
+    assert entries[0].value_text == "ул. Ленина 5, офис 3"
+    assert entries[0].chinese == "转运仓库地址：ул. Ленина 5, офис 3"
+
+
+def test_owner_data_unrecognized_fragments_are_reported() -> None:
+    entries, unrecognized = parse_owner_data_entries("привет как дела")
+    assert entries == []
+    assert unrecognized == ["привет как дела"]
+
+
+def test_owner_observation_changes_semantics_without_touching_requirements() -> None:
+    base = _2b_ingest(_2b_battle_conversation())
+    with_owner = _2b_ingest([*_2b_battle_conversation(), _2b_owner_observation("количество=100")])
+
+    base_keys = {(item.origin, item.semantic_key) for item in base.state.requirements}
+    owner_keys = {(item.origin, item.semantic_key) for item in with_owner.state.requirements}
+    assert base_keys == owner_keys
+    assert with_owner.state.supplier_facts == base.state.supplier_facts
+
+    answers = owner_topic_answers(with_owner.state)
+    assert answers["quantity_context"].value_text == "100"
+    # The owner data bump must be visible as a semantic change for the revision.
+    assert with_owner.state.revision >= base.state.revision
+
+
+def _2b_draft_conversation(*owner_extra: Any) -> list[Any]:
+    return [
+        _2b_conversation_observation(
+            actor="buyer",
+            origin="original_buyer_requirement",
+            text="мне нужна точная цена",
+            order=1,
+            at="2026-10-01T04:50:00+00:00",
+        ),
+        _2b_conversation_observation(
+            actor="supplier",
+            origin="supplier_reply",
+            text=SUPPLIER_GREETING_QUESTIONS_ZH,
+            translation_ru="Здравствуйте, какое вам нужно количество? Когда нужна поставка?",
+            order=2,
+            at="2026-10-01T04:55:00+00:00",
+        ),
+        *owner_extra,
+    ]
+
+
+def test_draft_answers_supplier_questions_from_owner_data() -> None:
+    result = _2b_ingest(
+        _2b_draft_conversation(_2b_owner_observation("количество=100, срок=2 недели"))
+    )
+    state = result.state
+
+    plan = build_canonical_draft_guard_plan(state)
+    assert "数量：100" in plan.fallback_draft_zh
+    assert "交货期：2周" in plan.fallback_draft_zh
+    assert EVASIVE_ANSWER_ZH not in plan.fallback_draft_zh
+    # The draft still appends the next UNSENT canonical question.
+    assert "请提供准确单价" in plan.fallback_draft_zh
+    assert state.pending_draft is not None
+    assert "Количество: 100" in state.pending_draft.russian
+    assert "Срок отправки: 2 недели" in state.pending_draft.russian
+
+
+def test_draft_uses_fixed_evasive_default_without_owner_data() -> None:
+    result = _2b_ingest(_2b_draft_conversation())
+    plan = build_canonical_draft_guard_plan(result.state)
+
+    assert EVASIVE_ANSWER_ZH in plan.fallback_draft_zh
+    assert "数量：" not in plan.fallback_draft_zh
+    assert result.state.pending_draft is not None
+    assert EVASIVE_ANSWER_RU in result.state.pending_draft.russian
+
+
+def test_unrenderable_owner_value_falls_back_to_evasive() -> None:
+    result = _2b_ingest(
+        _2b_draft_conversation(_2b_owner_observation("срок=как можно быстрее"))
+    )
+    plan = build_canonical_draft_guard_plan(result.state)
+
+    answers = owner_topic_answers(result.state)
+    assert answers["lead_time"].chinese is None
+    assert EVASIVE_ANSWER_ZH in plan.fallback_draft_zh
+
+
+def test_brief_lists_waiting_owner_topics_with_data_hint() -> None:
+    without_owner = _2b_ingest(_2b_draft_conversation())
+    brief = format_1688_deal_brief(
+        SimpleNamespace(
+            task_id=4,
+            canonical_state=without_owner.state.to_dict(),
+            suggested_reply_zh=None,
+            draft_already_sent=False,
+        )
+    )
+    assert "Поставщик ждёт от тебя:" in brief
+    assert "/data 4 количество=<значение>" in brief
+
+    with_owner = _2b_ingest(
+        _2b_draft_conversation(_2b_owner_observation("количество=100, срок=2 недели"))
+    )
+    brief_answered = format_1688_deal_brief(
+        SimpleNamespace(
+            task_id=4,
+            canonical_state=with_owner.state.to_dict(),
+            suggested_reply_zh=None,
+            draft_already_sent=False,
+        )
+    )
+    assert "Поставщик ждёт от тебя:" not in brief_answered
+
+
+def test_brief_draft_meaning_shows_owner_answer_in_russian() -> None:
+    result = _2b_ingest(
+        _2b_draft_conversation(_2b_owner_observation("количество=100, срок=2 недели"))
+    )
+    plan = build_canonical_draft_guard_plan(result.state)
+    brief = format_1688_deal_brief(
+        SimpleNamespace(
+            task_id=4,
+            canonical_state=result.state.to_dict(),
+            suggested_reply_zh=plan.fallback_draft_zh,
+            draft_already_sent=False,
+        )
+    )
+    assert "Количество: 100" in brief
+    assert "Следующее сообщение на китайском" in brief
+    assert "数量：100" in brief
+
+
+def test_transit_warehouse_followup_proposed_after_negative_direct_answer() -> None:
+    result = _2b_ingest(_2b_battle_conversation())
+    plan = build_canonical_draft_guard_plan(result.state)
+
+    assert "transit_warehouse_logistics" in [
+        slot.semantic_key for slot in plan.actionable_question_slots
+    ]
+    assert "请问可以发货到我们指定的转运仓库吗" in plan.fallback_draft_zh
+    assert "发货到转运仓库的国内运费" in plan.fallback_draft_zh
+
+
+def test_transit_warehouse_followup_includes_owner_address() -> None:
+    result = _2b_ingest(
+        [*_2b_battle_conversation(), _2b_owner_observation("адрес=Жибек Жолы 5")]
+    )
+    plan = build_canonical_draft_guard_plan(result.state)
+
+    slot = next(
+        slot
+        for slot in plan.actionable_question_slots
+        if slot.semantic_key == "transit_warehouse_logistics"
+    )
+    assert "仓库地址：Жибек Жолы 5。" in slot.canonical_question_zh
+    assert "仓库地址：Жибек Жолы 5。" in plan.fallback_draft_zh
+
+
+def test_transit_warehouse_followup_not_proposed_while_direct_question_open() -> None:
+    result = _2b_ingest(
+        [
+            _2b_conversation_observation(
+                actor="supplier",
+                origin="supplier_reply",
+                text=SUPPLIER_FORWARDER_POSITIVE_ZH,
+                order=1,
+                at="2026-10-01T05:03:00+00:00",
+            )
+        ]
+    )
+    plan = build_canonical_draft_guard_plan(result.state)
+    assert "transit_warehouse_logistics" not in [
+        slot.semantic_key for slot in plan.actionable_question_slots
+    ]
+
+
+def test_transit_warehouse_followup_not_proposed_without_forwarder_fact() -> None:
+    result = _2b_ingest(
+        [
+            _2b_conversation_observation(
+                actor="buyer",
+                origin="sent_buyer_question",
+                text=BUYER_KZ_QUESTION_ZH,
+                order=1,
+                at="2026-10-01T05:00:00+00:00",
+            ),
+            _2b_conversation_observation(
+                actor="supplier",
+                origin="supplier_reply",
+                text=SUPPLIER_NEGATIVE_SHORT_ZH,
+                order=2,
+                at="2026-10-01T05:03:00+00:00",
+            ),
+        ]
+    )
+    plan = build_canonical_draft_guard_plan(result.state)
+    assert "transit_warehouse_logistics" not in [
+        slot.semantic_key for slot in plan.actionable_question_slots
+    ]
+
+
+def test_transit_warehouse_followup_suppressed_when_already_sent() -> None:
+    result = _2b_ingest(_2b_battle_conversation())
+    sent_followup = (
+        "感谢您的回复。请问可以发货到我们指定的转运仓库吗？"
+        "如果可以，发货到转运仓库的国内运费是多少？谢谢。"
+    )
+    plan = build_canonical_draft_guard_plan(
+        result.state,
+        already_sent_question_texts=[sent_followup],
+    )
+
+    assert "transit_warehouse_logistics" not in [
+        slot.semantic_key for slot in plan.actionable_question_slots
+    ]
+    assert "请问可以发货到我们指定的转运仓库吗" not in plan.fallback_draft_zh
+
+
+def test_stale_pending_revision_detector() -> None:
+    memory = SimpleNamespace(
+        revision=3,
+        pending_draft=PendingNegotiationDraft(
+            russian="r",
+            chinese="感谢您的回复。谢谢。",
+            addresses_requirement_ids=(),
+            based_on_state_revision=3,
+        ),
+    )
+    stale_task = SimpleNamespace(
+        pending_suggested_reply_json={"canonical_state_revision": 2},
+    )
+    fresh_task = SimpleNamespace(
+        pending_suggested_reply_json={"canonical_state_revision": 3},
+    )
+    missing_task = SimpleNamespace(pending_suggested_reply_json={})
+
+    assert _pending_canonical_revision_stale(stale_task, memory) is True
+    assert _pending_canonical_revision_stale(fresh_task, memory) is False
+    assert _pending_canonical_revision_stale(missing_task, memory) is False
+    assert _canonical_pending_state_text(memory) == "感谢您的回复。谢谢。"
+
+
+def test_request_form_greeting_topics_are_detected_without_question_mark() -> None:
+    """The 1688 auto-greeting requests data politely (no "?"): 订单数量 + 交货时间."""
+
+    greeting = (
+        "您好！感谢您对我们产品的关注。请告诉我们您的订单数量和交货时间要求，"
+        "我们将核实库存并尽快为您安排发货。"
+    )
+    observations = [
+        _2b_conversation_observation(
+            actor="supplier",
+            origin="supplier_reply",
+            text=greeting,
+            translation_ru=(
+                "Здравствуйте! Спасибо за интерес к нашему товару. Сообщите количество "
+                "в заказе и желаемые сроки доставки."
+            ),
+            order=1,
+            at="2026-10-01T04:40:00+00:00",
+        ),
+        _2b_conversation_observation(
+            actor="buyer",
+            origin="sent_buyer_question",
+            text=BUYER_KZ_QUESTION_ZH,
+            order=2,
+            at="2026-10-01T05:00:00+00:00",
+        ),
+        _2b_conversation_observation(
+            actor="supplier",
+            origin="supplier_reply",
+            text=SUPPLIER_NEGATIVE_SHORT_ZH,
+            order=3,
+            at="2026-10-01T05:03:00+00:00",
+        ),
+        _2b_conversation_observation(
+            actor="supplier",
+            origin="supplier_reply",
+            text=SUPPLIER_ONLY_DOMESTIC_ZH,
+            order=4,
+            at="2026-10-01T05:03:10+00:00",
+        ),
+        _2b_conversation_observation(
+            actor="supplier",
+            origin="supplier_reply",
+            text=SUPPLIER_FORWARDER_POSITIVE_ZH,
+            order=5,
+            at="2026-10-01T05:03:20+00:00",
+        ),
+    ]
+
+    result = _2b_ingest(observations)
+    waiting = supplier_question_topics_waiting_owner_data(result.state)
+    assert "quantity_context" in waiting
+    assert "lead_time" in waiting
+    assert "transit_warehouse_address" in waiting
+
+    plan = build_canonical_draft_guard_plan(result.state)
+    assert EVASIVE_ANSWER_ZH in plan.fallback_draft_zh
+    assert "请问可以发货到我们指定的转运仓库吗" in plan.fallback_draft_zh
+
+    with_owner = _2b_ingest(
+        [*observations, _2b_owner_observation("количество=100, срок=2 недели")]
+    )
+    plan_answered = build_canonical_draft_guard_plan(with_owner.state)
+    assert "数量：100" in plan_answered.fallback_draft_zh
+    assert "交货期：2周" in plan_answered.fallback_draft_zh
+    assert EVASIVE_ANSWER_ZH not in plan_answered.fallback_draft_zh

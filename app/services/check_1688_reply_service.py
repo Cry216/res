@@ -812,6 +812,7 @@ class Check1688ReplyService:
                     )
                     supplier_messages_payload = _supplier_messages_payload(canonical_supplier_candidates)
                     already_sent_texts = _sent_outbound_texts(task, negotiation_memory)
+                    draft_refresh_needed = False
                     if brain_result.semantic_changed:
                         draft_selection = await self._select_guarded_draft(
                             supplier_messages=canonical_supplier_candidates,
@@ -838,6 +839,22 @@ class Check1688ReplyService:
                                 pending=persisted_pending,
                                 already_sent_texts=already_sent_texts,
                             )
+                        elif _pending_canonical_revision_stale(
+                            task, negotiation_memory
+                        ) and _canonical_pending_state_text(negotiation_memory):
+                            # Owner data entry (/data) bumped the canonical revision,
+                            # so the persisted draft no longer validates.  Recompose it
+                            # once through the same guarded selection and re-save below.
+                            draft_refresh_needed = True
+                            draft_selection = await self._select_guarded_draft(
+                                supplier_messages=canonical_supplier_candidates,
+                                negotiation_memory=negotiation_memory,
+                                canonical_analysis=analysis,
+                                pending=_coerce_json_object(
+                                    getattr(task, "pending_suggested_reply_json", None)
+                                ),
+                                already_sent_texts=already_sent_texts,
+                            )
                         else:
                             draft_selection = self._no_valid_pending_draft_selection(
                                 canonical_analysis=analysis,
@@ -845,7 +862,7 @@ class Check1688ReplyService:
                     suggested_reply_zh = draft_selection.suggested_reply_zh
                     draft_explanation_ru = draft_selection.draft_preview_ru
                     suggested_reply_saved = False
-                    if brain_result.semantic_changed and suggested_reply_zh:
+                    if (brain_result.semantic_changed or draft_refresh_needed) and suggested_reply_zh:
                         suggested_reply_saved = await self._save_pending_suggested_reply(
                             task=task,
                             task_id=task_id,
@@ -870,6 +887,7 @@ class Check1688ReplyService:
                             else "unavailable",
                             "suggested_reply_status": draft_selection.suggested_reply_status,
                             "draft_already_sent": draft_selection.draft_already_sent,
+                            "canonical_draft_refresh": draft_refresh_needed,
                             "negotiation_memory_saved": negotiation_memory_saved,
                             "canonical_schema_version": negotiation_memory.schema_version,
                             "canonical_state_revision": negotiation_memory.revision,
@@ -3370,6 +3388,24 @@ def _looks_like_platform_wait_notice_text(text: str) -> bool:
 def _normalized_supplier_text_key(text: str) -> str:
     normalized = unicodedata.normalize("NFKC", text or "")
     return re.sub(r"\s+", " ", normalized).casefold().strip()
+
+
+def _canonical_pending_state_text(memory: NegotiationMemory) -> str:
+    pending = memory.pending_draft
+    return pending.chinese if pending is not None else ""
+
+
+def _pending_canonical_revision_stale(task: Any, memory: NegotiationMemory) -> bool:
+    """True when the persisted draft was saved against an older canonical revision."""
+
+    raw_pending = _coerce_json_object(getattr(task, "pending_suggested_reply_json", None))
+    raw_revision = raw_pending.get("canonical_state_revision")
+    if raw_revision is None:
+        return False
+    try:
+        return int(raw_revision) != int(memory.revision)
+    except (TypeError, ValueError):
+        return False
 
 
 def _sent_outbound_texts(task: Any, memory: Any = None) -> tuple[str, ...]:
