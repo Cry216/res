@@ -285,7 +285,36 @@ class TranslationService:
                     response.raise_for_status()
                     data = response.json()
                     content = data["candidates"][0]["content"]["parts"][0]["text"]
-                    return _clean_ai_translation(content)
+                    cleaned = _clean_ai_translation(content)
+                    if not cleaned:
+                        # Valid HTTP response whose extracted text is empty:
+                        # log the raw response shape once so a systematic
+                        # silent empty (battle: 都是5元的基础运费的…) can be
+                        # diagnosed.  Shape only — never the full body.
+                        candidates = data.get("candidates")
+                        first_candidate = (
+                            candidates[0]
+                            if isinstance(candidates, list)
+                            and candidates
+                            and isinstance(candidates[0], dict)
+                            else {}
+                        )
+                        candidate_content = first_candidate.get("content")
+                        candidate_parts = (
+                            candidate_content.get("parts")
+                            if isinstance(candidate_content, dict)
+                            else None
+                        )
+                        logger.warning(
+                            "supplier_translation_gemini_empty_response "
+                            "model=%s finish_reason=%s candidate_count=%s parts_count=%s source_chars=%s",
+                            model,
+                            str(first_candidate.get("finishReason") or "unknown"),
+                            len(candidates) if isinstance(candidates, list) else -1,
+                            len(candidate_parts) if isinstance(candidate_parts, list) else -1,
+                            len(text),
+                        )
+                    return cleaned
                 except Exception as exc:
                     logger.warning("supplier_translation_gemini_failed model=%s error=%s", model, sanitize_error(exc))
         return None

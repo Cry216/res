@@ -1577,7 +1577,13 @@ def format_pending_1688_reply_result(
             "No browser was opened. No message was sent."
         )
 
-    if draft_matches_sent_outbound_text(
+    # 2B-v3: the initial-contact path is status-keyed in the send service, so
+    # this task.sent_message_zh comparison must not gate initial drafts — the
+    # first-message service writes sent_message_zh at task CREATION with the
+    # planned draft (creation-poisoned), which self-matched every new task.
+    if (
+        str(validated_pending.get("draft_kind") or "reply").strip() or "reply"
+    ) != "initial_contact" and draft_matches_sent_outbound_text(
         validated_pending.get("suggested_reply_text"),
         getattr(task, "sent_message_zh", None),
     ):

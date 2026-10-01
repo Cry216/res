@@ -48,6 +48,9 @@ from app.services.negotiation_brain_service import (
     canonical_supplier_fact_mapping,
     canonical_untranslated_supplier_texts,
     validate_canonical_draft_contract,
+    _TOPIC_ALREADY_ASKED_LINKS,
+    _TOPIC_SENT_DETECTORS,
+    _question_zh_texts,
 )
 from app.services.negotiation_reply_analyzer import NegotiationReplyAnalysis, NegotiationReplyAnalyzer
 from app.services.browser_profile_lock import acquire_1688_browser_profile_lock
@@ -867,12 +870,45 @@ class Check1688ReplyService:
                             persisted_pending_text = str(
                                 persisted_pending.get("suggested_reply_text") or ""
                             )
-                            draft_selection = await self._select_persisted_pending_draft(
-                                canonical_analysis=analysis,
-                                suggested_reply_zh=persisted_pending_text,
-                                pending=persisted_pending,
-                                already_sent_texts=already_sent_texts,
-                            )
+                            if _persisted_pending_linked_topic_stale(
+                                persisted_pending_text, already_sent_texts
+                            ):
+                                # 2B-v3: the persisted pre-linkage pending asks a
+                                # topic the topic-linkage already treats as sent.
+                                # Recompose once through the same guarded selection
+                                # as the stale-revision refresh instead of
+                                # re-offering the stale draft.
+                                draft_refresh_needed = True
+                                draft_selection = await self._select_guarded_draft(
+                                    supplier_messages=canonical_supplier_candidates,
+                                    negotiation_memory=negotiation_memory,
+                                    canonical_analysis=analysis,
+                                    pending=_coerce_json_object(
+                                        getattr(task, "pending_suggested_reply_json", None)
+                                    ),
+                                    already_sent_texts=already_sent_texts,
+                                )
+                                if (
+                                    draft_selection.suggested_reply_zh
+                                    == persisted_pending_text
+                                ):
+                                    # Recompose converged on the same text; keep the
+                                    # persisted selection so the pending is not
+                                    # re-saved on every check.
+                                    draft_refresh_needed = False
+                                    draft_selection = await self._select_persisted_pending_draft(
+                                        canonical_analysis=analysis,
+                                        suggested_reply_zh=persisted_pending_text,
+                                        pending=persisted_pending,
+                                        already_sent_texts=already_sent_texts,
+                                    )
+                            else:
+                                draft_selection = await self._select_persisted_pending_draft(
+                                    canonical_analysis=analysis,
+                                    suggested_reply_zh=persisted_pending_text,
+                                    pending=persisted_pending,
+                                    already_sent_texts=already_sent_texts,
+                                )
                         elif _pending_canonical_revision_stale(
                             task, negotiation_memory
                         ) and _canonical_pending_state_text(negotiation_memory):
@@ -3634,12 +3670,17 @@ def _pending_canonical_revision_stale(task: Any, memory: NegotiationMemory) -> b
 
 
 def _sent_outbound_texts(task: Any, memory: Any = None) -> tuple[str, ...]:
-    """Exact outbound buyer texts: task metadata plus canonical sent observations."""
+    """Exact outbound buyer texts from the canonical sent observations.
+
+    2B-v3: raw task.sent_message_zh is deliberately NOT a source — the
+    first-message service writes it at task CREATION with the planned draft,
+    so it is creation-poisoned and would self-match every initial-contact
+    draft.  Real sends are recorded as canonical buyer observations
+    (origin=sent_buyer_question); the immediate re-send of the same pending
+    stays blocked by the pending row's sent flag and the send-claim mechanics.
+    """
 
     texts: list[str] = []
-    task_sent = sanitize_text(getattr(task, "sent_message_zh", None), max_length=2000)
-    if task_sent:
-        texts.append(task_sent)
     for observation in getattr(memory, "observations", None) or ():
         if getattr(observation, "actor", "") != "buyer":
             continue
@@ -3662,6 +3703,49 @@ def _text_matches_any_sent_outbound(text: str, sent_texts: Sequence[str]) -> boo
     return any(
         key == _normalized_supplier_text_key(sent_text) for sent_text in sent_texts if sent_text
     )
+
+
+def _persisted_pending_linked_topic_stale(
+    pending_text: str,
+    already_sent_texts: Sequence[str],
+) -> bool:
+    """True when a persisted pre-linkage pending asks a topic the 2B-v2
+    topic-linkage already treats as sent.
+
+    The persisted-reuse guard only knows normalized EQUALITY against sent
+    texts, so a stale pending can re-offer the linked target question in
+    fresh words (请提供中国境内运费 after the transit-warehouse follow-up
+    发货到转运仓库的国内运费是多少 already left the chat) or re-offer the
+    linked source follow-up itself.  Battle task-4 shape, 2026-10-01 23:15.
+    """
+
+    pending_key = _normalized_supplier_text_key(pending_text)
+    if not pending_key:
+        return False
+    sent_keys = [
+        key for key in (_normalized_supplier_text_key(text) for text in already_sent_texts) if key
+    ]
+    if not sent_keys:
+        return False
+    for source_key, targets in _TOPIC_ALREADY_ASKED_LINKS.items():
+        markers = _TOPIC_SENT_DETECTORS.get(source_key, ())
+        if not markers:
+            continue
+        source_sent = any(
+            marker in sent_key for sent_key in sent_keys for marker in markers
+        )
+        if not source_sent:
+            continue
+        pending_is_source = any(marker in pending_key for marker in markers)
+        pending_asks_linked = any(
+            question_key in pending_key
+            for target in targets
+            for question_text in _question_zh_texts(target)
+            if (question_key := _normalized_supplier_text_key(question_text))
+        )
+        if pending_is_source or pending_asks_linked:
+            return True
+    return False
 
 
 def _dedupe_supplier_messages_by_text(payload: list[dict[str, Any]]) -> list[dict[str, Any]]:

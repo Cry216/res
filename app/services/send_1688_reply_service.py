@@ -22,7 +22,7 @@ from app.db.repositories import (
     mark_pending_1688_reply_sent,
     release_pending_1688_send_claim,
 )
-from app.db.models import User1688AuthStatus
+from app.db.models import NegotiationTaskStatus, User1688AuthStatus
 from app.domain.negotiation_memory import parse_negotiation_memory
 from app.services.browser_profile_lock import acquire_1688_browser_profile_lock
 from app.services.check_1688_reply_service import (
@@ -200,18 +200,41 @@ class Send1688ReplyService:
 
         # Duplicate guard, before any browser launch, claim, or approval work:
         # a draft equal to an already-sent outbound message would re-send the
-        # same question to the supplier.  Sent-record sources: task.sent_message_zh
-        # (written by mark_pending_1688_reply_sent from the verified outgoing
-        # text) plus the canonical memory's buyer sent observations.  The reply
-        # send flow records no negotiation_messages direction=out rows, so there
-        # is no newest row to consult here.  The pending row is left untouched.
+        # same question to the supplier.  Sent-record source: the canonical
+        # memory's buyer sent observations (origin=sent_buyer_question).  The
+        # reply send flow records no negotiation_messages direction=out rows,
+        # so there is no newest row to consult here.  The pending row is left
+        # untouched.
+        #
+        # 2B-v3: the first-message service writes task.sent_message_zh at task
+        # CREATION with the planned draft, so raw task metadata is
+        # creation-poisoned and is excluded from _sent_outbound_texts.  The
+        # initial-contact path is therefore status-keyed, never content-keyed:
+        # task.status == "sent" means the first contact already went out and a
+        # re-send is refused; needs_review/approval_required (any pre-send
+        # status) proceeds.  The reply path keeps the normalized-equality guard.
+        pending_draft_kind = str(pending.get("draft_kind") or "reply").strip() or "reply"
+        task_status = str(
+            getattr(getattr(task, "status", None), "value", getattr(task, "status", None)) or ""
+        ).strip()
         try:
             canonical_memory = parse_negotiation_memory(
                 getattr(task, "negotiation_memory_json", None)
             )
         except Exception:
             canonical_memory = None
-        if _text_matches_any_sent_outbound(
+        if pending_draft_kind == "initial_contact":
+            if task_status == NegotiationTaskStatus.SENT.value:
+                return Send1688ReplyOutcome(
+                    task_id=task_id,
+                    task=task,
+                    pending=pending,
+                    final_result="draft_already_sent",
+                    error="initial_message_already_sent",
+                    pending_reply_text=pending_reply_text,
+                    pending_reply_hash=pending_reply_hash,
+                )
+        elif _text_matches_any_sent_outbound(
             pending_reply_text,
             _sent_outbound_texts(task, canonical_memory),
         ):
@@ -225,7 +248,7 @@ class Send1688ReplyService:
                 pending_reply_hash=pending_reply_hash,
             )
 
-        draft_kind = str(pending.get("draft_kind") or "reply").strip() or "reply"
+        draft_kind = pending_draft_kind
         supplier_chat_url = str(getattr(task, "supplier_chat_url", None) or "").strip()
         product_url = str(pending.get("target_url") or "")
         if draft_kind == "initial_contact":

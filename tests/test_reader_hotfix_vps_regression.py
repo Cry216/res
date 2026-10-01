@@ -516,7 +516,7 @@ def test_persisted_pending_draft_matching_sent_text_is_suppressed() -> None:
     assert selection.suggested_reply_status == "already_sent_awaiting_supplier"
 
 
-def test_sent_outbound_texts_collect_task_and_memory_sources() -> None:
+def test_sent_outbound_texts_collect_canonical_memory_sources_only() -> None:
     memory = SimpleNamespace(
         observations=[
             SimpleNamespace(
@@ -543,19 +543,32 @@ def test_sent_outbound_texts_collect_task_and_memory_sources() -> None:
 
     texts = _sent_outbound_texts(task, memory)
 
-    assert texts == (SENT_ZH, "感谢您的回复。谢谢。")
+    # 2B-v3: raw task.sent_message_zh is creation-poisoned (the first-message
+    # service writes the PLANNED draft there at task creation) and is never a
+    # sent-record source; canonical memory observations stay authoritative.
+    assert texts == ("感谢您的回复。谢谢。",)
+    assert _sent_outbound_texts(task, None) == ()
     # Normalized equality: surrounding whitespace is ignored, but an extra
     # inner space is a different text and must not match.
-    assert _text_matches_any_sent_outbound(
-        "  感谢您的回复。请问可以直接发货到哈萨克斯坦吗？谢谢。 ", texts
+    memory_with_sent = SimpleNamespace(
+        observations=[
+            SimpleNamespace(
+                actor="buyer",
+                origin="sent_buyer_question",
+                validity="active",
+                raw_text=SENT_ZH,
+            )
+        ]
     )
+    sent_texts = _sent_outbound_texts(task, memory_with_sent)
+    assert _text_matches_any_sent_outbound(f"  {SENT_ZH} ", sent_texts)
     assert (
         _text_matches_any_sent_outbound(
-            "感谢您的回复。 请问可以直接发货到哈萨克斯坦吗？谢谢。", texts
+            "感谢您的回复。 请问可以直接发货到哈萨克斯坦吗？谢谢。", sent_texts
         )
         is False
     )
-    assert _text_matches_any_sent_outbound(NEXT_QUESTION_ZH, texts) is False
+    assert _text_matches_any_sent_outbound(NEXT_QUESTION_ZH, sent_texts) is False
     assert draft_matches_sent_outbound_text(SENT_ZH, SENT_ZH)
     assert not draft_matches_sent_outbound_text(NEXT_QUESTION_ZH, SENT_ZH)
 
@@ -857,12 +870,29 @@ def test_send_path_refuses_draft_matching_sent_outbound_before_browser(
             raise AssertionError("send must not be called for an already-sent draft")
 
     async def run() -> None:
+        # 2B-v3 battle shape (task 4): the refusal must key on the canonical
+        # sent observation, never on raw task.sent_message_zh — the metadata
+        # field here differs from the pending text on purpose.
+        buyer_sent = build_negotiation_observation(
+            actor="buyer",
+            origin="sent_buyer_question",
+            raw_text=SENT_ZH,
+            source_kind="task_sent_message",
+            source_trust="task_metadata",
+        )
+        memory_json = json.dumps(
+            CanonicalNegotiationBrain()
+            .ingest(task_id=4, previous_state=None, observations=[buyer_sent])
+            .state.to_dict()
+        )
+
         async def load_pending(*, task_id: int, telegram_user_id: int):
             task = SimpleNamespace(
                 task_id=task_id,
                 telegram_user_id=telegram_user_id,
-                sent_message_zh=SENT_ZH,
-                negotiation_memory_json=None,
+                status="needs_review",
+                sent_message_zh="感谢您的回复。谢谢。",
+                negotiation_memory_json=memory_json,
                 supplier_chat_url="https://air.1688.com/app/x/?offerId=4&touid=S",
                 pending_draft_sent_at=None,
             )
@@ -870,6 +900,7 @@ def test_send_path_refuses_draft_matching_sent_outbound_before_browser(
                 "task_id": task_id,
                 "suggested_reply_text": SENT_ZH,
                 "draft_revision": 3,
+                "draft_kind": "reply",
                 "sent": False,
             }
             return task, pending
@@ -878,6 +909,7 @@ def test_send_path_refuses_draft_matching_sent_outbound_before_browser(
         outcome = await service.send_latest_pending_reply(task_id=4, telegram_user_id=1)
 
         assert outcome.final_result == "draft_already_sent"
+        assert outcome.error == "pending_reply_text_matches_sent_outbound"
         # The pending row is refused verbatim: nothing cleared, nothing altered.
         assert outcome.pending is not None
         assert outcome.pending["sent"] is False
@@ -1907,3 +1939,421 @@ def test_owner_answer_zh_lines_join_with_sentence_separator() -> None:
 
     assert "交货期：2周。数量：100" in draft
     assert "交货期：2周数量" not in draft
+
+
+# --- Phase 2B-v3 additions (2026-10-01): status-keyed initial-send guard,
+# creation-poisoned sent_message_zh dropped from the reply-path sent sources,
+# persisted-pending topic-linkage recompose, and the Gemini empty-response
+# shape log.  Bases: live VPS files at HEAD bf4f60f, sha256 in SHA256SUMS.pre.
+
+from app.services.check_1688_reply_service import _persisted_pending_linked_topic_stale
+
+INITIAL_CONTACT_URL = "https://detail.1688.com/offer/6.html"
+P1_CREATION_DRAFT_ZH = (
+    "您好！我们是哈萨克斯坦的采购商，请问可以直接发货到哈萨克斯坦吗？谢谢。"
+)
+
+
+def _initial_task_and_pending(
+    *,
+    status: str,
+    memory_json: str | None,
+) -> tuple[SimpleNamespace, dict[str, Any]]:
+    # Task-6 battle shape: the first-message service wrote the planned draft
+    # into sent_message_zh at CREATION; nothing was ever sent.
+    task = SimpleNamespace(
+        task_id=6,
+        telegram_user_id=1,
+        status=status,
+        sent_message_zh=P1_CREATION_DRAFT_ZH,
+        negotiation_memory_json=memory_json,
+        product_url=INITIAL_CONTACT_URL,
+        supplier_url=INITIAL_CONTACT_URL,
+        supplier_chat_url=None,
+        pending_draft_sent_at=None,
+        offer_id="6",
+    )
+    pending = {
+        "task_id": 6,
+        "suggested_reply_text": P1_CREATION_DRAFT_ZH,
+        "draft_revision": 1,
+        "draft_kind": "initial_contact",
+        "target_url": INITIAL_CONTACT_URL,
+        "sent": False,
+    }
+    return task, pending
+
+
+def test_initial_send_allowed_for_new_task_with_creation_sent_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+
+    import app.services.send_1688_reply_service as send_module
+    from app.db.models import User1688AuthStatus
+
+    calls = {"send": 0, "mark": 0}
+
+    class FakeInitialSender:
+        async def send_initial_message(self, **kwargs: Any) -> Any:
+            calls["send"] += 1
+            return SimpleNamespace(
+                success=True,
+                message_sent=True,
+                error=None,
+                send_verified_by="new_outgoing_contains_planned_message",
+                inserted_text=kwargs["message_text"],
+                composer_text_after_insert=kwargs["message_text"],
+                send_clicked=True,
+                exact_outgoing_message_text=kwargs["message_text"],
+                exact_outgoing_message_sha256=hashlib.sha256(
+                    kwargs["message_text"].encode("utf-8")
+                ).hexdigest(),
+                supplier_chat_url=None,
+            )
+
+    async def fake_auth_loader(telegram_user_id: int) -> Any:
+        return SimpleNamespace(auth_status=User1688AuthStatus.CONNECTED.value)
+
+    async def fake_mode_loader(**kwargs: Any) -> Any:
+        return SimpleNamespace(mode="manual")
+
+    async def fake_send_claim(**kwargs: Any) -> Any:
+        return SimpleNamespace(claim_token="claim-6")
+
+    async def fake_sent_marker(**kwargs: Any) -> Any:
+        calls["mark"] += 1
+        return {"sent": True, "sent_at": "2026-10-02T00:00:00+00:00"}
+
+    async def run(memory_json: str | None) -> None:
+        calls["send"] = 0
+        calls["mark"] = 0
+
+        async def load_pending(*, task_id: int, telegram_user_id: int):
+            return _initial_task_and_pending(status="needs_review", memory_json=memory_json)
+
+        service = send_module.Send1688ReplyService(
+            pending_loader=load_pending,
+            sender=FakeInitialSender(),
+            auth_loader=fake_auth_loader,
+            mode_loader=fake_mode_loader,
+            send_claim=fake_send_claim,
+            sent_marker=fake_sent_marker,
+        )
+        monkeypatch.setattr(
+            send_module,
+            "resolve_browser_profile_identity",
+            lambda uid: SimpleNamespace(commercial=False, telegram_user_id=uid, user_data_dir="x"),
+        )
+        outcome = await service.send_latest_pending_reply(
+            task_id=6,
+            telegram_user_id=1,
+            approval_token="token-6",
+            approval_revision=1,
+            approval_draft_hash=hashlib.sha256(
+                P1_CREATION_DRAFT_ZH.encode("utf-8")
+            ).hexdigest(),
+        )
+
+        assert outcome.final_result == "sent"
+        assert outcome.sent is True
+        assert calls["send"] == 1
+        assert calls["mark"] == 1
+
+    # Scenario 1: creation-poisoned metadata only (empty canonical memory).
+    asyncio.run(run(memory_json=None))
+    # Scenario 2: a canonical memory already carries a buyer observation equal
+    # to the planned draft (metadata fallback ran pre-send) — the initial path
+    # must stay status-keyed, never content-keyed, so this still proceeds.
+    poisoned_observation = build_negotiation_observation(
+        actor="buyer",
+        origin="sent_buyer_question",
+        raw_text=P1_CREATION_DRAFT_ZH,
+        source_kind="task_sent_message",
+        source_trust="task_metadata",
+    )
+    poisoned_memory_json = json.dumps(
+        CanonicalNegotiationBrain()
+        .ingest(task_id=6, previous_state=None, observations=[poisoned_observation])
+        .state.to_dict()
+    )
+    asyncio.run(run(memory_json=poisoned_memory_json))
+
+
+def test_initial_send_refused_when_task_status_sent() -> None:
+    import app.services.send_1688_reply_service as send_module
+    from app.bot.negotiation_1688 import format_send_1688_reply_result
+
+    class ExplodingInitialSender:
+        async def send_initial_message(self, **kwargs: Any) -> Any:
+            raise AssertionError("initial send must not be called when task already sent")
+
+        async def send_message(self, **kwargs: Any) -> Any:
+            raise AssertionError("reply send must not be called for an initial pending")
+
+    async def run() -> None:
+        async def load_pending(*, task_id: int, telegram_user_id: int):
+            return _initial_task_and_pending(status="sent", memory_json=None)
+
+        service = send_module.Send1688ReplyService(
+            pending_loader=load_pending,
+            sender=ExplodingInitialSender(),
+        )
+        outcome = await service.send_latest_pending_reply(task_id=6, telegram_user_id=1)
+
+        assert outcome.final_result == "draft_already_sent"
+        assert outcome.error == "initial_message_already_sent"
+        assert outcome.pending is not None
+        assert outcome.pending["sent"] is False
+        assert "sent_at" not in outcome.pending
+
+        text = format_send_1688_reply_result(outcome)
+        assert "Status: draft_already_sent" in text
+        assert "No browser was opened. No message was sent." in text
+
+    asyncio.run(run())
+
+
+def test_pending_view_renders_initial_draft_despite_creation_sent_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.bot.negotiation_1688 as negotiation_module
+
+    monkeypatch.setattr(
+        negotiation_module,
+        "validate_pending_1688_reply_suggestion",
+        lambda **kwargs: {
+            "suggested_reply_text": P1_CREATION_DRAFT_ZH,
+            "draft_kind": "initial_contact",
+        },
+    )
+    # Creation-poisoned metadata: the initial draft equals sent_message_zh, but
+    # the /pending view must not call it already-sent (status-keyed send path).
+    task = SimpleNamespace(
+        task_id=6,
+        sent_message_zh=P1_CREATION_DRAFT_ZH,
+        negotiation_memory_json=None,
+    )
+
+    text = negotiation_module.format_pending_1688_reply_result(
+        task_id=6,
+        task=task,
+        pending={"suggested_reply_text": P1_CREATION_DRAFT_ZH},
+    )
+
+    assert "draft_already_sent" not in text
+    # The comparison skipped, validation passed, canonical state is absent:
+    # the view says so instead of falsely blocking.
+    assert "canonical_state_unavailable" in text
+
+
+def test_persisted_pending_linked_topic_stale_predicate() -> None:
+    sent_transit = [
+        "感谢您。请问可以发货到我们指定的转运仓库吗？发货到转运仓库的国内运费是多少？谢谢。"
+    ]
+    # Battle 23:15: the persisted pre-linkage pending asks the linked target
+    # (domestic shipping cost) in fresh words.
+    assert _persisted_pending_linked_topic_stale("请提供中国境内运费。", sent_transit) is True
+    # The persisted pending IS the linked source follow-up itself.
+    assert (
+        _persisted_pending_linked_topic_stale("发货到转运仓库的国内运费是多少？", sent_transit)
+        is True
+    )
+    # Source topic never sent: the linkage is not live, no recompose.
+    assert (
+        _persisted_pending_linked_topic_stale("请提供中国境内运费。", ["您好，请问需要多少数量？"])
+        is False
+    )
+    # Pending asks an unrelated topic while the transit topic was sent.
+    assert _persisted_pending_linked_topic_stale("请提供准确单价。", sent_transit) is False
+    # No sent texts at all: nothing can be stale by linkage.
+    assert _persisted_pending_linked_topic_stale("请提供中国境内运费。", []) is False
+
+
+def test_check_reply_persisted_pending_linked_topic_recomposes_without_stale_ask(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    monkeypatch.setattr("app.services.check_1688_reply_service.ROOT_DIR", tmp_path)
+    stale_pending_zh = "您好。请提供中国境内运费。谢谢。"
+    transit_sent_zh = "发货到转运仓库的国内运费是多少？"
+    owner_instruction_zh = "您好，我想采购2件，请问单价多少？"
+    scope = "task:4:central_conversation"
+
+    # The saved observations must be byte-identical to what the check run
+    # itself rebuilds (task metadata + the trusted supplier bubble), so the
+    # re-ingest is a no-op and the run stays on the persisted-pending branch.
+    transit_metadata_obs = build_negotiation_observation(
+        actor="buyer",
+        origin="sent_buyer_question",
+        raw_text=transit_sent_zh,
+        source_hash=_message_hash(transit_sent_zh),
+        source_kind="task_sent_message",
+        source_scope=scope,
+        source_trust="task_metadata",
+    )
+    owner_requirement_obs = build_negotiation_observation(
+        actor="buyer",
+        origin="original_buyer_requirement",
+        raw_text=owner_instruction_zh,
+        source_kind="task_requirements",
+        source_trust="task_metadata",
+    )
+    supplier_seen_obs = build_negotiation_observation(
+        actor="supplier",
+        origin="supplier_reply",
+        raw_text=_2BV2_SEEN_ZH,
+        translation_ru="Можем отправить на ваш трансферный склад",
+        translation_source="translation_service_deterministic",
+        translation_status="accepted",
+        observed_at=datetime(2026, 9, 30, 17, 46, tzinfo=timezone.utc),
+        order=490000,
+        source_hash=_message_hash(_2BV2_SEEN_ZH),
+        source_kind="browser_chat_reader",
+        source_scope=scope,
+        source_trust="owner_validated_conversation_snapshot",
+    )
+    previous_state = CanonicalNegotiationBrain().ingest(
+        task_id=4,
+        previous_state=None,
+        observations=[transit_metadata_obs, owner_requirement_obs, supplier_seen_obs],
+    ).state.to_dict()
+    task = _2bv2_task(
+        conditions=owner_instruction_zh,
+        sent_message_zh=transit_sent_zh,
+        negotiation_memory_json=json.dumps(previous_state),
+        pending_suggested_reply_json=json.dumps(
+            {
+                "task_id": 4,
+                "suggested_reply_text": stale_pending_zh,
+                "draft_revision": 5,
+                "draft_kind": "reply",
+                "sent": False,
+            }
+        ),
+    )
+
+    async def fake_get_task(*, task_id: int) -> Any:
+        return task
+
+    async def fake_pending_loader(*, task_id: int, telegram_user_id: int):
+        return task, json.loads(task.pending_suggested_reply_json)
+
+    monkeypatch.setattr(
+        "app.services.check_1688_reply_service.get_negotiation_task", fake_get_task
+    )
+    monkeypatch.setattr(
+        "app.services.check_1688_reply_service.validate_pending_1688_reply_suggestion",
+        lambda **kwargs: kwargs["pending"],
+    )
+    captured: dict[str, Any] = {}
+
+    async def fake_context_saver(
+        *,
+        task_id: int,
+        supplier_messages: list[Any],
+        check_result: dict[str, Any],
+        checked_at: Any = None,
+    ) -> bool:
+        return True
+
+    async def fake_memory_saver(*, task_id: int, memory: Any, updated_at: Any = None) -> Any:
+        return memory
+
+    async def fake_draft_saver(**kwargs: Any) -> dict[str, Any]:
+        captured["draft"] = kwargs
+        return {"saved": True}
+
+    # A trusted supplier bubble already present in the seen state keeps the
+    # run on the no_new_reply reconcile path with unchanged semantics.
+    seen_candidate = _candidate_from_raw(
+        text=_2BV2_SEEN_ZH, bubble_rect=_rect(340, 220, 930, 300)
+    )
+    service = Check1688ReplyService(
+        browser_controller=_StaticBrowser(_2bv2_read_result([seen_candidate])),
+        analyzer=_NoRewriteAnalyzer(),
+        translation_service=_CountingTranslation(async_answer="Задумайтесь."),
+        check_context_saver=fake_context_saver,
+        negotiation_memory_saver=fake_memory_saver,
+        suggested_reply_saver=fake_draft_saver,
+        pending_suggested_reply_loader=fake_pending_loader,
+        audit_writer=lambda payload: captured.update(audit=payload),
+    )
+
+    outcome = asyncio.run(service.check_reply(task_id=4, telegram_user_id=77))
+
+    assert outcome.final_result == "no_new_reply"
+    assert captured["audit"]["canonical_semantic_changed"] is False
+    # The stale pending (saved 17:22, pre-linkage) asked the linked target in
+    # fresh words; the recomposed draft must drop the re-ask instead of
+    # re-offering it.
+    assert captured["audit"]["canonical_draft_refresh"] is True
+    recomposed = captured["draft"]["suggested_reply_text"]
+    assert recomposed != stale_pending_zh
+    assert "请提供中国境内运费" not in recomposed
+    assert "请提供准确单价" in recomposed
+
+
+def test_gemini_empty_response_logs_raw_shape(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import app.services.supplier_chat.translation_service as translation_module
+
+    class FakeResponse:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {"role": "model", "parts": [{"text": ""}]},
+                    }
+                ]
+            }
+
+    class FakeClient:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> "FakeClient":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def post(self, url: str, **kwargs: Any) -> FakeResponse:
+            return FakeResponse()
+
+    monkeypatch.setattr(translation_module.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(
+        translation_module,
+        "settings",
+        SimpleNamespace(openai_api_key=None, gemini_api_key="test-key"),
+    )
+
+    with caplog.at_level(
+        logging.WARNING, logger="app.services.supplier_chat.translation_service"
+    ):
+        result = asyncio.run(
+            translation_module.TranslationService()._translate_with_gemini(
+                "都是5元的基础运费的，偏远地区20起步另算的"
+            )
+        )
+
+    assert not result
+    empty_lines = [
+        record
+        for record in caplog.records
+        if "supplier_translation_gemini_empty_response" in record.getMessage()
+    ]
+    assert len(empty_lines) == 1
+    message = empty_lines[0].getMessage()
+    assert "finish_reason=STOP" in message
+    assert "candidate_count=1" in message
+    assert "parts_count=1" in message
+    # Shape only — the full response body must never be logged.
+    assert '"text"' not in message
+    assert '"parts"' not in message
