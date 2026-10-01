@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from dataclasses import dataclass
@@ -13,6 +14,11 @@ from app.services.gemini_models import DEFAULT_GEMINI_FLASH_MODEL, gemini_model_
 from app.services.security.sanitizer import sanitize_error
 
 logger = logging.getLogger(__name__)
+
+# A full provider pass that ends with no usable text is almost always transient
+# provider flakiness.  Exactly one bounded retry keeps the added latency capped
+# at the retry delay plus one provider pass (~25 s worst case with timeouts).
+_TRANSLATION_NO_RESULT_RETRY_DELAY_SECONDS = 2.0
 
 _TRANSLATION_STYLE_INSTRUCTIONS = (
     "Translate this Chinese 1688 supplier chat message into direct, simple Russian "
@@ -167,6 +173,27 @@ class TranslationService:
         )
 
     async def _translate_with_configured_ai(self, text: str, context: str | None = None) -> str | None:
+        result, attempted_any_provider = await self._attempt_configured_ai_translation(
+            text,
+            context=context,
+        )
+        if result is not None:
+            return result
+        if not attempted_any_provider:
+            return None
+        logger.info(
+            "supplier_translation_no_result_retry attempt=1 outcome=no_result delay_seconds=%s",
+            _TRANSLATION_NO_RESULT_RETRY_DELAY_SECONDS,
+        )
+        await asyncio.sleep(_TRANSLATION_NO_RESULT_RETRY_DELAY_SECONDS)
+        result, _attempted = await self._attempt_configured_ai_translation(text, context=context)
+        return result
+
+    async def _attempt_configured_ai_translation(
+        self,
+        text: str,
+        context: str | None = None,
+    ) -> tuple[str | None, bool]:
         started = monotonic()
         attempted_providers: list[str] = []
         if settings.openai_api_key:
@@ -174,14 +201,14 @@ class TranslationService:
             result = await self._translate_with_openai(text, context=context)
             if result:
                 self._log_translation_ai_call("openai", started, text, result)
-                return result
+                return result, True
 
         if settings.gemini_api_key:
             attempted_providers.append("gemini")
             result = await self._translate_with_gemini(text, context=context)
             if result:
                 self._log_translation_ai_call("gemini", started, text, result)
-                return result
+                return result, True
 
         if attempted_providers:
             logger.info(
@@ -190,7 +217,7 @@ class TranslationService:
                 int((monotonic() - started) * 1000),
                 len(text),
             )
-        return None
+        return None, bool(attempted_providers)
 
     @staticmethod
     def _log_translation_ai_call(provider: str, started: float, source_text: str, translated: str) -> None:

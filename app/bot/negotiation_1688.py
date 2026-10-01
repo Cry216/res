@@ -11,7 +11,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from app.bot.deal_brief import format_1688_deal_brief
+from app.bot.deal_brief import draft_matches_sent_outbound_text, format_1688_deal_brief
 from app.core.config import (
     PUBLIC_1688_AUTH_CONFIG_ERROR,
     Public1688AuthBaseUrlConfigurationError,
@@ -1493,6 +1493,18 @@ def format_pending_1688_reply_result(
             "No browser was opened. No message was sent."
         )
 
+    if draft_matches_sent_outbound_text(
+        validated_pending.get("suggested_reply_text"),
+        getattr(task, "sent_message_zh", None),
+    ):
+        return (
+            f"Task ID: {task_id}\n"
+            "Status: draft_already_sent\n\n"
+            "Этот вопрос уже отправлен — ожидаем ответа поставщика.\n"
+            "Повторная отправка продублировала бы сообщение поставщику.\n\n"
+            "No browser was opened. No message was sent."
+        )
+
     canonical_state = _canonical_state_for_pending(task=task, task_id=task_id)
     if canonical_state is None:
         return (
@@ -1562,6 +1574,15 @@ def format_send_1688_reply_result(outcome: Send1688ReplyOutcome) -> str:
             "Status: already_sent\n\n"
             "Latest saved suggested reply is already marked sent.\n"
             "No message was sent."
+        )
+
+    if outcome.final_result == "draft_already_sent":
+        return (
+            f"Task ID: {outcome.task_id}\n"
+            "Status: draft_already_sent\n\n"
+            "Этот вопрос уже отправлен — ожидаем ответа поставщика.\n"
+            "Повторная отправка продублировала бы сообщение поставщику.\n\n"
+            "No browser was opened. No message was sent."
         )
 
     if outcome.final_result == "browser_profile_busy":

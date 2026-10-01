@@ -5,7 +5,7 @@ import json
 import logging
 import re
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -319,6 +319,7 @@ class Check1688ReplyOutcome:
     supplier_reply_quality: str | None = None
     canonical_state: NegotiationMemory | None = None
     read_only_note: str | None = None
+    draft_already_sent: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -334,6 +335,7 @@ class _GuardedDraftSelection:
     repeated_fields: tuple[str, ...]
     memory_fallback_used: bool
     shadow_comparison: dict[str, Any]
+    draft_already_sent: bool = False
 
 
 class Check1688ReplyService:
@@ -809,6 +811,7 @@ class Check1688ReplyService:
                         _message_hash(canonical_newest_text) if canonical_newest_text else newest_hash
                     )
                     supplier_messages_payload = _supplier_messages_payload(canonical_supplier_candidates)
+                    already_sent_texts = _sent_outbound_texts(task, negotiation_memory)
                     if brain_result.semantic_changed:
                         draft_selection = await self._select_guarded_draft(
                             supplier_messages=canonical_supplier_candidates,
@@ -817,6 +820,7 @@ class Check1688ReplyService:
                             pending=_coerce_json_object(
                                 getattr(task, "pending_suggested_reply_json", None)
                             ),
+                            already_sent_texts=already_sent_texts,
                         )
                     else:
                         persisted_pending = await self._load_valid_pending_suggested_reply(
@@ -832,6 +836,7 @@ class Check1688ReplyService:
                                 canonical_analysis=analysis,
                                 suggested_reply_zh=persisted_pending_text,
                                 pending=persisted_pending,
+                                already_sent_texts=already_sent_texts,
                             )
                         else:
                             draft_selection = self._no_valid_pending_draft_selection(
@@ -864,6 +869,7 @@ class Check1688ReplyService:
                             if fresh_deal_brief.translation_ru
                             else "unavailable",
                             "suggested_reply_status": draft_selection.suggested_reply_status,
+                            "draft_already_sent": draft_selection.draft_already_sent,
                             "negotiation_memory_saved": negotiation_memory_saved,
                             "canonical_schema_version": negotiation_memory.schema_version,
                             "canonical_state_revision": negotiation_memory.revision,
@@ -936,6 +942,7 @@ class Check1688ReplyService:
                         suggested_reply_failed=draft_selection.suggested_reply_failed,
                         check_context_saved=check_context_saved,
                         suggested_reply_saved=suggested_reply_saved,
+                        draft_already_sent=draft_selection.draft_already_sent,
                         browser_started=bool(getattr(read_result, "browser_started", False)),
                         force_reanalyze=force_reanalyze,
                         known_facts=fresh_deal_brief.known_facts,
@@ -1023,6 +1030,7 @@ class Check1688ReplyService:
                 state=negotiation_memory,
                 deal_brief=fresh_deal_brief,
             )
+            already_sent_texts = _sent_outbound_texts(task, negotiation_memory)
             draft_selection = await self._select_guarded_draft(
                 supplier_messages=incoming_candidates,
                 negotiation_memory=negotiation_memory,
@@ -1030,6 +1038,7 @@ class Check1688ReplyService:
                 pending=_coerce_json_object(
                     getattr(task, "pending_suggested_reply_json", None)
                 ),
+                already_sent_texts=already_sent_texts,
             )
             supplier_messages_payload = _supplier_messages_payload(incoming_candidates)
             suggested_reply_saved = False
@@ -1063,6 +1072,7 @@ class Check1688ReplyService:
                 {
                     "translation_status": translation_status,
                     "suggested_reply_status": suggested_reply_status,
+                    "draft_already_sent": draft_selection.draft_already_sent,
                     "negotiation_memory_saved": negotiation_memory_saved,
                     "canonical_schema_version": negotiation_memory.schema_version,
                     "canonical_state_revision": negotiation_memory.revision,
@@ -1136,6 +1146,7 @@ class Check1688ReplyService:
                 suggested_reply_failed=suggested_reply_failed,
                 check_context_saved=check_context_saved,
                 suggested_reply_saved=suggested_reply_saved,
+                draft_already_sent=draft_selection.draft_already_sent,
                 browser_started=bool(getattr(read_result, "browser_started", False)),
                 force_reanalyze=force_reanalyze,
                 known_facts=fresh_deal_brief.known_facts,
@@ -1201,10 +1212,14 @@ class Check1688ReplyService:
         negotiation_memory: NegotiationMemory,
         canonical_analysis: NegotiationReplyAnalysis,
         pending: Mapping[str, Any] | None = None,
+        already_sent_texts: Sequence[str] = (),
     ) -> _GuardedDraftSelection:
         """Allow AI to change wording only after the canonical contract accepts it."""
 
-        canonical_guard_plan = build_canonical_draft_guard_plan(negotiation_memory)
+        canonical_guard_plan = build_canonical_draft_guard_plan(
+            negotiation_memory,
+            already_sent_question_texts=already_sent_texts,
+        )
         wording, wording_status, wording_failed = await self._rewrite_canonical_draft(
             supplier_messages=supplier_messages,
             plan=canonical_guard_plan,
@@ -1231,6 +1246,12 @@ class Check1688ReplyService:
             else:
                 suggested_reply_status = "wording_unavailable_canonical_fallback"
             suggested_reply_failed = wording_failed
+
+        if _text_matches_any_sent_outbound(suggested_reply_zh, already_sent_texts) or (
+            canonical_guard_plan.sent_question_fields
+            and not canonical_guard_plan.actionable_question_slots
+        ):
+            return self._already_sent_draft_selection(canonical_analysis=canonical_analysis)
 
         draft_preview_ru = _persisted_exact_draft_preview_ru(
             pending,
@@ -1265,8 +1286,12 @@ class Check1688ReplyService:
         canonical_analysis: NegotiationReplyAnalysis,
         suggested_reply_zh: str,
         pending: Mapping[str, Any] | None = None,
+        already_sent_texts: Sequence[str] = (),
     ) -> _GuardedDraftSelection:
         """Reuse the exact sendable text when the canonical state did not change."""
+
+        if _text_matches_any_sent_outbound(suggested_reply_zh, already_sent_texts):
+            return self._already_sent_draft_selection(canonical_analysis=canonical_analysis)
 
         draft_preview_ru = _persisted_exact_draft_preview_ru(
             pending,
@@ -1304,6 +1329,26 @@ class Check1688ReplyService:
             shadow_comparison={"status": "not_run", "reason": "no_valid_pending"},
         )
 
+    @staticmethod
+    def _already_sent_draft_selection(
+        *,
+        canonical_analysis: NegotiationReplyAnalysis,
+    ) -> _GuardedDraftSelection:
+        """Never offer a draft whose text equals an already-sent outbound message."""
+
+        return _GuardedDraftSelection(
+            persisted_analysis=replace(canonical_analysis, chinese_draft_reply=""),
+            suggested_reply_zh="",
+            suggested_reply_status="already_sent_awaiting_supplier",
+            suggested_reply_failed=False,
+            draft_preview_ru=None,
+            draft_preview_status="not_run",
+            repeated_fields=(),
+            memory_fallback_used=False,
+            draft_already_sent=True,
+            shadow_comparison={"status": "not_run", "reason": "draft_already_sent"},
+        )
+
     async def _canonical_observations_with_individual_translations(
         self,
         *,
@@ -1318,6 +1363,10 @@ class Check1688ReplyService:
         stored_translations = _stored_supplier_translation_hashes(
             getattr(task, "negotiation_memory_json", None)
         )
+        # Translations accepted during this loop must be visible to later
+        # candidates of the same supplier text (DOM duplicates of one bubble
+        # carry different binding identities but the same content).
+        fresh_translations: dict[str, tuple[str, str]] = {}
         attempted = 0
         accepted = 0
         failed = 0
@@ -1333,6 +1382,14 @@ class Check1688ReplyService:
             )
             if not binding_key:
                 continue
+            text_key = _normalized_supplier_text_key(text)
+            fresh_hit = fresh_translations.get(text_key)
+            if fresh_hit is not None:
+                individual_translations[binding_key] = (fresh_hit[0], fresh_hit[1], "accepted")
+                logger.info(
+                    "check_1688_reply_translation_gate source=in_loop binding=%s", binding_key
+                )
+                continue
             stored_translation = stored_translations.get(_message_hash(text))
             if stored_translation:
                 individual_translations[binding_key] = (
@@ -1340,6 +1397,11 @@ class Check1688ReplyService:
                     "stored_canonical_translation",
                     "accepted",
                 )
+                if text_key:
+                    fresh_translations[text_key] = (
+                        stored_translation,
+                        "stored_canonical_translation",
+                    )
                 logger.info(
                     "check_1688_reply_translation_gate source=stored binding=%s", binding_key
                 )
@@ -1380,6 +1442,11 @@ class Check1688ReplyService:
                     "translation_service_individual",
                     "accepted",
                 )
+                if text_key:
+                    fresh_translations[text_key] = (
+                        usable,
+                        "translation_service_individual",
+                    )
             else:
                 failed += int(translation_failed)
                 logger.warning(
@@ -3303,6 +3370,37 @@ def _looks_like_platform_wait_notice_text(text: str) -> bool:
 def _normalized_supplier_text_key(text: str) -> str:
     normalized = unicodedata.normalize("NFKC", text or "")
     return re.sub(r"\s+", " ", normalized).casefold().strip()
+
+
+def _sent_outbound_texts(task: Any, memory: Any = None) -> tuple[str, ...]:
+    """Exact outbound buyer texts: task metadata plus canonical sent observations."""
+
+    texts: list[str] = []
+    task_sent = sanitize_text(getattr(task, "sent_message_zh", None), max_length=2000)
+    if task_sent:
+        texts.append(task_sent)
+    for observation in getattr(memory, "observations", None) or ():
+        if getattr(observation, "actor", "") != "buyer":
+            continue
+        if getattr(observation, "validity", "active") != "active":
+            continue
+        if getattr(observation, "origin", "") != "sent_buyer_question":
+            continue
+        text = sanitize_text(getattr(observation, "raw_text", None), max_length=2000)
+        if text:
+            texts.append(text)
+    return tuple(dict.fromkeys(texts))
+
+
+def _text_matches_any_sent_outbound(text: str, sent_texts: Sequence[str]) -> bool:
+    """Normalized equality against every already-sent outbound message."""
+
+    key = _normalized_supplier_text_key(text)
+    if not key:
+        return False
+    return any(
+        key == _normalized_supplier_text_key(sent_text) for sent_text in sent_texts if sent_text
+    )
 
 
 def _dedupe_supplier_messages_by_text(payload: list[dict[str, Any]]) -> list[dict[str, Any]]:

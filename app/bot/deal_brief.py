@@ -300,6 +300,11 @@ def _format_canonical_1688_deal_brief(
                 "Следующее сообщение на китайском:\n" + draft_zh,
             )
         )
+    elif bool(getattr(outcome, "draft_already_sent", False)):
+        sections.append(
+            "Черновик поставщику:\n"
+            "Этот вопрос уже отправлен — ожидаем ответа поставщика."
+        )
     else:
         sections.append(
             "Черновик поставщику:\n"
@@ -320,6 +325,16 @@ def _authoritative_draft_text(value: object) -> str:
     """Keep explicitly supplied pending Chinese byte-for-byte for display."""
 
     return value if isinstance(value, str) and value else ""
+
+
+def draft_matches_sent_outbound_text(draft_zh: object, sent_zh: object) -> bool:
+    """Normalized equality: an already-sent outbound text must never be re-offered."""
+
+    draft_text = _text(draft_zh, limit=2000)
+    sent_text = _text(sent_zh, limit=2000)
+    if not draft_text or not sent_text:
+        return False
+    return _normalized_supplier_text_key(draft_text) == _normalized_supplier_text_key(sent_text)
 
 
 def _canonical_state_payload(value: object) -> Mapping[str, Any]:

@@ -377,6 +377,42 @@ _CANONICAL_DRAFT_WORDING_VARIANT_CATALOG: dict[str, dict[str, str]] = {
 }
 
 
+def _normalized_supplier_text_key(text: str) -> str:
+    normalized = unicodedata.normalize("NFKC", text or "")
+    return re.sub(r"\s+", " ", normalized).casefold().strip()
+
+
+def _question_zh_texts(semantic_key: str) -> tuple[str, ...]:
+    texts = [_QUESTION_ZH.get(semantic_key, "")]
+    texts.extend(_CANONICAL_DRAFT_WORDING_VARIANT_CATALOG.get(semantic_key, {}).values())
+    return tuple(dict.fromkeys(text for text in texts if text))
+
+
+def _already_sent_question_keys(
+    requirements: Sequence[NegotiationRequirement],
+    already_sent_texts: Sequence[str],
+) -> set[str]:
+    """Canonical questions whose known Chinese wording already left the chat.
+
+    A composed outbound message wraps the question inside greeting/thanks
+    framing, so membership is a normalized substring test of the question
+    inside each sent text, never the reverse.
+    """
+
+    sent_keys = [_normalized_supplier_text_key(text) for text in already_sent_texts]
+    sent_keys = [key for key in sent_keys if key]
+    if not sent_keys:
+        return set()
+    sent_fields: set[str] = set()
+    for requirement in requirements:
+        for question_text in _question_zh_texts(requirement.semantic_key):
+            question_key = _normalized_supplier_text_key(question_text)
+            if question_key and any(question_key in sent_key for sent_key in sent_keys):
+                sent_fields.add(requirement.semantic_key)
+                break
+    return sent_fields
+
+
 @dataclass(frozen=True, slots=True)
 class CanonicalBrainResult:
     state: NegotiationMemory
@@ -414,6 +450,7 @@ class CanonicalDraftGuardPlan:
     known_requirement_ids: tuple[str, ...]
     deferred_requirement_ids: tuple[str, ...]
     fallback_draft_zh: str
+    sent_question_fields: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -473,13 +510,26 @@ class CanonicalDraftContractValidation:
         )
 
 
-def build_canonical_draft_guard_plan(state: NegotiationMemory) -> CanonicalDraftGuardPlan:
-    """Project canonical requirement resolution into the draft guard without recomputing truth."""
+def build_canonical_draft_guard_plan(
+    state: NegotiationMemory,
+    *,
+    already_sent_question_texts: Sequence[str] = (),
+) -> CanonicalDraftGuardPlan:
+    """Project canonical requirement resolution into the draft guard without recomputing truth.
+
+    Question slots whose canonical Chinese wording already appears inside a sent
+    outbound text are excluded from the actionable set, so the projected draft
+    can only propose the next unsent question.
+    """
 
     remaining = _remaining_requirements(state.requirements)
     deferred_fields = _deferred_fact_keys(state.supplier_facts)
+    sent_question_fields = _already_sent_question_keys(remaining, already_sent_question_texts)
     actionable_requirements = tuple(
-        requirement for requirement in remaining if requirement.semantic_key not in deferred_fields
+        requirement
+        for requirement in remaining
+        if requirement.semantic_key not in deferred_fields
+        and requirement.semantic_key not in sent_question_fields
     )
     actionable = tuple(requirement.semantic_key for requirement in actionable_requirements)
     deferred_requirements = tuple(
@@ -495,9 +545,18 @@ def build_canonical_draft_guard_plan(state: NegotiationMemory) -> CanonicalDraft
         and requirement.semantic_key not in deferred_fields
     )
     pending = state.pending_draft
-    if pending is None or pending.based_on_state_revision != state.revision:
+    if sent_question_fields or pending is None or pending.based_on_state_revision != state.revision:
+        pending_source_requirements = (
+            [
+                requirement
+                for requirement in state.requirements
+                if requirement.semantic_key not in sent_question_fields
+            ]
+            if sent_question_fields
+            else state.requirements
+        )
         pending = _pending_draft(
-            state.requirements,
+            pending_source_requirements,
             state.supplier_facts,
             revision=state.revision,
         )
@@ -532,6 +591,7 @@ def build_canonical_draft_guard_plan(state: NegotiationMemory) -> CanonicalDraft
             requirement.requirement_id for requirement in deferred_requirements
         ),
         fallback_draft_zh=pending.chinese,
+        sent_question_fields=tuple(sorted(sent_question_fields, key=_semantic_sort_key)),
     )
 
 

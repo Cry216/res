@@ -23,7 +23,12 @@ from app.db.repositories import (
     release_pending_1688_send_claim,
 )
 from app.db.models import User1688AuthStatus
+from app.domain.negotiation_memory import parse_negotiation_memory
 from app.services.browser_profile_lock import acquire_1688_browser_profile_lock
+from app.services.check_1688_reply_service import (
+    _sent_outbound_texts,
+    _text_matches_any_sent_outbound,
+)
 from app.services.negotiation_send_policy import evaluate_1688_send_policy
 from app.services.supplier_message_planner import parse_strict_1688_product_identity
 from app.services.user_1688_session_service import is_production_uc_verified
@@ -191,6 +196,33 @@ class Send1688ReplyService:
                 sent_at=str(pending.get("sent_at") or "") or None,
                 outgoing_message_hash=str(pending.get("outgoing_message_hash") or ""),
                 outgoing_message_text=str(pending.get("outgoing_message_text") or ""),
+            )
+
+        # Duplicate guard, before any browser launch, claim, or approval work:
+        # a draft equal to an already-sent outbound message would re-send the
+        # same question to the supplier.  Sent-record sources: task.sent_message_zh
+        # (written by mark_pending_1688_reply_sent from the verified outgoing
+        # text) plus the canonical memory's buyer sent observations.  The reply
+        # send flow records no negotiation_messages direction=out rows, so there
+        # is no newest row to consult here.  The pending row is left untouched.
+        try:
+            canonical_memory = parse_negotiation_memory(
+                getattr(task, "negotiation_memory_json", None)
+            )
+        except Exception:
+            canonical_memory = None
+        if _text_matches_any_sent_outbound(
+            pending_reply_text,
+            _sent_outbound_texts(task, canonical_memory),
+        ):
+            return Send1688ReplyOutcome(
+                task_id=task_id,
+                task=task,
+                pending=pending,
+                final_result="draft_already_sent",
+                error="pending_reply_text_matches_sent_outbound",
+                pending_reply_text=pending_reply_text,
+                pending_reply_hash=pending_reply_hash,
             )
 
         draft_kind = str(pending.get("draft_kind") or "reply").strip() or "reply"
