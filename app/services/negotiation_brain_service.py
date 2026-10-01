@@ -40,6 +40,25 @@ _TRANSIT_WAREHOUSE_FOLLOWUP_KEY = "transit_warehouse_logistics"
 # Fixed normalized substring that identifies the follow-up inside any sent
 # outbound text, so it is never proposed twice even when the address changes.
 _TRANSIT_WAREHOUSE_FOLLOWUP_SENT_CORE = "发货到转运仓库的国内运费是多少"
+# Topic-linkage map for the sent-question exclusion: the transit-warehouse
+# follow-up asks for the domestic shipping cost to the warehouse in the same
+# sentence, so once that topic has been sent, the standalone
+# domestic_shipping_cost question counts as already asked.  The 2A wording
+# guard only sees exact question texts and cannot catch this overlap.
+# Normalized substrings that prove the transit-warehouse topic has been sent
+# even when the exact canonical question text does not match byte-for-byte.
+_TRANSIT_WAREHOUSE_SENT_TOPIC_MARKERS = ("转运仓库",)
+_TOPIC_ALREADY_ASKED_LINKS: dict[str, tuple[str, ...]] = {
+    _TRANSIT_WAREHOUSE_FOLLOWUP_KEY: ("domestic_shipping_cost",),
+}
+# Per-source normalized substrings proving the source topic has been sent even
+# when the exact canonical question text does not match byte-for-byte.
+_TOPIC_SENT_DETECTORS: dict[str, tuple[str, ...]] = {
+    _TRANSIT_WAREHOUSE_FOLLOWUP_KEY: (
+        _TRANSIT_WAREHOUSE_FOLLOWUP_SENT_CORE,
+        *_TRANSIT_WAREHOUSE_SENT_TOPIC_MARKERS,
+    ),
+}
 
 _REQUIREMENT_ORDER = (
     "box_dimensions",
@@ -436,7 +455,30 @@ def _already_sent_question_keys(
             if question_key and any(question_key in sent_key for sent_key in sent_keys):
                 sent_fields.add(requirement.semantic_key)
                 break
-    return sent_fields
+    return _extend_with_linked_already_asked_fields(sent_fields, sent_keys)
+
+
+def _extend_with_linked_already_asked_fields(
+    sent_fields: set[str],
+    sent_keys: Sequence[str],
+) -> set[str]:
+    """Grow the already-asked set by the deterministic topic-linkage map.
+
+    A sent source topic (for example the transit-warehouse follow-up) may
+    implicitly ask a linked topic (the domestic shipping cost to that
+    warehouse); the wording guard alone would re-ask the linked topic in
+    different words.
+    """
+
+    linked: set[str] = set()
+    for source_key, targets in _TOPIC_ALREADY_ASKED_LINKS.items():
+        markers = _TOPIC_SENT_DETECTORS.get(source_key, ())
+        source_sent = source_key in sent_fields or any(
+            marker in sent_key for sent_key in sent_keys for marker in markers
+        )
+        if source_sent:
+            linked.update(targets)
+    return sent_fields | linked
 
 
 @dataclass(frozen=True, slots=True)
@@ -1044,6 +1086,60 @@ def canonical_translation_values(state: NegotiationMemory) -> list[str]:
         if translated and translated not in translations:
             translations.append(translated)
     return translations
+
+
+def canonical_untranslated_supplier_texts(state: NegotiationMemory) -> tuple[str, ...]:
+    """Deduped supplier originals with no accepted translation and no trusted fallback.
+
+    Mirror of :func:`canonical_translation_values`: a text counts as translated
+    when any active observation of the same content carries an accepted RU
+    translation, or trusted browser fallback evidence exists for it.  Anything
+    left here must stay visible in the brief, never silently dropped.
+    """
+
+    originals = [
+        item
+        for item in _ordered_observations(state.observations)
+        if item.actor == "supplier"
+        and item.validity == "active"
+        and not _is_translation_evidence(item)
+    ]
+    fallback_by_original: dict[str, list[NegotiationObservation]] = {}
+    for item in state.observations:
+        if (
+            item.actor != "supplier"
+            or item.validity != "active"
+            or not _is_translation_evidence(item)
+            or not item.translation_for_observation_id
+        ):
+            continue
+        fallback_by_original.setdefault(item.translation_for_observation_id, []).append(item)
+
+    # A re-scanned duplicate of one bubble may sort before its translated row,
+    # so translation coverage is decided per content key across ALL rows first.
+    translated_keys: set[str] = set()
+    for original in originals:
+        text_key = _normalized_supplier_text_key(original.raw_text)
+        if not text_key or text_key in translated_keys:
+            continue
+        if _accepted_translation(original):
+            translated_keys.add(text_key)
+            continue
+        if any(
+            _clean_text(fallback.raw_text)
+            for fallback in fallback_by_original.get(original.observation_id, ())
+        ):
+            translated_keys.add(text_key)
+
+    texts: list[str] = []
+    seen_keys: set[str] = set()
+    for original in originals:
+        text_key = _normalized_supplier_text_key(original.raw_text)
+        if not text_key or text_key in seen_keys or text_key in translated_keys:
+            continue
+        seen_keys.add(text_key)
+        texts.append(original.raw_text)
+    return tuple(texts)
 
 
 def canonical_supplier_summary_ru(state: NegotiationMemory) -> str | None:
@@ -2082,7 +2178,10 @@ def _owner_answer_composition(
         ru_part = "По вашим вопросам: " + "; ".join(ru_lines) + "."
     if missing:
         ru_part = (ru_part + " " if ru_part else "") + EVASIVE_ANSWER_RU
-    zh_part = "".join(zh_lines) + (EVASIVE_ANSWER_ZH if missing else "")
+    # Answer lines join with a proper sentence separator; bare concatenation
+    # produced run-ons like 交货期：2周数量：2.
+    zh_answer = "。".join(line.rstrip("。") for line in zh_lines if line)
+    zh_part = (zh_answer + "。" if zh_answer else "") + (EVASIVE_ANSWER_ZH if missing else "")
     return ru_part, zh_part
 
 

@@ -6,6 +6,7 @@
 - Phase 1: reader accepts supplier bubbles, translation telemetry, brief MISSING contract (backups/brain_input_reader_phase1_2026-09-29)
 - Phase 1.1-R: UI-placeholder rejection, cross-run dedup, reconcile translate gate (backups/reader_hotfix_vps_20261001; SHA256SUMS.pre/.post + 4 diffs inside)
 - Provider: GEMINI_API_KEY in /etc/techno1688/provider.env (root:bot1688 640), wired as EnvironmentFile= into BOTH systemd units; GEMINI_TRANSLATION_MODEL=gemini-3.5-flash pinned (AQ.-format keys 404 on gemini-2.5-flash)
+- Negotiator: `GEMINI_NEGOTIATOR_MODEL=gemini-3.5-flash` in /etc/techno1688/provider.env — env-only fix for the legacy 404 noise: app/services/negotiation_service.py falls back to DEFAULT_GEMINI_FLASH_MODEL when unset, and AQ.-format keys 404 on gemini-2.5-flash; pinning the same gemini-3.5-flash stops those calls. No code change required.
 
 ## Services
 - techno1688-bot / techno1688-api, run as bot1688, DISPLAY=:99

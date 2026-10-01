@@ -1514,3 +1514,396 @@ def test_request_form_greeting_topics_are_detected_without_question_mark() -> No
     assert "数量：100" in plan_answered.fallback_draft_zh
     assert "交货期：2周" in plan_answered.fallback_draft_zh
     assert EVASIVE_ANSWER_ZH not in plan_answered.fallback_draft_zh
+
+
+# --- Phase 2B-v2 additions (2026-10-01): hash-set new-reply detection,
+# reconcile-path translation of invisible untranslated rows (bounded newest 3),
+# the brief "Ожидают перевода" marker, and the transit-warehouse topic linkage.
+
+from app.services.check_1688_reply_service import (
+    _message_text,
+    _previously_seen_supplier_hashes,
+    _unseen_supplier_candidates,
+)
+from app.services.negotiation_brain_service import canonical_untranslated_supplier_texts
+
+_2BV2_CHAT_URL = (
+    "https://air.1688.com/app/ocms-fusion-components-1688/"
+    "def_cbu_web_im/?offerId=4&touid=SupplierFour"
+)
+# Battle task-4 shape: the supplier's fresh reply (17:36) scanned in a later
+# run whose DOM order values are incomparable with the stored 17:22 bubble.
+_2BV2_SEEN_ZH = SUPPLIER_FORWARDER_POSITIVE_ZH
+_2BV2_NEW_ZH = "都是5元的基础运费的，偏远地区20起步另算的"
+_2BV2_NEW_RU = "Базовая стоимость доставки 5 юаней, отдалённые районы — от 20 отдельно."
+
+
+class _StaticBrowser:
+    def __init__(self, read_result: Any) -> None:
+        self.read_result = read_result
+        self.read_calls = 0
+
+    async def read_chat_messages(self, **kwargs: Any) -> Any:
+        self.read_calls += 1
+        return self.read_result
+
+    async def close_browser(self, *, telegram_user_id: int) -> bool:
+        return True
+
+
+class _NoRewriteAnalyzer:
+    """Forces the deterministic canonical fallback; never touches a provider."""
+
+
+def _2bv2_task(**overrides: Any) -> SimpleNamespace:
+    values: dict[str, Any] = {
+        "task_id": 4,
+        "telegram_user_id": 77,
+        "product_url": "https://detail.1688.com/offer/4.html",
+        "supplier_url": None,
+        "supplier_chat_url": _2BV2_CHAT_URL,
+        "sent_message_zh": BUYER_KZ_QUESTION_ZH,
+        "sent_message_ru": None,
+        "conditions": None,
+        "negotiation_memory_json": None,
+        "last_check_result_json": None,
+        "last_supplier_messages_json": None,
+        "pending_suggested_reply_json": None,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def _2bv2_read_result(candidates: list[Any]) -> Any:
+    return controller.BrowserChatReadResult(
+        success=True,
+        messages=list(candidates),
+        latest_supplier_messages=list(candidates),
+        browser_started=True,
+        chat_opened=True,
+        supplier_chat_url=_2BV2_CHAT_URL,
+        raw_url_loaded=True,
+        current_url_raw_for_validation=_2BV2_CHAT_URL,
+        strict_chat_url_valid=True,
+        chat_iframe_found=True,
+        conversation_present=True,
+        current_contact_selected=True,
+        chat_history_loaded=True,
+        central_message_area_found=True,
+        final_readiness_reason="ready",
+    )
+
+
+def _2bv2_seen_state() -> dict[str, Any]:
+    # The older 17:22 bubble was already translated by an earlier check.
+    return _canonical_state(
+        [
+            _supplier_observation(
+                raw_text=_2BV2_SEEN_ZH,
+                order=490000,
+                translation_ru="Можем отправить на ваш трансферный склад",
+                translation_status="accepted",
+            ),
+        ]
+    )
+
+
+def test_new_reply_detection_is_hash_set_not_dom_order() -> None:
+    task = _2bv2_task(
+        negotiation_memory_json=json.dumps(_2bv2_seen_state()),
+        last_check_result_json={
+            "last_seen_supplier_message_hash": _message_hash(_2BV2_SEEN_ZH)
+        },
+    )
+    seen = _previously_seen_supplier_hashes(task)
+    assert _message_hash(_2BV2_SEEN_ZH) in seen
+    assert _message_hash(_2BV2_NEW_ZH) not in seen
+
+    # Candidate list in battle order: the NEW text first, the older already
+    # seen bubble last — position must not decide newness.
+    new_candidate = _candidate_from_raw(text=_2BV2_NEW_ZH, bubble_rect=_rect(340, 120, 930, 200))
+    seen_candidate = _candidate_from_raw(
+        text=_2BV2_SEEN_ZH, bubble_rect=_rect(340, 220, 930, 300)
+    )
+    unseen = _unseen_supplier_candidates([new_candidate, seen_candidate], seen)
+    assert [_message_text(message) for message in unseen] == [_2BV2_NEW_ZH]
+
+    # A fresh task without any state sees nothing as previously known.
+    assert _previously_seen_supplier_hashes(_2bv2_task()) == frozenset()
+
+
+def test_check_reply_detects_lower_order_new_reply_and_translates(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    monkeypatch.setattr("app.services.check_1688_reply_service.ROOT_DIR", tmp_path)
+    task = _2bv2_task(
+        negotiation_memory_json=json.dumps(_2bv2_seen_state()),
+        last_check_result_json={
+            "last_seen_supplier_message_hash": _message_hash(_2BV2_SEEN_ZH)
+        },
+    )
+
+    async def fake_get_task(*, task_id: int) -> Any:
+        return task
+
+    monkeypatch.setattr(
+        "app.services.check_1688_reply_service.get_negotiation_task", fake_get_task
+    )
+    translation = _CountingTranslation(async_answer=_2BV2_NEW_RU)
+    captured: dict[str, Any] = {}
+    saved_memory: dict[str, Any] = {}
+
+    async def fake_memory_saver(*, task_id: int, memory: Any, updated_at: Any = None) -> Any:
+        saved_memory["state"] = memory
+        return memory
+
+    async def fake_context_saver(
+        *,
+        task_id: int,
+        supplier_messages: list[Any],
+        check_result: dict[str, Any],
+        checked_at: Any = None,
+    ) -> bool:
+        captured["check_result"] = check_result
+        return True
+
+    async def fake_draft_saver(**kwargs: Any) -> dict[str, Any]:
+        captured["draft"] = kwargs
+        return {"saved": True}
+
+    # Battle scan order: the new text sits BEFORE the older stored bubble, and
+    # the own sent message is not part of this scan at all — the legacy
+    # positional window would have returned nothing.
+    new_candidate = _candidate_from_raw(text=_2BV2_NEW_ZH, bubble_rect=_rect(340, 120, 930, 200))
+    seen_candidate = _candidate_from_raw(
+        text=_2BV2_SEEN_ZH, bubble_rect=_rect(340, 220, 930, 300)
+    )
+    service = Check1688ReplyService(
+        browser_controller=_StaticBrowser(_2bv2_read_result([new_candidate, seen_candidate])),
+        analyzer=_NoRewriteAnalyzer(),
+        translation_service=translation,
+        check_context_saver=fake_context_saver,
+        negotiation_memory_saver=fake_memory_saver,
+        suggested_reply_saver=fake_draft_saver,
+        audit_writer=lambda payload: captured.update(audit=payload),
+    )
+
+    outcome = asyncio.run(service.check_reply(task_id=4, telegram_user_id=77))
+
+    assert outcome.final_result == "reply_found"
+    assert outcome.newest_incoming_hash == _message_hash(_2BV2_NEW_ZH)
+    # The brief translation projection joins every stored supplier translation:
+    # the fresh one plus the older stored row.
+    assert _2BV2_NEW_RU in (outcome.translation_ru or "")
+    assert "Можем отправить на ваш трансферный склад" in (outcome.translation_ru or "")
+    assert translation.async_calls == 1
+    assert captured["audit"]["new_reply_detection"] == "hash_set"
+    assert captured["audit"]["unseen_supplier_candidates_count"] == 1
+    assert captured["check_result"]["newest_incoming_text"] == _2BV2_NEW_ZH
+    assert canonical_untranslated_supplier_texts(saved_memory["state"]) == ()
+
+
+def test_check_reply_no_new_reply_reconcile_translates_once_then_stops(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    monkeypatch.setattr("app.services.check_1688_reply_service.ROOT_DIR", tmp_path)
+    # Battle aftermath: the 17:36 reply was ingested UNTRANSLATED by an earlier
+    # check, so its hash is already seen — the reconcile path must translate it.
+    untranslated_state = _canonical_state(
+        [
+            _supplier_observation(raw_text=_2BV2_NEW_ZH, order=70000),
+        ]
+    )
+    task = _2bv2_task(
+        negotiation_memory_json=json.dumps(untranslated_state),
+        last_check_result_json={"last_seen_supplier_message_hash": _message_hash(_2BV2_NEW_ZH)},
+    )
+
+    async def fake_get_task(*, task_id: int) -> Any:
+        return task
+
+    monkeypatch.setattr(
+        "app.services.check_1688_reply_service.get_negotiation_task", fake_get_task
+    )
+    translation = _CountingTranslation(async_answer=_2BV2_NEW_RU)
+    captured: dict[str, Any] = {}
+    saved_memory: dict[str, Any] = {}
+
+    async def fake_memory_saver(*, task_id: int, memory: Any, updated_at: Any = None) -> Any:
+        saved_memory["state"] = memory
+        return memory
+
+    async def fake_context_saver(
+        *,
+        task_id: int,
+        supplier_messages: list[Any],
+        check_result: dict[str, Any],
+        checked_at: Any = None,
+    ) -> bool:
+        captured["check_result"] = check_result
+        return True
+
+    candidate = _candidate_from_raw(text=_2BV2_NEW_ZH, bubble_rect=_rect(340, 120, 930, 200))
+    service = Check1688ReplyService(
+        browser_controller=_StaticBrowser(_2bv2_read_result([candidate])),
+        analyzer=_NoRewriteAnalyzer(),
+        translation_service=translation,
+        check_context_saver=fake_context_saver,
+        negotiation_memory_saver=fake_memory_saver,
+        suggested_reply_saver=lambda **kwargs: {"saved": True},
+        audit_writer=lambda payload: captured.update(audit=payload),
+    )
+
+    outcome = asyncio.run(service.check_reply(task_id=4, telegram_user_id=77))
+
+    assert outcome.final_result == "no_new_reply"
+    assert translation.async_calls == 1
+    assert captured["audit"]["reconcile_translation_status"] == "per_observation"
+    assert captured["audit"]["canonical_untranslated_supplier_count"] == 0
+    assert canonical_untranslated_supplier_texts(saved_memory["state"]) == ()
+
+    # Second run over the healed state: the stored translation gate answers
+    # without any provider call (duplicate suppression).
+    task.negotiation_memory_json = json.dumps(saved_memory["state"].to_dict())
+    outcome_again = asyncio.run(service.check_reply(task_id=4, telegram_user_id=77))
+    assert outcome_again.final_result == "no_new_reply"
+    assert translation.async_calls == 1
+
+
+def test_reconcile_translation_bound_translates_newest_three_only(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    monkeypatch.setattr("app.services.check_1688_reply_service.ROOT_DIR", tmp_path)
+    texts = [f"Сообщение поставщика номер {index}" for index in range(1, 6)]
+    candidates = []
+    for index, text in enumerate(texts):
+        candidate = _candidate_from_raw(text=text, bubble_rect=_rect(340, 120 + index * 80, 930, 180 + index * 80))
+        candidates.append(candidate)
+    translation = _CountingTranslation(async_answer="перевод")
+    service = Check1688ReplyService(
+        translation_service=translation,
+        audit_writer=lambda payload: None,
+    )
+
+    observations, status, failed = asyncio.run(
+        service._canonical_observations_with_individual_translations(
+            task=SimpleNamespace(
+                task_id=4,
+                negotiation_memory_json=None,
+                conditions=None,
+                sent_message_ru=None,
+                sent_message_zh=None,
+                supplier_chat_url=None,
+            ),
+            read_result=_2bv2_read_result(candidates),
+            incoming_candidates=candidates,
+            max_fresh_translation_attempts=3,
+        )
+    )
+
+    assert translation.async_calls == 3
+    assert failed is False
+    assert status == "per_observation"
+    bound = [
+        observation
+        for observation in observations
+        if observation.actor == "supplier"
+        and observation.source_kind != "browser_translation_fallback"
+        and observation.translation_ru
+    ]
+    # Exactly the newest three texts carry a translation; the two oldest stay
+    # visibly untranslated (brief marker), never provider-flooded.
+    assert len(bound) == 3
+
+
+def test_brief_marks_untranslated_rows_instead_of_dropping_silently() -> None:
+    state = _canonical_state(
+        [
+            _supplier_observation(
+                raw_text=SUPPLIER_ZH,
+                order=0,
+                translation_ru=SUPPLIER_ZH_TRANSLATION_RU,
+                translation_status="accepted",
+            ),
+            _supplier_observation(raw_text=_2BV2_NEW_ZH, order=1),
+            _supplier_observation(raw_text=PLACEHOLDER_RU, order=2),
+        ]
+    )
+    brief = format_1688_deal_brief(
+        SimpleNamespace(task_id=4, canonical_state=state, suggested_reply_zh=None)
+    )
+
+    assert "Ожидают перевода: 1 сообщение" in brief
+    assert f"🇨🇳 {SUPPLIER_ZH}" in brief
+    assert f"🇷🇺 {SUPPLIER_ZH_TRANSLATION_RU}" in brief
+    # UI placeholders never count as untranslated supplier speech.
+    assert PLACEHOLDER_RU not in brief
+
+
+def test_brief_message_plural_forms() -> None:
+    from app.bot.deal_brief import _messages_plural_ru
+
+    assert _messages_plural_ru(1) == "1 сообщение"
+    assert _messages_plural_ru(2) == "2 сообщения"
+    assert _messages_plural_ru(5) == "5 сообщений"
+    assert _messages_plural_ru(21) == "21 сообщение"
+
+
+def test_domestic_shipping_cost_suppressed_after_transit_topic_sent() -> None:
+    sent_followup = (
+        "感谢您的回复。请问可以发货到我们指定的转运仓库吗？"
+        "如果可以，发货到转运仓库的国内运费是多少？谢谢。"
+    )
+    result = _2b_ingest(
+        [
+            *_2b_battle_conversation(),
+            _2b_conversation_observation(
+                actor="buyer",
+                origin="sent_buyer_question",
+                text=sent_followup,
+                order=10,
+                at="2026-10-01T06:00:00+00:00",
+            ),
+        ]
+    )
+    plan = build_canonical_draft_guard_plan(
+        result.state,
+        already_sent_question_texts=[sent_followup],
+    )
+
+    assert "domestic_shipping_cost" not in plan.actionable_fields
+    assert "transit_warehouse_logistics" not in plan.actionable_fields
+    assert "请提供中国境内运费" not in plan.fallback_draft_zh
+
+
+def test_domestic_shipping_cost_still_askable_without_transit_topic() -> None:
+    # Control: the linkage only fires when the transit-warehouse topic actually
+    # left the chat; an unanswered standalone domestic cost question stays.
+    result = _2b_ingest(
+        [
+            _2b_conversation_observation(
+                actor="buyer",
+                origin="sent_buyer_question",
+                text="请问国内运费是多少？",
+                order=1,
+                at="2026-10-01T05:00:00+00:00",
+            ),
+        ]
+    )
+    plan = build_canonical_draft_guard_plan(result.state, already_sent_question_texts=())
+
+    assert "domestic_shipping_cost" in plan.actionable_fields
+    assert "请提供中国境内运费" in plan.fallback_draft_zh
+
+
+def test_owner_answer_zh_lines_join_with_sentence_separator() -> None:
+    result = _2b_ingest(
+        _2b_draft_conversation(_2b_owner_observation("количество=100, срок=2 недели"))
+    )
+    draft = build_canonical_draft_guard_plan(result.state).fallback_draft_zh
+
+    assert "交货期：2周。数量：100" in draft
+    assert "交货期：2周数量" not in draft

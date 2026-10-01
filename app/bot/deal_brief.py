@@ -171,7 +171,7 @@ def _format_canonical_1688_deal_brief(
         and item.get("validity", "active") == "active"
         and item.get("source_kind") != "browser_translation_fallback"
     ]
-    supplier_raw, translations = _canonical_supplier_brief_rows(
+    supplier_raw, translations, untranslated_count = _canonical_supplier_brief_rows(
         supplier_observations=supplier_observations,
         observations=observations,
     )
@@ -267,6 +267,8 @@ def _format_canonical_1688_deal_brief(
             ),
             )
         )
+    if untranslated_count:
+        sections.append(f"Ожидают перевода: {_messages_plural_ru(untranslated_count)}")
     sections.extend(
         (
         "Что удалось узнать:\n" + (
@@ -427,14 +429,15 @@ def _canonical_supplier_brief_rows(
     *,
     supplier_observations: Sequence[Mapping[str, Any]],
     observations: Sequence[Mapping[str, Any]],
-) -> tuple[list[str], list[str]]:
+) -> tuple[list[str], list[str], int]:
     """Paired supplier rows: deduped, placeholder-free, translated only.
 
     Stored state may still carry pre-hotfix garbage (duplicate greetings, UI
     placeholder bubbles, untranslated rows).  Rows are healed at render time:
     the same normalized text renders once (first occurrence wins) and an
     original is listed only together with its stored translation, until the
-    translation is stored.
+    translation is stored.  The count of distinct untranslated originals is
+    returned so the brief can surface them instead of dropping silently.
     """
 
     all_translations = _canonical_supplier_translations(
@@ -444,6 +447,7 @@ def _canonical_supplier_brief_rows(
     rows: list[str] = []
     row_translations: list[str] = []
     seen_keys: set[str] = set()
+    untranslated_keys: set[str] = set()
     for original, translated in zip(supplier_observations, all_translations):
         raw_text = _text(original.get("raw_text"), limit=1200) or "Сообщение недоступно."
         text_key = _normalized_supplier_text_key(raw_text)
@@ -452,11 +456,22 @@ def _canonical_supplier_brief_rows(
         if text_key in seen_keys:
             continue
         if not translated or translated == "[перевод недоступен]":
+            untranslated_keys.add(text_key)
             continue
         seen_keys.add(text_key)
         rows.append(raw_text)
         row_translations.append(translated)
-    return rows, row_translations
+    return rows, row_translations, len(untranslated_keys)
+
+
+def _messages_plural_ru(count: int) -> str:
+    """Russian noun plural for message counts: 1 сообщение, 2 сообщения, 5 сообщений."""
+
+    if count % 10 == 1 and count % 100 != 11:
+        return f"{count} сообщение"
+    if count % 10 in {2, 3, 4} and count % 100 not in {12, 13, 14}:
+        return f"{count} сообщения"
+    return f"{count} сообщений"
 
 
 def _canonical_internal_identifier(value: object) -> str:

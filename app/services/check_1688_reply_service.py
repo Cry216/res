@@ -46,6 +46,7 @@ from app.services.negotiation_brain_service import (
     build_negotiation_observation,
     build_canonical_draft_guard_plan,
     canonical_supplier_fact_mapping,
+    canonical_untranslated_supplier_texts,
     validate_canonical_draft_contract,
 )
 from app.services.negotiation_reply_analyzer import NegotiationReplyAnalysis, NegotiationReplyAnalyzer
@@ -555,10 +556,26 @@ class Check1688ReplyService:
                 if readiness_supplier_candidates
                 else None
             )
-            incoming_candidates = _incoming_supplier_candidates(
-                read_result,
-                last_sent_message_zh=last_sent_message_zh,
+            seen_supplier_hashes = _previously_seen_supplier_hashes(task)
+            unseen_candidates = _unseen_supplier_candidates(
+                readiness_supplier_candidates,
+                seen_supplier_hashes,
             )
+            if seen_supplier_hashes:
+                # Order-free new-reply rule: cross-run DOM orders are not
+                # comparable, so a supplier text is new exactly when its
+                # normalized hash was never accepted into canonical or checked
+                # state.  List position and raw order never decide this.
+                incoming_candidates = unseen_candidates
+                new_reply_detection = "hash_set"
+            else:
+                # No canonical state yet (first check): keep the legacy
+                # positional window after our last outbound message.
+                incoming_candidates = _incoming_supplier_candidates(
+                    read_result,
+                    last_sent_message_zh=last_sent_message_zh,
+                )
+                new_reply_detection = "positional_fallback"
             platform_wait_notice_candidates = _platform_wait_notice_candidates(
                 read_result,
                 last_sent_message_zh=last_sent_message_zh,
@@ -583,11 +600,22 @@ class Check1688ReplyService:
             audit_newest_text = _message_text(audit_newest) if audit_newest else ""
             audit_newest_hash = _message_hash(audit_newest_text) if audit_newest_text else None
             previous_hash = audit.get("last_seen_supplier_message_hash_before")
-            is_new_reply = bool(newest_text and newest_hash and (force_reanalyze or newest_hash != previous_hash))
+            is_new_reply = bool(
+                newest_text
+                and newest_hash
+                and (
+                    force_reanalyze
+                    or newest_hash != previous_hash
+                    or bool(unseen_candidates)
+                )
+            )
             audit.update(
                 {
                     "newest_incoming_text": audit_newest_text,
                     "newest_incoming_hash": audit_newest_hash,
+                    "new_reply_detection": new_reply_detection,
+                    "seen_supplier_hashes_count": len(seen_supplier_hashes),
+                    "unseen_supplier_candidates_count": len(unseen_candidates),
                     "incoming_candidates_count": len(audit_supplier_candidates),
                     "read_only_supplier_message_count": len(audit_supplier_candidates),
                     "latest_supplier_messages": [
@@ -768,19 +796,25 @@ class Check1688ReplyService:
                 # when its newest supplier bubble was handled by an earlier check.
                 # Reconcile it through the same brain before exposing a no-new result;
                 # otherwise a cached legacy analysis can contradict the live history.
-                observations = self._canonical_observations(
-                    task=task,
-                    read_result=read_result,
-                    incoming_candidates=incoming_candidates,
-                    combined_translation_ru=None,
-                    translation_status="not_run",
-                )
+                # Candidate trust equals the observation trust the brain would see:
+                # build_negotiation_observation copies _candidate_source_trust as is.
                 has_trusted_supplier_snapshot = any(
-                    observation.actor == "supplier"
-                    and observation.source_trust == "owner_validated_conversation_snapshot"
-                    for observation in observations
+                    _candidate_source_trust(message) == "owner_validated_conversation_snapshot"
+                    for message in readiness_supplier_candidates
                 )
                 if has_trusted_supplier_snapshot:
+                    # Accepted supplier texts without a stored translation are
+                    # translated here through the same gated loop (bounded to
+                    # the newest three fresh provider calls), so a reply is
+                    # never left permanently invisible in the brief.
+                    observations, reconcile_translation_status, reconcile_translation_failed = (
+                        await self._canonical_observations_with_individual_translations(
+                            task=task,
+                            read_result=read_result,
+                            incoming_candidates=readiness_supplier_candidates,
+                            max_fresh_translation_attempts=3,
+                        )
+                    )
                     brain_result = self._brain.ingest(
                         task_id=task_id,
                         previous_state=getattr(task, "negotiation_memory_json", None),
@@ -885,6 +919,11 @@ class Check1688ReplyService:
                             "translation_status": "canonical_observation"
                             if fresh_deal_brief.translation_ru
                             else "unavailable",
+                            "reconcile_translation_status": reconcile_translation_status,
+                            "reconcile_translation_failed": reconcile_translation_failed,
+                            "canonical_untranslated_supplier_count": len(
+                                canonical_untranslated_supplier_texts(negotiation_memory)
+                            ),
                             "suggested_reply_status": draft_selection.suggested_reply_status,
                             "draft_already_sent": draft_selection.draft_already_sent,
                             "canonical_draft_refresh": draft_refresh_needed,
@@ -1089,6 +1128,9 @@ class Check1688ReplyService:
             audit.update(
                 {
                     "translation_status": translation_status,
+                    "canonical_untranslated_supplier_count": len(
+                        canonical_untranslated_supplier_texts(negotiation_memory)
+                    ),
                     "suggested_reply_status": suggested_reply_status,
                     "draft_already_sent": draft_selection.draft_already_sent,
                     "negotiation_memory_saved": negotiation_memory_saved,
@@ -1373,6 +1415,7 @@ class Check1688ReplyService:
         task: Any,
         read_result: BrowserChatReadResult,
         incoming_candidates: list[BrowserChatMessageCandidate],
+        max_fresh_translation_attempts: int | None = None,
     ) -> tuple[list[Any], str, bool]:
         """Translate unresolved supplier originals independently and bind by identity."""
 
@@ -1385,6 +1428,20 @@ class Check1688ReplyService:
         # candidates of the same supplier text (DOM duplicates of one bubble
         # carry different binding identities but the same content).
         fresh_translations: dict[str, tuple[str, str]] = {}
+        # When bounded, only the newest supplier texts still lacking any RU get
+        # a fresh provider call; older gaps stay visible through the brief
+        # marker instead of silently delaying the reconcile.
+        fresh_attempt_bindings = (
+            _newest_translation_attempt_bindings(
+                messages=incoming_candidates,
+                task=task,
+                translation=self._translation,
+                source_scope=source_scope,
+                limit=max_fresh_translation_attempts,
+            )
+            if max_fresh_translation_attempts is not None
+            else None
+        )
         attempted = 0
         accepted = 0
         failed = 0
@@ -1431,6 +1488,12 @@ class Check1688ReplyService:
             ):
                 logger.info(
                     "check_1688_reply_translation_gate source=deterministic binding=%s",
+                    binding_key,
+                )
+                continue
+            if fresh_attempt_bindings is not None and binding_key not in fresh_attempt_bindings:
+                logger.info(
+                    "check_1688_reply_translation_gate source=fresh_bound binding=%s",
                     binding_key,
                 )
                 continue
@@ -2089,6 +2152,165 @@ def _newest_supplier_text_needs_translation(
     return not _usable_translation_text(getattr(deterministic, "translated_text", None))
 
 
+def _previously_seen_supplier_hashes(task: Any) -> frozenset[str]:
+    """Every supplier text hash already accepted into canonical or checked state.
+
+    The set-membership anchor for new-reply detection: raw DOM order values are
+    assigned per browser scan and are not comparable across runs, so only the
+    normalized-text hashes survive as cross-run identity.
+    """
+
+    hashes: set[str] = set()
+    state = _coerce_json_object(getattr(task, "negotiation_memory_json", None))
+    for item in state.get("observations") or []:
+        if not isinstance(item, Mapping):
+            continue
+        if item.get("actor") != "supplier" or item.get("validity", "active") != "active":
+            continue
+        if item.get("source_kind") == "browser_translation_fallback":
+            continue
+        raw_text = str(item.get("raw_text") or "").strip()
+        if raw_text:
+            hashes.add(_message_hash(raw_text))
+        stored_hash = str(item.get("source_message_hash") or "").strip()
+        if stored_hash:
+            hashes.add(stored_hash)
+    for item in _existing_supplier_messages(task):
+        text = sanitize_text(item.get("text"), max_length=2000)
+        if not text:
+            continue
+        stored_hash = str(item.get("message_hash") or "").strip()
+        hashes.add(stored_hash or _message_hash(text))
+    direct = _last_seen_supplier_message_hash(task)
+    if direct:
+        hashes.add(direct)
+    return frozenset(hashes)
+
+
+def _unseen_supplier_candidates(
+    candidates: list[Any],
+    seen_hashes: frozenset[str],
+) -> list[Any]:
+    """Candidate supplier texts whose normalized hash was never seen before.
+
+    Order-free: a text is new because its hash is unknown, never because of
+    where it sits in this scan's candidate list.
+    """
+
+    unseen: list[Any] = []
+    for message in candidates:
+        text = _message_text(message)
+        if not text:
+            continue
+        message_hash = _message_hash(text)
+        if message_hash in seen_hashes:
+            continue
+        unseen.append(message)
+    return unseen
+
+
+def _message_timestamp_sort_key(message: Any) -> tuple[int, str]:
+    """Sortable bubble-timestamp class for newest-first ordering.
+
+    Prefers parseable DOM bubble timestamps (full date, then today/yesterday
+    relative markers, then bare time-of-day); unparseable rows sort oldest and
+    fall back to within-scan candidate position.  Never used to decide
+    newness — that is hash-set membership.
+    """
+
+    raw = str(_message_value(message, "timestamp", "") or "").strip()
+    if not raw:
+        return (0, "")
+    time_match = re.search(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", raw)
+    time_part = (
+        f"{time_match.group(1).zfill(2)}:{time_match.group(2)}:{(time_match.group(3) or '00')}"
+        if time_match
+        else ""
+    )
+    date_match = re.search(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", raw)
+    if date_match:
+        return (
+            3,
+            f"{date_match.group(1)}-{date_match.group(2).zfill(2)}-"
+            f"{date_match.group(3).zfill(2)} {time_part or '00:00:00'}",
+        )
+    if "今天" in raw:
+        return (2, time_part)
+    if "昨天" in raw or "前天" in raw:
+        return (1, time_part)
+    if time_part:
+        return (1, time_part)
+    return (0, raw)
+
+
+def _newest_translation_attempt_bindings(
+    *,
+    messages: list[Any],
+    task: Any,
+    translation: Any,
+    source_scope: str,
+    limit: int,
+) -> set[str]:
+    """Binding keys of the newest supplier texts that still need a fresh RU.
+
+    Mirrors the gated loop without provider calls: texts already covered by a
+    stored or in-loop translation (by content key) never consume budget, DOM
+    duplicate rows collapse onto one slot, and the remaining gaps are ordered
+    newest-first by bubble timestamp (position as tie-break).
+    """
+
+    if limit <= 0:
+        return set()
+    stored_translations = _stored_supplier_translation_hashes(
+        getattr(task, "negotiation_memory_json", None)
+    )
+    covered_text_keys: set[str] = set()
+    needing: list[tuple[tuple[int, str, int], str, str]] = []
+    for position, message in enumerate(messages):
+        if _supplier_observation_source_kind(message) == "browser_translation_fallback":
+            continue
+        text = sanitize_text(_message_text(message), max_length=2000) or ""
+        if not text:
+            continue
+        binding_key = _supplier_translation_binding_key(message, source_scope=source_scope)
+        if not binding_key:
+            continue
+        text_key = _normalized_supplier_text_key(text)
+        if text_key and text_key in covered_text_keys:
+            continue
+        stored_translation = stored_translations.get(_message_hash(text))
+        if stored_translation:
+            if text_key:
+                covered_text_keys.add(text_key)
+            continue
+        if not _newest_supplier_text_needs_translation(
+            task=task,
+            incoming_candidates=[message],
+            translation=translation,
+        ):
+            if text_key:
+                covered_text_keys.add(text_key)
+            continue
+        needing.append(
+            (
+                (*_message_timestamp_sort_key(message), position),
+                binding_key,
+                text_key or binding_key,
+            )
+        )
+    needing.sort(key=lambda item: item[0], reverse=True)
+    selected: set[str] = set()
+    selected_text_keys: set[str] = set()
+    for _sort_key, binding_key, text_key in needing:
+        if text_key in selected_text_keys:
+            continue
+        selected_text_keys.add(text_key)
+        selected.add(binding_key)
+        if len(selected) >= limit:
+            break
+    return selected
+
+
 def _translation_unusable_reason(translated: object) -> str:
     """One structured reason for a translation that produced no usable text."""
 
@@ -2165,6 +2387,9 @@ def _base_audit(*, task_id: int, checked_at: datetime) -> dict[str, Any]:
         "latest_supplier_messages": [],
         "newest_incoming_text": "",
         "newest_incoming_hash": None,
+        "new_reply_detection": "",
+        "seen_supplier_hashes_count": 0,
+        "unseen_supplier_candidates_count": 0,
         "last_seen_supplier_message_hash_before": None,
         "last_seen_platform_wait_notice_hash_before": None,
         "platform_wait_notice_detected": False,
