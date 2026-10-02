@@ -275,7 +275,7 @@ def test_negotiation_check_manual_required_omits_stale_legacy_diagnostics() -> N
         assert canonical.send_calls == []
         assert CONTACT_INFO_BLOCKER_MANUAL_MESSAGE not in telegram_text
         assert "Diagnostics saved:" not in telegram_text
-        assert "No message was sent." in telegram_text
+        assert "Ничего не отправлено." in telegram_text
 
     asyncio.run(run())
 

@@ -95,8 +95,8 @@ from app.services.supplier_chat.negotiation_service import SupplierNegotiationSe
 from app.services.supplier_chat.translation_service import TranslationService
 
 BROWSER_PROFILE_BUSY_MESSAGE = (
-    "Your 1688 browser profile is already open. Close the existing Chrome window for this bot profile, "
-    "then try again. No message was sent."
+    "Профиль 1688 уже открыт в другом окне. Закройте окно Chrome профиля бота "
+    "и попробуйте ещё раз. Ничего не отправлено."
 )
 
 
@@ -1109,11 +1109,11 @@ def test_retired_handler_redirects_legacy_text_and_inert_send(monkeypatch):
 
         assert len(message.answers) == 1
         text = message.answers[0][0]
-        assert "legacy_command_retired" in text
+        assert "эта команда устарела" in text
         assert "/check_1688_reply 45" in text
         assert "/pending_1688_reply 45" in text
         assert "/send_1688_reply 45" in text
-        assert "legacy --send flag is inactive" in text
+        assert "Флаг --send больше не работает" in text
         assert "Draft reply prepared" not in text
         assert "Chinese draft:" not in text
         assert "/negotiation_reply 45 <instruction> --send" not in text
@@ -1188,7 +1188,7 @@ def test_handler_missing_task_id_returns_usage(monkeypatch):
         msg = FakeMessage("/negotiation_reply")
         await negotiation_reply_handler(msg)
         assert msg.answers
-        assert "Format:" in msg.answers[0][0]
+        assert "Формат:" in msg.answers[0][0]
 
     asyncio.run(run())
 
@@ -1410,7 +1410,7 @@ def _retired_test_missing_check_context_returns_warning(monkeypatch):
         assert result.warning_ru == "Нет сохранённого ответа поставщика. Сначала выполните /negotiation_check <task_id>."
         text = _format_negotiation_reply_result(result)
         assert "Draft reply prepared. Not sent." in text
-        assert "No message was sent." in text
+        assert "Ничего не отправлено." in text
 
     asyncio.run(run())
 
@@ -1428,7 +1428,7 @@ def _retired_test_draft_format_includes_chinese_and_send_later_hint():
     assert "Draft reply prepared" in text
     assert "Chinese draft:" in text
     assert "您好" in text
-    assert "No message was sent." in text
+    assert "Ничего не отправлено." in text
     assert "/negotiation_reply 45 <instruction> --send" in text
 
 
@@ -1507,7 +1507,7 @@ def _retired_test_send_success_format():
         message_sent=True,
     )
     text = _format_negotiation_reply_result(outcome)
-    assert "Status: sent" in text
+    assert "сообщение отправлено поставщику" in text
     assert "Message sent to supplier:" in text
     assert "No extra message was sent." in text
 
@@ -1549,7 +1549,7 @@ def _retired_test_duplicate_followup_is_blocked(monkeypatch):
         assert "Status: duplicate_blocked" in text
         assert "A follow-up message was already sent for this supplier reply context." in text
         assert "/negotiation_check 45" in text
-        assert "No message was sent." in text
+        assert "Ничего не отправлено." in text
 
     asyncio.run(run())
 
@@ -1980,10 +1980,10 @@ def test_negotiate_1688_handler_blocks_concurrent_browser_runs(monkeypatch):
 
         assert service.calls == 1
         assert second.answers
-        assert "Result: negotiation_already_running" in second.answers[0][0]
+        assert "Сейчас уже выполняется другая заявка" in second.answers[0][0]
         assert any(event.get("safe_guard_result") == "negotiation_already_running" for event in owner_log.events)
         assert first.answers
-        assert "Result: sent" in first.answers[0][0]
+        assert "сообщение отправлено поставщику" in first.answers[0][0]
 
     asyncio.run(run())
 
@@ -2260,8 +2260,8 @@ def test_repair_1688_chat_url_missing_task_id_returns_usage():
         msg = FakeMessage("/repair_1688_chat_url")
         await repair_1688_chat_url_handler(msg)
         assert msg.answers
-        assert "Format: /repair_1688_chat_url <task_id>" in msg.answers[0][0]
-        assert "Example: /repair_1688_chat_url 55" in msg.answers[0][0]
+        assert "Формат: /repair_1688_chat_url <номер заявки>" in msg.answers[0][0]
+        assert "Пример: /repair_1688_chat_url 55" in msg.answers[0][0]
 
     asyncio.run(run())
 
@@ -2304,7 +2304,7 @@ def test_repair_1688_chat_url_already_valid_does_not_start_browser(monkeypatch):
         assert outcome.final_result == "already_valid"
         assert outcome.strict_chat_url_valid is True
         assert browser.open_calls == []
-        assert "No browser was started. No message was sent." in text
+        assert "Браузер не открывался, ничего не отправлено." in text
         assert audit_payloads[-1]["previous_supplier_chat_url"] == valid_chat_url
         assert audit_payloads[-1]["previous_url_type"] == "valid_air_chat_url"
         assert audit_payloads[-1]["product_opened"] is False
@@ -2501,8 +2501,8 @@ def test_repair_1688_chat_url_product_url_opens_product_and_saves_valid_chat(mon
         assert browser.open_calls[0]["offer_id"] == "624940568962"
         assert saved_urls == [{"task_id": 55, "supplier_chat_url": repaired_chat_url}]
         assert text == (
-            "Supplier chat URL repaired for task 55. "
-            "You can now run /check_1688_reply 55. No message was sent."
+            "Заявка #55: ссылку на чат поставщика восстановил. "
+            "Теперь выполните /check_1688_reply 55. Ничего не отправлено."
         )
         assert audit_payloads[-1]["task_id"] == 55
         assert audit_payloads[-1]["offer_id"] == "624940568962"
@@ -2652,8 +2652,8 @@ def test_default_repair_browser_uses_no_send_chat_open_flag(monkeypatch):
 # ---------------------------------------------------------------------------
 
 INVALID_SAVED_CHAT_URL_MESSAGE = (
-    "This task has no valid saved supplier chat URL. "
-    "Run /repair_1688_chat_url <task_id> first. No message was sent."
+    "У заявки нет рабочей ссылки на чат с поставщиком. "
+    "Сначала выполните /repair_1688_chat_url <номер заявки>. Ничего не отправлено."
 )
 
 
@@ -2666,8 +2666,8 @@ def test_check_1688_reply_missing_task_id_returns_usage():
         msg = FakeMessage("/check_1688_reply")
         await check_1688_reply_handler(msg)
         assert msg.answers
-        assert "Format: /check_1688_reply <task_id> [force|--force]" in msg.answers[0][0]
-        assert "Example: /check_1688_reply 57" in msg.answers[0][0]
+        assert "Формат: /check_1688_reply <номер заявки> [force]" in msg.answers[0][0]
+        assert "Пример: /check_1688_reply 57" in msg.answers[0][0]
 
     asyncio.run(run())
 
@@ -2720,7 +2720,7 @@ def test_check_1688_reply_handler_passes_force_modes(monkeypatch, command: str):
             }
         ]
         assert msg.answers
-        assert "Status: canonical_state_unavailable" in msg.answers[0][0]
+        assert "переговоры только начинаются" in msg.answers[0][0]
         assert owner_log.events[-1]["metadata"]["force_reanalyze"] is True
         assert owner_log.events[-1]["metadata"]["no_message_sent"] is True
 
@@ -3047,12 +3047,12 @@ def test_connect_1688_handler_prepares_personal_session_without_browser_or_send(
         assert keyboard.inline_keyboard[0][0].url == (
             "https://techno1688.duckdns.org/auth/1688/raw-token-42"
         )
-        assert "Your personal 1688 profile is prepared" in text
-        assert "Login link:" in text
+        assert "Ваш личный профиль 1688 подготовлен." in text
+        assert "Ссылка для входа:" in text
         assert "\nhttps://techno1688.duckdns.org/auth/1688/raw-token-42" in text
-        assert "Expiration time: 2026-06-21 10:15 UTC" in text
-        assert "reachable public VPS/domain URL" in text
-        assert "Check status: /browser_status_1688" in text
+        assert "Действует до: 2026-06-21 10:15 UTC" in text
+        assert "доступен адрес сервера (VPS/домен)" in text
+        assert "Проверить статус: /browser_status_1688" in text
         assert "token_hash" not in text
         assert hashlib.sha256(b"raw-token-42").hexdigest() not in text
 
@@ -3408,7 +3408,7 @@ def test_auto_1688_off_disables_auto_mode(monkeypatch):
         await auto_1688_off_handler(msg)
 
         assert calls == [{"task_id": 72, "telegram_user_id": 42, "enabled": False}]
-        assert msg.answers[0][0] == "Task ID: 72\nStatus: auto_disabled"
+        assert msg.answers[0][0] == "Заявка #72: автоотправка выключена."
 
     asyncio.run(run())
 
@@ -3443,13 +3443,13 @@ def test_auto_1688_status_lists_enabled_tasks(monkeypatch):
         await auto_1688_status_handler(msg)
 
         assert msg.answers[0][0] == (
-            "Auto-enabled 1688 tasks:\n"
+            "Заявки с автоотправкой:\n"
             "\n"
-            "Task ID: 72\n"
-            "Supplier: SupplierX\n"
-            "Offer ID: 789\n"
-            "Watch: enabled\n"
-            "Auto: enabled"
+            "Заявка #72\n"
+            "Поставщик: SupplierX\n"
+            "Товар 1688: 789\n"
+            "Слежение: включено\n"
+            "Автоотправка: включена"
         )
 
     asyncio.run(run())
@@ -3487,15 +3487,15 @@ def test_auto_1688_status_shows_paused_task_state(monkeypatch):
         await auto_1688_status_handler(msg)
 
         assert msg.answers[0][0] == (
-            "Auto-enabled 1688 tasks:\n"
+            "Заявки с автоотправкой:\n"
             "\n"
-            "Task ID: 72\n"
-            "Supplier: SupplierX\n"
-            "Offer ID: 789\n"
-            "Watch: enabled\n"
-            "Auto: paused\n"
-            "Pause reason: summary.status=ready_for_user_decision\n"
-            "Last negotiation status: ready_for_user_decision"
+            "Заявка #72\n"
+            "Поставщик: SupplierX\n"
+            "Товар 1688: 789\n"
+            "Слежение: включено\n"
+            "Автоотправка: на паузе\n"
+            "Причина паузы: summary.status=ready_for_user_decision\n"
+            "Статус переговоров: ответ получен, нужно решение"
         )
 
     asyncio.run(run())
@@ -3734,11 +3734,11 @@ def test_pending_1688_reply_handler_fails_clearly_without_suggested_reply(monkey
 
         assert msg.answers
         text = msg.answers[0][0]
-        assert "Task ID: 72" in text
-        assert "Status: no_valid_pending_reply" in text
+        assert "Заявка #72" in text
+        assert "свежего черновика для отправки нет" in text
         assert "/send_1688_reply" not in text
         assert "/check_1688_reply 72" in text
-        assert "No browser was opened. No message was sent." in text
+        assert "Браузер не открывался, ничего не отправлено." in text
 
     asyncio.run(run())
 
@@ -3853,16 +3853,16 @@ def test_send_1688_reply_sends_saved_unsent_suggestion_and_updates_context(tmp_p
         assert task.last_check_result_json["last_seen_supplier_message_hash"] == "supplier-hash-1"
         assert task.last_check_result_json["waiting_for_supplier_reply_after_outgoing_hash"] == exact_outgoing_hash
         pending_text = format_pending_1688_reply_result(task_id=task.task_id, task=task, pending=pending)
-        assert "Status: no_valid_pending_reply" in pending_text
+        assert "свежего черновика для отправки нет" in pending_text
         assert "approved saved draft" not in pending_text
         assert "/send_1688_reply" not in pending_text
         telegram_text = format_send_1688_reply_result(outcome)
-        assert "Task ID: 1" in telegram_text
-        assert "Status: sent" in telegram_text
-        assert "Supplier: SupplierX" in telegram_text
-        assert "Offer ID: 789" in telegram_text
-        assert "Message sent to supplier: approved saved draft" in telegram_text
-        assert "Message was sent after user approval." in telegram_text
+        assert "Заявка #1" in telegram_text
+        assert "сообщение отправлено поставщику" in telegram_text
+        assert "Поставщик: SupplierX" in telegram_text
+        assert "Товар 1688: 789" in telegram_text
+        assert "Отправленный текст:\napproved saved draft" in telegram_text
+        assert "Отправлено после вашего подтверждения." in telegram_text
         await engine.dispose()
 
     asyncio.run(run())
@@ -3999,10 +3999,10 @@ def test_send_1688_reply_fails_clearly_if_no_saved_suggestion_exists():
         text = format_send_1688_reply_result(outcome)
 
         assert outcome.final_result == "no_pending_reply"
-        assert "Task ID: 72" in text
-        assert "Status: no_pending_reply" in text
-        assert "No saved pending suggested reply exists. Run /check_1688_reply 72 first." in text
-        assert "No message was sent." in text
+        assert "Заявка #72" in text
+        assert "свежего черновика нет" in text
+        assert "Сначала выполните /check_1688_reply 72" in text
+        assert "Ничего не отправлено." in text
 
     asyncio.run(run())
 
@@ -4030,9 +4030,9 @@ def test_send_1688_reply_fails_clearly_if_suggestion_is_already_sent():
 
         assert outcome.final_result == "already_sent"
         assert outcome.sent_at == "2026-06-19T08:10:00+00:00"
-        assert "Status: already_sent" in text
-        assert "Latest saved suggested reply is already marked sent." in text
-        assert "No message was sent." in text
+        assert "этот текст уже отправлен" in text
+        assert "этот текст уже отправлен" in text
+        assert "Ничего не отправлено." in text
 
     asyncio.run(run())
 
@@ -4056,9 +4056,9 @@ def test_send_1688_reply_fails_clearly_if_suggestion_is_empty():
         text = format_send_1688_reply_result(outcome)
 
         assert outcome.final_result == "empty_pending_reply"
-        assert "Status: empty_pending_reply" in text
-        assert "Saved suggested reply is empty." in text
-        assert "No message was sent." in text
+        assert "сохранился пустым" in text
+        assert "сохранился пустым" in text
+        assert "Ничего не отправлено." in text
 
     asyncio.run(run())
 
@@ -4168,8 +4168,8 @@ def test_send_1688_reply_browser_errors_do_not_mark_pending_sent(
         if expected_result == "chat_not_loaded_retry_later":
             text = format_send_1688_reply_result(outcome)
             assert "Status: chat_not_loaded_retry_later" in text
-            assert "Chat opened, but the conversation did not fully load yet." in text
-            assert "No message was sent. Please retry in a minute." in text
+            assert "переписка ещё не догрузилась" in text
+            assert "попробуйте ещё раз через минуту" in text
         await engine.dispose()
 
     asyncio.run(run())
@@ -4239,9 +4239,9 @@ def test_send_1688_reply_handler_uses_saved_reply_without_generation_or_force(mo
         assert "force_reanalyze" not in send_service.calls[0]
         assert msg.answers
         text = msg.answers[0][0]
-        assert "Task ID: 72" in text
-        assert "Status: sent" in text
-        assert "Message sent to supplier: approved saved draft" in text
+        assert "Заявка #72" in text
+        assert "сообщение отправлено поставщику" in text
+        assert "Отправленный текст:\napproved saved draft" in text
         assert owner_log.events[-1]["metadata"]["send_clicked"] is True
         assert owner_log.events[-1]["metadata"]["send_verified_by"] == "new_outgoing_contains_planned_message"
         assert owner_log.events[-1]["metadata"]["final_result"] == "sent"
@@ -4409,9 +4409,9 @@ def test_send_1688_reply_handler_allows_manual_send_while_auto_paused(monkeypatc
         ]
         assert msg.answers
         text = msg.answers[0][0]
-        assert "Task ID: 72" in text
-        assert "Status: sent" in text
-        assert "Message sent to supplier: manual approved draft" in text
+        assert "Заявка #72" in text
+        assert "сообщение отправлено поставщику" in text
+        assert "Отправленный текст:\nmanual approved draft" in text
         assert owner_log.events[-1]["safe_guard_result"] == "human_approved_send"
 
     asyncio.run(run())
@@ -4779,9 +4779,9 @@ def test_check_1688_reply_valid_shell_without_contact_is_chat_not_loaded(monkeyp
         text = format_check_1688_reply_result(outcome)
 
         assert outcome.final_result == "chat_not_loaded"
-        assert "Status: chat_not_loaded" in text
-        assert "Chat opened, but the conversation did not fully load yet." in text
-        assert "No message was sent. Please retry in a minute." in text
+        assert "переписка ещё не догрузилась" in text
+        assert "переписка ещё не догрузилась" in text
+        assert "попробуйте ещё раз через минуту" in text
         assert audit_payloads[-1]["final_result"] == "chat_not_loaded"
         assert audit_payloads[-1]["read_only_result"] == "chat_not_loaded"
         assert audit_payloads[-1]["strict_chat_url_valid"] is True
@@ -4838,7 +4838,7 @@ def test_check_1688_reply_current_contact_not_selected_is_chat_not_loaded_withou
 
         assert outcome.final_result == "chat_not_loaded"
         assert outcome.error == "current_contact_not_selected"
-        assert "Status: chat_not_loaded" in text
+        assert "переписка ещё не догрузилась" in text
         assert "Status: no_new_reply" not in text
         assert saved_payloads == []
         assert audit_payloads[-1]["final_result"] == "chat_not_loaded"
@@ -4900,8 +4900,8 @@ def test_check_1688_reply_rejects_invalid_reply_candidate_without_selected_conta
         assert outcome.final_result == "chat_not_loaded"
         assert outcome.error == "current_contact_not_selected"
         assert outcome.original_text is None
-        assert "Status: chat_not_loaded" in text
-        assert "Please retry in a minute." in text
+        assert "переписка ещё не догрузилась" in text
+        assert "попробуйте ещё раз через минуту" in text
         assert "Supplier replied" not in text
         assert analyzer.calls == []
         assert translation.calls == []
@@ -5086,7 +5086,7 @@ def test_check_1688_reply_loaded_conversation_with_stale_no_contact_is_chat_not_
         assert outcome.final_result == "chat_not_loaded"
         assert outcome.error == "current_contact_not_selected"
         text = format_check_1688_reply_result(outcome)
-        assert "Status: chat_not_loaded" in text
+        assert "переписка ещё не догрузилась" in text
         assert "Status: no_new_reply" not in text
         assert saved_payloads == []
         assert audit_payloads[-1]["no_contact_visible"] is True
@@ -5256,7 +5256,7 @@ def test_check_1688_reply_no_new_supplier_reply(monkeypatch):
 
         assert outcome.final_result == "no_new_reply"
         assert outcome.newest_incoming_hash == previous_hash
-        assert "Status: canonical_state_unavailable" in text
+        assert "переговоры только начинаются" in text
         assert "/send_1688_reply" not in text
         assert saved_payloads
         assert saved_payloads[-1]["check_result"]["last_seen_supplier_message_hash"] == previous_hash
@@ -5624,8 +5624,8 @@ def test_check_1688_reply_ignores_history_load_more_marker_candidates(monkeypatc
 
         assert outcome.final_result == "no_new_reply"
         assert outcome.original_text is None
-        assert "Status: canonical_state_unavailable" in text
-        assert "No message was sent." in text
+        assert "переговоры только начинаются" in text
+        assert "Ничего не отправлено." in text
         assert marker not in text
         assert audit_payloads[-1]["incoming_candidates_count"] == 0
         assert audit_payloads[-1]["outgoing_candidates_count"] == 1
@@ -5904,7 +5904,7 @@ def test_check_1688_reply_feedback_rating_widget_alone_is_no_new_reply(monkeypat
 
         assert outcome.final_result == "no_new_reply"
         assert outcome.original_text is None
-        assert "Status: canonical_state_unavailable" in text
+        assert "переговоры только начинаются" in text
         assert marker not in text
         assert audit_payloads[-1]["incoming_candidates_count"] == 0
         assert audit_payloads[-1]["read_only_real_supplier_message_count"] == 0

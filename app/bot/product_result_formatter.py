@@ -4,8 +4,8 @@ from app.domain.models import ProductCandidate
 
 
 NO_RESULTS_MESSAGE = (
-    "Could not find this product. Please try another photo: use a clear image, "
-    "no watermark, plain background, and make sure the product is large in the frame."
+    "Не смог найти похожие товары. Попробуйте другое фото: чёткое, без водяных знаков, "
+    "на однотонном фоне, товар крупным планом."
 )
 
 
@@ -20,7 +20,7 @@ def format_product_results(
     if not visible:
         return NO_RESULTS_MESSAGE
 
-    lines = [f"Found {len(display_candidates)} similar products:"]
+    lines = [f"Нашёл похожих товаров: {len(display_candidates)}"]
     best_matches = [
         (index, candidate)
         for index, candidate in enumerate(visible, start=start_index + 1)
@@ -34,14 +34,14 @@ def format_product_results(
 
     if best_matches:
         lines.append("")
-        lines.append("Best matches:")
+        lines.append("Лучшие совпадения:")
         for absolute_index, candidate in best_matches:
             lines.append("")
             lines.append(_format_candidate(candidate, absolute_index))
 
     if possible_alternatives:
         lines.append("")
-        lines.append("Possible alternatives:")
+        lines.append("Похожие варианты:")
         for absolute_index, candidate in possible_alternatives:
             lines.append("")
             lines.append(_format_candidate(candidate, absolute_index))
@@ -54,24 +54,24 @@ def _displayable_candidates(candidates: list[ProductCandidate]) -> list[ProductC
 
 
 def _format_candidate(candidate: ProductCandidate, index: int) -> str:
-    title = candidate.title or candidate.translated_title or "Product match"
-    risks = ", ".join(candidate.risk_flags) if candidate.risk_flags else "none"
+    title = candidate.title or candidate.translated_title or "Найденный товар"
+    risks = ", ".join(candidate.risk_flags) if candidate.risk_flags else "нет"
     return "\n".join(
         [
             f"{index}. {title}",
-            f"Source: {candidate.source}",
-            f"Price: {_format_price(candidate)}",
-            f"Similarity: {_format_percent(candidate.similarity_score)}",
-            f"Business score: {_format_optional_percent(candidate.business_score)}",
-            f"Risks: {risks}",
-            f"Link: {candidate.url}",
+            f"Источник: {candidate.source}",
+            f"Цена: {_format_price(candidate)}",
+            f"Сходство: {_format_percent(candidate.similarity_score)}",
+            f"Оценка для закупки: {_format_optional_percent(candidate.business_score)}",
+            f"Риски: {risks}",
+            f"Ссылка: {candidate.url}",
         ]
     )
 
 
 def _format_price(candidate: ProductCandidate) -> str:
     if candidate.price is None:
-        return "unknown"
+        return "неизвестна"
 
     value = f"{candidate.price:.2f}".rstrip("0").rstrip(".")
     return f"{candidate.currency or ''} {value}".strip()
@@ -79,13 +79,13 @@ def _format_price(candidate: ProductCandidate) -> str:
 
 def _format_percent(value: float | None) -> str:
     if value is None:
-        return "unknown"
+        return "нет данных"
 
     return f"{round(value * 100)}%"
 
 
 def _format_optional_percent(value: float | None) -> str:
     if value is None:
-        return "not enough data"
+        return "мало данных"
 
     return _format_percent(value)

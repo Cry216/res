@@ -23,9 +23,9 @@ logger = logging.getLogger(__name__)
 FIRST_CONTACT_DISABLED_REASON = "AUTO_SEND_1688_FIRST_CONTACT=false"
 UNVERIFIED_CHAT_SEND_DISABLED_REASON = "chat input/send selector is not verified"
 FIRST_CONTACT_AUTH_REQUIRED_MESSAGE = (
-    "❌ 1688 requires authorization.\n"
-    "Chrome was opened.\n"
-    "Please login manually, close Chrome, then repeat /negotiate_1688."
+    "❌ 1688 ждёт входа в аккаунт.\n"
+    "Окно Chrome уже открыто.\n"
+    "Войдите в 1688 вручную, закройте Chrome и повторите /negotiate_1688."
 )
 
 
@@ -305,7 +305,7 @@ class SupplierNegotiationService:
                 request_text=request_text,
                 generated_reply="",
                 blocked_reason="нужна корректная ссылка 1688",
-                next_step="Пришлите ссылку на 1688 product/chat URL.",
+                next_step="Пришлите ссылку 1688 — на товар или чат поставщика.",
             )
 
         request_guard = self._safe_guard.validate_message_content(request_text)
@@ -340,7 +340,7 @@ class SupplierNegotiationService:
                 request_text=request_text,
                 generated_reply=generated,
                 blocked_reason=generated_guard.reason,
-                next_step="Сообщение не подготовлено: итоговый текст не прошел safe_action_guard.",
+                next_step="Сообщение не подготовлено: итоговый текст не прошёл защитную проверку.",
             )
 
         browser_result = await self._browser.fill_message_draft(
@@ -366,9 +366,9 @@ class SupplierNegotiationService:
                 "Черновик вставлен в поле чата 1688. Проверьте его в браузере вручную. Send не нажимался."
                 if browser_result.success
                 else (
-                    "Manual required: Could not detect 1688 chat input, please copy this message manually."
+                    "Нужны действия вручную: не нашёл поле ввода в чате 1688 — скопируйте сообщение вручную."
                     if manual_required
-                    else "Browser sending is not ready: chat input selector is not verified. Скопируйте текст вручную."
+                    else "Браузерная отправка пока не готова: поле ввода не проверено. Скопируйте текст вручную."
                 )
             ),
         )
@@ -389,7 +389,7 @@ class SupplierNegotiationService:
             request_text=request_text,
             generated_reply=planned_message or build_supplier_chinese_message(request_text),
             blocked_reason="explicit_approval_required",
-            next_step="Direct legacy sending is disabled. Use the task draft and approval flow.",
+            next_step="Прямая отправка отключена — работайте через черновик заявки с подтверждением.",
         )
         normalized_url = normalize_1688_url(supplier_url)
         if not normalized_url:
@@ -398,7 +398,7 @@ class SupplierNegotiationService:
                 request_text=request_text,
                 generated_reply="",
                 blocked_reason="нужна корректная ссылка 1688",
-                next_step="Пришлите ссылку на 1688 product/chat URL.",
+                next_step="Пришлите ссылку 1688 — на товар или чат поставщика.",
             )
 
         if not settings.auto_send_1688_messages:
@@ -415,7 +415,7 @@ class SupplierNegotiationService:
                 request_text=request_text,
                 generated_reply=planned_message or build_supplier_chinese_message(request_text),
                 blocked_reason="DRY_RUN_1688_CHAT=true",
-                next_step="DRY_RUN включен. Используйте /supplier_prepare_message для черновика.",
+                next_step="Включён тестовый режим (DRY_RUN). Используйте /supplier_prepare_message для черновика.",
             )
 
         request_guard = self._safe_guard.validate_message_content(request_text)
@@ -432,7 +432,7 @@ class SupplierNegotiationService:
                 request_text=request_text,
                 generated_reply="",
                 blocked_reason=request_guard.reason,
-                next_step="Отправка заблокирована safe_action_guard.",
+                next_step="Отправка заблокирована защитной проверкой.",
             )
 
         generated = planned_message or build_supplier_chinese_message(request_text)
@@ -458,7 +458,7 @@ class SupplierNegotiationService:
                 request_text=request_text,
                 generated_reply=generated,
                 blocked_reason=guard.reason,
-                next_step="Отправка заблокирована safe_action_guard.",
+                next_step="Отправка заблокирована защитной проверкой.",
             )
 
         raise RuntimeError("legacy_supplier_send_disabled")
@@ -512,7 +512,7 @@ class SupplierNegotiationService:
             request_text=request_text,
             generated_reply=planned_message or build_supplier_chinese_message(request_text),
             blocked_reason="explicit_approval_required",
-            next_step="Direct legacy sending is disabled. Use the task draft and approval flow.",
+            next_step="Прямая отправка отключена — работайте через черновик заявки с подтверждением.",
         )
         normalized_url = normalize_1688_url(supplier_url)
         logger.info("[NEGOTIATE_1688_FIRST_CONTACT] AUTO_SEND_1688_MESSAGES=%s", settings.auto_send_1688_messages)
@@ -534,7 +534,7 @@ class SupplierNegotiationService:
                 request_text=request_text,
                 generated_reply="",
                 blocked_reason="нужна корректная ссылка 1688",
-                next_step="Пришлите ссылку на 1688 product/chat URL.",
+                next_step="Пришлите ссылку 1688 — на товар или чат поставщика.",
             )
 
         generated = planned_message or build_supplier_chinese_message(request_text)
@@ -545,7 +545,7 @@ class SupplierNegotiationService:
                 request_text=request_text,
                 generated_reply=generated,
                 blocked_reason=FIRST_CONTACT_DISABLED_REASON,
-                next_step="First-contact auto-send is disabled.",
+                next_step="Автоотправка первого сообщения выключена.",
             )
 
         if not allow_unverified_chat_send:
@@ -557,9 +557,8 @@ class SupplierNegotiationService:
                 blocked_reason=UNVERIFIED_CHAT_SEND_DISABLED_REASON,
                 browser_error="chat_input_send_selector_unverified",
                 next_step=(
-                    "First-contact browser send is blocked because 1688 chat selectors "
-                    "are not verified. For local visual debugging set "
-                    "ALLOW_UNVERIFIED_1688_CHAT_SEND=true."
+                    "Отправка заблокирована: чат 1688 ещё не проверен. "
+                    "Для отладки включите ALLOW_UNVERIFIED_1688_CHAT_SEND=true."
                 ),
             )
 
@@ -577,7 +576,7 @@ class SupplierNegotiationService:
                 request_text=request_text,
                 generated_reply="",
                 blocked_reason=request_guard.reason,
-                next_step="Отправка заблокирована safe_action_guard.",
+                next_step="Отправка заблокирована защитной проверкой.",
             )
 
         generated_guard = self._safe_guard.validate_send(
@@ -602,7 +601,7 @@ class SupplierNegotiationService:
                 request_text=request_text,
                 generated_reply=generated,
                 blocked_reason=generated_guard.reason,
-                next_step="Отправка заблокирована safe_action_guard.",
+                next_step="Отправка заблокирована защитной проверкой.",
             )
 
         raise RuntimeError("legacy_first_contact_send_disabled")
@@ -619,7 +618,7 @@ class SupplierNegotiationService:
                 status="chat_opened",
                 message_for_supplier=generated,
                 duration_seconds=getattr(browser_result, "duration_seconds", None),
-                next_step="1688 chat was opened. No message was typed or sent.",
+                next_step="Чат 1688 открыт. Текст не вводился и не отправлялся.",
             )
 
         if browser_result.success:
@@ -784,7 +783,7 @@ class SupplierNegotiationService:
 
     def _browser_next_step(self, state: SupplierChatState) -> str:
         if settings.dry_run_1688_chat:
-            return "DRY_RUN включен: скопируйте ответ и отправьте вручную."
+            return "Тестовый режим (DRY_RUN): скопируйте ответ и отправьте вручную."
         if settings.auto_send_1688_messages and state.auto_send_enabled:
             return "Автоотправка включена: отправлю только если проверка безопасности пройдет."
         return "Проверьте ответ. Если все верно, нажмите кнопку подтверждения отправки."

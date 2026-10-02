@@ -916,9 +916,9 @@ def test_send_path_refuses_draft_matching_sent_outbound_before_browser(
         assert "sent_at" not in outcome.pending
 
         text = format_send_1688_reply_result(outcome)
-        assert "Status: draft_already_sent" in text
+        assert "повторную отправку не делал" in text
         assert "Этот вопрос уже отправлен — ожидаем ответа поставщика." in text
-        assert "No browser was opened. No message was sent." in text
+        assert "Браузер не открывался, ничего не отправлено." in text
 
     asyncio.run(run())
 
@@ -2108,8 +2108,8 @@ def test_initial_send_refused_when_task_status_sent() -> None:
         assert "sent_at" not in outcome.pending
 
         text = format_send_1688_reply_result(outcome)
-        assert "Status: draft_already_sent" in text
-        assert "No browser was opened. No message was sent." in text
+        assert "повторную отправку не делал" in text
+        assert "Браузер не открывался, ничего не отправлено." in text
 
     asyncio.run(run())
 
@@ -2144,7 +2144,7 @@ def test_pending_view_renders_initial_draft_despite_creation_sent_message(
     assert "draft_already_sent" not in text
     # The comparison skipped, validation passed, canonical state is absent:
     # the view says so instead of falsely blocking.
-    assert "canonical_state_unavailable" in text
+    assert "черновик пока не готов" in text
 
 
 def test_persisted_pending_linked_topic_stale_predicate() -> None:

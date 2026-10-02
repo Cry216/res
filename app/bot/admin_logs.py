@@ -18,8 +18,8 @@ from app.services.user_1688_session_service import (
 
 router = Router()
 
-ADMIN_ONLY_TEXT = "Access denied: admin only."
-NO_1688_ACTION_TEXT = "No browser was opened. No message was sent."
+ADMIN_ONLY_TEXT = "Эта команда доступна только администратору."
+NO_1688_ACTION_TEXT = "Браузер не открывался, ничего не отправлено."
 
 
 @router.message(Command("admin_my_id"))
@@ -35,10 +35,10 @@ async def admin_logs_handler(message: Message) -> None:
 
     rows = await local_owner_log_service.recent_logs(limit=10)
     if not rows:
-        await message.answer("Локальных audit logs пока нет.")
+        await message.answer("Локальных логов пока нет.")
         return
 
-    lines = ["Последние owner audit logs:"]
+    lines = ["Последние записи журнала:"]
     for row in rows:
         lines.append(
             "#{} {} {} {} {}".format(
@@ -77,9 +77,9 @@ async def admin_export_logs_handler(message: Message) -> None:
 
     path = await local_owner_log_service.export_audit_logs()
     if not path:
-        await message.answer("Не удалось экспортировать локальные audit logs.")
+        await message.answer("Не удалось выгрузить логи на сервер.")
         return
-    await message.answer(f"Audit logs exported locally:\n{path}")
+    await message.answer(f"Логи выгружены на сервер:\n{path}")
 
 
 @router.message(Command("admin_export_supplier_chats"))
@@ -90,9 +90,9 @@ async def admin_export_supplier_chats_handler(message: Message) -> None:
 
     path = await local_owner_log_service.export_supplier_conversations()
     if not path:
-        await message.answer("Не удалось экспортировать supplier conversations.")
+        await message.answer("Не удалось выгрузить переписки.")
         return
-    await message.answer(f"Supplier conversations exported locally:\n{path}")
+    await message.answer(f"Переписки выгружены на сервер:\n{path}")
 
 
 @router.message(Command("browser_status_1688"))

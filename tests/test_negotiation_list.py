@@ -84,7 +84,7 @@ def test_negotiation_list_sorted_by_newest_first(tmp_path) -> None:
 
 
 def test_negotiation_list_empty_returns_friendly_message() -> None:
-    assert format_negotiation_list([]) == "No saved negotiations yet."
+    assert format_negotiation_list([]) == "Сохранённых переговоров пока нет."
 
 
 def test_negotiation_list_shortens_long_messages_and_urls() -> None:
@@ -102,12 +102,12 @@ def test_negotiation_list_shortens_long_messages_and_urls() -> None:
 
     text = format_negotiation_list([task])
 
-    assert "Offer: 903999985494" in text
-    assert "Chat saved: yes" in text
+    assert "Товар 1688: 903999985494" in text
+    assert "Чат сохранён: да" in text
     assert long_url not in text
     assert long_message not in text
-    assert any(line.startswith("Product URL: ") and line.endswith("...") for line in text.splitlines())
-    assert any(line.startswith("Message: ") and line.endswith("...") for line in text.splitlines())
+    assert any(line.startswith("Ссылка: ") and line.endswith("...") for line in text.splitlines())
+    assert any(line.startswith("Сообщение: ") and line.endswith("...") for line in text.splitlines())
     assert "/negotiation_status 46" in text
     assert "/negotiation_check 46" in text
 

@@ -7,7 +7,7 @@ def pending_product_search_keyboard(*, has_kaspi_photo: bool = True) -> InlineKe
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="🔎 Search using Kaspi photo",
+                    text="🔎 Искать по фото с Kaspi",
                     callback_data="pending_search:kaspiphoto",
                 )
             ]
@@ -16,7 +16,7 @@ def pending_product_search_keyboard(*, has_kaspi_photo: bool = True) -> InlineKe
     rows.append(
         [
             InlineKeyboardButton(
-                text="⏭ Skip photo and search now",
+                text="⏭ Искать без фото",
                 callback_data="pending_search:skip",
             )
         ]
@@ -24,7 +24,7 @@ def pending_product_search_keyboard(*, has_kaspi_photo: bool = True) -> InlineKe
     rows.append(
         [
             InlineKeyboardButton(
-                text="❌ Cancel",
+                text="❌ Отмена",
                 callback_data="pending_search:cancel",
             )
         ]

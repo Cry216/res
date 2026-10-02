@@ -987,7 +987,7 @@ async def test_verified_initial_send_handler_uses_real_outcome_without_private_a
     await bot_module.send_1688_initial_handler(FakeMessage())  # type: ignore[arg-type]
 
     assert lease.released is True
-    assert answers and "Status: sent" in answers[-1]
+    assert answers and "сообщение отправлено поставщику" in answers[-1]
     assert "private-chat" not in answers[-1]
     audit_text = repr(audit_calls[-1])
     for secret in (

@@ -192,11 +192,11 @@ def test_negotiation_summary_fails_closed_without_canonical_state(monkeypatch) -
         assert result.check_context_exists is True
         assert result.supplier_messages_count == 3
         text = result.telegram_text
-        assert "Task ID: 45" in text
-        assert "Canonical negotiation state is unavailable or invalid" in text
+        assert "Заявка #45" in text
+        assert "подробный разбор ещё не готов" in text
         assert "Supplier replies:" not in text
         assert "Clarify the numbers" not in text
-        assert "No browser was opened. No message was sent." in text
+        assert "Браузер не открывался, ничего не отправлено." in text
 
     asyncio.run(run())
 
@@ -256,20 +256,20 @@ def test_summary_1688_projects_confirmed_canonical_facts_over_confusing_raw_supp
         assert result.canonical_state_available is True
         assert result.canonical_negotiation_status == "requirements_confirmed"
         assert result.missing_fields.fields == []
-        assert "Task ID: 72" in text
-        assert "Status: ready_for_user_decision" in text
-        assert "Supplier: \u745e\u5b89\u7537\u978b\u5b9e\u529b\u5546\u5bb6" in text
-        assert "Offer ID: 857795412573" in text
-        assert "Original request:" in text
-        assert "* Exact unit price: 108 CNY per pair" in text
-        assert "* Direct international shipping: available" in text
+        assert "Заявка #72" in text
+        assert "ответ получен, нужно решение" in text
+        assert "Поставщик: \u745e\u5b89\u7537\u978b\u5b9e\u529b\u5546\u5bb6" in text
+        assert "Товар 1688: 857795412573" in text
+        assert "Исходный запрос:" in text
+        assert "* Точная цена за единицу: 108 CNY per pair" in text
+        assert "* Прямая международная доставка: доступна" in text
         assert "refused by supplier" not in text
         assert "Canonical recommendation: review the confirmed quote." in text
-        assert "Latest suggested draft:" in text
-        assert "A validated draft is saved. View it with /pending_1688_reply." in text
+        assert "Последний черновик ответа:" in text
+        assert "Черновик сохранён и проверен. Посмотреть: /pending_1688_reply." in text
         assert pending_text not in text
-        assert "Not sent yet." in text
-        assert text.endswith("No browser was opened. No message was sent.")
+        assert "Ещё не отправлен." in text
+        assert text.endswith("Браузер не открывался, ничего не отправлено.")
 
     asyncio.run(run())
 
@@ -361,15 +361,15 @@ def test_summary_1688_projects_exact_canonical_unresolved_fields_with_sent_follo
         assert result.status == "needs_more_info"
         assert result.latest_pending_suggested_reply is None
         assert result.latest_sent_followup == pending
-        assert "Last sent follow-up:" in text
+        assert "Последнее отправленное сообщение:" in text
         assert sent_followup in text
-        assert "Sent after user approval." in text
+        assert "Отправлено после вашего подтверждения." in text
         assert "Latest suggested reply: none saved" not in text
         assert result.missing_fields.fields == ["material"]
-        assert "* Material" in text
+        assert "* материал" in text
         assert "* Exact unit price" not in text
         assert "Canonical recommendation: ask only for material." in text
-        assert text.endswith("No browser was opened. No message was sent.")
+        assert text.endswith("Браузер не открывался, ничего не отправлено.")
 
     asyncio.run(run())
 
@@ -401,9 +401,9 @@ def test_summary_1688_handles_no_pending_reply_gracefully(monkeypatch) -> None:
 
         result = await NegotiationSummaryService().build_1688_summary(task_id=72, telegram_user_id=42)
 
-        assert "Suggested draft/follow-up:" in result.telegram_text
-        assert "No draft or sent follow-up saved." in result.telegram_text
-        assert result.telegram_text.endswith("No browser was opened. No message was sent.")
+        assert "Черновики и отправленные сообщения:" in result.telegram_text
+        assert "Пока ничего нет." in result.telegram_text
+        assert result.telegram_text.endswith("Браузер не открывался, ничего не отправлено.")
 
     asyncio.run(run())
 
@@ -456,12 +456,12 @@ def test_summary_1688_platform_wait_notice_keeps_waiting_for_supplier_status(mon
         assert result.status == STATUS_WAITING_SUPPLIER
         assert result.supplier_messages_count == 0
         assert result.latest_pending_suggested_reply is None
-        assert "Status: waiting_supplier" in text
+        assert "ждём ответ поставщика" in text
         assert "Canonical recommendation: wait for supplier reply." in text
-        assert "No draft or sent follow-up saved." in text
+        assert "Пока ничего нет." in text
         assert "Latest suggested reply: none saved" not in text
         assert notice_text not in text
-        assert text.endswith("No browser was opened. No message was sent.")
+        assert text.endswith("Браузер не открывался, ничего не отправлено.")
 
     asyncio.run(run())
 
@@ -589,9 +589,9 @@ def test_summary_1688_no_check_context_tells_user_to_run_check_1688_reply(monkey
 
         assert result.status == "no_check_context"
         assert result.canonical_state_available is False
-        assert "Run /check_1688_reply 72 first." in result.telegram_text
-        assert "Canonical negotiation state is not available yet." in result.telegram_text
-        assert result.telegram_text.endswith("No browser was opened. No message was sent.")
+        assert "Сначала выполните /check_1688_reply 72." in result.telegram_text
+        assert "данных о переговорах нет" in result.telegram_text
+        assert result.telegram_text.endswith("Браузер не открывался, ничего не отправлено.")
 
     asyncio.run(run())
 
@@ -610,10 +610,10 @@ def test_summary_1688_returns_clear_error_when_task_does_not_exist(monkeypatch) 
         result = await NegotiationSummaryService().build_1688_summary(task_id=999, telegram_user_id=42)
 
         assert result.status == "task_not_found"
-        assert "Task ID: 999" in result.telegram_text
-        assert "Status: task_not_found" in result.telegram_text
-        assert "Task not found." in result.telegram_text
-        assert result.telegram_text.endswith("No browser was opened. No message was sent.")
+        assert "Заявка #999 не найдена" in result.telegram_text
+        assert "не найдена" in result.telegram_text
+        assert "не найдена" in result.telegram_text
+        assert result.telegram_text.endswith("Браузер не открывался, ничего не отправлено.")
 
     asyncio.run(run())
 
@@ -632,8 +632,8 @@ def test_summary_1688_returns_clear_error_when_task_belongs_to_another_user(monk
         result = await NegotiationSummaryService().build_1688_summary(task_id=72, telegram_user_id=42)
 
         assert result.status == "forbidden"
-        assert "This negotiation task belongs to another Telegram user." in result.telegram_text
-        assert result.telegram_text.endswith("No browser was opened. No message was sent.")
+        assert "принадлежит другому пользователю." in result.telegram_text
+        assert result.telegram_text.endswith("Браузер не открывался, ничего не отправлено.")
 
     asyncio.run(run())
 
@@ -674,7 +674,7 @@ def test_negotiation_summary_rejects_another_telegram_user(monkeypatch) -> None:
         result = await NegotiationSummaryService().build_summary(task_id=45, telegram_user_id=42)
 
         assert result.status == "forbidden"
-        assert "another Telegram user" in result.telegram_text
+        assert "другому пользователю" in result.telegram_text
 
     asyncio.run(run())
 
@@ -686,7 +686,7 @@ def test_negotiation_summary_missing_task_id_returns_usage() -> None:
         await negotiation_summary_handler(message)
 
         assert message.answers
-        assert "Format: /negotiation_summary <task_id>" in message.answers[0][0]
+        assert "Формат: /negotiation_summary <номер заявки>" in message.answers[0][0]
 
     assert _parse_summary_task_id("") == (None, "missing")
     asyncio.run(run())
@@ -699,7 +699,7 @@ def test_negotiation_summary_invalid_task_id_returns_friendly_error() -> None:
         await negotiation_summary_handler(message)
 
         assert message.answers
-        assert "positive number" in message.answers[0][0]
+        assert "положительное число" in message.answers[0][0]
 
     assert _parse_summary_task_id("abc") == (None, "invalid")
     assert _parse_summary_task_id("-1") == (None, "invalid")
@@ -725,7 +725,7 @@ def test_negotiation_summary_no_check_context_tells_user_to_run_check(monkeypatc
         result = await NegotiationSummaryService().build_summary(task_id=45, telegram_user_id=42)
 
         assert result.status == "no_check_context"
-        assert "No saved check context exists yet. Run /check_1688_reply 45 first." in result.telegram_text
+        assert "Сначала выполните /check_1688_reply 45." in result.telegram_text
 
     asyncio.run(run())
 
@@ -769,7 +769,7 @@ def test_negotiation_summary_exposes_only_validated_pending_presence(monkeypatch
         result = await NegotiationSummaryService().build_summary(task_id=45, telegram_user_id=42)
 
         assert result.latest_pending_suggested_reply == pending
-        assert "A validated draft is saved. View it with /pending_1688_reply." in result.telegram_text
+        assert "Черновик сохранён и проверен. Посмотреть: /pending_1688_reply." in result.telegram_text
         assert pending_text not in result.telegram_text
         assert "/negotiation_reply" not in result.telegram_text
         assert "--send" not in result.telegram_text
@@ -799,7 +799,7 @@ def test_negotiation_summary_projects_canonical_sent_followup_metadata(monkeypat
         result = await NegotiationSummaryService().build_summary(task_id=45, telegram_user_id=42)
 
         assert result.followup_messages_count == 1
-        assert "Last sent follow-up:" in result.telegram_text
+        assert "Последнее отправленное сообщение:" in result.telegram_text
         assert "sent follow-up chinese text" in result.telegram_text
 
     asyncio.run(run())
@@ -870,7 +870,7 @@ def test_negotiation_summary_uses_canonical_actionable_and_deferred_fields(monke
         assert result.missing_fields.fields == ["direct_kazakhstan_shipping"]
         assert result.deferred_fields.fields == ["box_dimensions"]
         assert "Box_dimensions" not in result.telegram_text.split("Deferred:", maxsplit=1)[0]
-        assert "Deferred:" in result.telegram_text
+        assert "Отложено" in result.telegram_text
 
     asyncio.run(run())
 
@@ -922,8 +922,8 @@ def test_negotiation_summary_preserves_canonical_task_not_found(monkeypatch) -> 
         result = await NegotiationSummaryService().build_summary(task_id=45, telegram_user_id=42)
 
         assert result.status == "task_not_found"
-        assert "Task not found." in result.telegram_text
-        assert "No browser was opened. No message was sent." in result.telegram_text
+        assert "не найдена" in result.telegram_text
+        assert "Браузер не открывался, ничего не отправлено." in result.telegram_text
 
     asyncio.run(run())
 

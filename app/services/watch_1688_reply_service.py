@@ -41,6 +41,7 @@ from app.services.negotiation_summary_service import (
     STATUS_READY_FOR_USER_DECISION,
     STATUS_WAITING_SUPPLIER,
     NegotiationSummaryResult,
+    missing_field_label_ru,
     negotiation_summary_service,
 )
 from app.services.security.sanitizer import sanitize_error
@@ -746,17 +747,14 @@ def format_watch_1688_auto_sent_notification(
     message: str,
     reason: str | None = None,
 ) -> str:
-    reason_text = _auto_sent_reason_text(reason)
+    del reason
     return (
-        f"Task ID: {outcome.task_id}\n"
-        "Status: auto_sent\n"
-        f"Supplier: {_supplier_name_for_outcome(outcome)}\n"
-        f"Offer ID: {_offer_id_for_outcome(outcome)}\n\n"
-        f"Supplier reply: {_clean_text(outcome.original_text)}\n\n"
-        f"Auto-sent message: {_clean_text(message)}\n\n"
-        "Reason:\n"
-        f"{reason_text}\n\n"
-        "Message was sent automatically because auto mode is enabled."
+        f"Заявка #{outcome.task_id}: я сам отправил ответ поставщику (включён авторежим).\n"
+        f"Поставщик: {_supplier_name_for_outcome(outcome)}\n"
+        f"Товар 1688: {_offer_id_for_outcome(outcome)}\n\n"
+        f"Ответ поставщика: {_clean_text(outcome.original_text)}\n\n"
+        f"Отправленный текст:\n{_clean_text(message)}\n\n"
+        "Это безопасный уточняющий вопрос: покупки, оплаты и подтверждения заказов не выполняются."
     )
 
 
@@ -797,15 +795,13 @@ def format_watch_1688_auto_paused_notification(
     pause_reason: str,
     negotiation_status: str | None = None,
 ) -> str:
-    status_line = _clean_text(negotiation_status) or "unknown"
+    del negotiation_status
     return (
-        f"Task ID: {outcome.task_id}\n"
-        "Status: auto_paused\n"
-        f"Supplier: {_supplier_name_for_outcome(outcome)}\n"
-        f"Offer ID: {_offer_id_for_outcome(outcome)}\n\n"
-        f"Pause reason: {_one_line(pause_reason)}\n"
-        f"Last negotiation status: {status_line}\n\n"
-        "No message was sent. Run a fresh /check_1688_reply before approving a current draft."
+        f"Заявка #{outcome.task_id}: автоотправка поставлена на паузу — нужно ваше решение.\n"
+        f"Поставщик: {_supplier_name_for_outcome(outcome)}\n"
+        f"Товар 1688: {_offer_id_for_outcome(outcome)}\n\n"
+        f"Причина: {_one_line(pause_reason)}\n\n"
+        "Ничего не отправлено. Выполните /check_1688_reply, чтобы получить свежий разбор и черновик."
     )
 
 
@@ -815,14 +811,12 @@ def format_watch_1688_ready_for_user_decision_notification(
     summary: Any,
 ) -> str:
     return (
-        f"Task ID: {outcome.task_id}\n"
-        f"Status: {STATUS_READY_FOR_USER_DECISION}\n"
-        f"Supplier: {_supplier_name_for_outcome(outcome)}\n"
-        f"Offer ID: {_offer_id_for_outcome(outcome)}\n\n"
-        "Negotiation summary:\n"
+        f"Заявка #{outcome.task_id}: поставщик ответил — переговоры дошли до решения.\n"
+        f"Поставщик: {_supplier_name_for_outcome(outcome)}\n"
+        f"Товар 1688: {_offer_id_for_outcome(outcome)}\n\n"
         f"{_summary_detail_text(summary, fallback=outcome.summary_ru)}\n\n"
-        f"Recommendation: {_summary_recommendation_text(summary)}\n\n"
-        "Auto mode paused. No message was sent."
+        f"Рекомендация: {_summary_recommendation_text(summary)}\n\n"
+        "Автоотправка на паузе. Ничего не отправлено — решение за вами."
     )
 
 
@@ -832,16 +826,13 @@ def format_watch_1688_blocked_by_supplier_notification(
     summary: Any,
 ) -> str:
     return (
-        f"Task ID: {outcome.task_id}\n"
-        f"Status: {STATUS_BLOCKED_BY_SUPPLIER}\n"
-        f"Supplier: {_supplier_name_for_outcome(outcome)}\n"
-        f"Offer ID: {_offer_id_for_outcome(outcome)}\n\n"
-        f"Reason: {_blocked_supplier_reason(summary)}\n\n"
-        "Negotiation summary:\n"
+        f"Заявка #{outcome.task_id}: поставщик отказал — этот вариант поставки не подошёл.\n"
+        f"Поставщик: {_supplier_name_for_outcome(outcome)}\n"
+        f"Товар 1688: {_offer_id_for_outcome(outcome)}\n\n"
+        f"Причина: {_blocked_supplier_reason(summary)}\n\n"
         f"{_summary_detail_text(summary, fallback=outcome.summary_ru)}\n\n"
-        "Recommendation:\n"
-        "Find another supplier or review manually.\n\n"
-        "Auto mode paused. No message was sent."
+        "Автоотправка на паузе, ничего не отправлено. "
+        "Можно поискать другого поставщика или продолжить вручную."
     )
 
 
@@ -854,19 +845,17 @@ def format_watch_1688_needs_manual_review_notification(
     if not suggested_reply:
         suggested_reply = _summary_pending_reply_text(summary)
     approval = (
-        f"No message was sent. Use /send_1688_reply {outcome.task_id} to approve manually."
+        "Ничего не отправлено. Проверьте черновик и отправьте его кнопкой "
+        f"«Отправить» или командой /send_1688_reply {outcome.task_id}."
         if suggested_reply
-        else "No message was sent. No integrity-valid draft is available to approve."
+        else "Ничего не отправлено: надёжного черновика пока нет."
     )
     return (
-        f"Task ID: {outcome.task_id}\n"
-        f"Status: {STATUS_NEEDS_MANUAL_REVIEW}\n"
-        f"Supplier: {_supplier_name_for_outcome(outcome)}\n"
-        f"Offer ID: {_offer_id_for_outcome(outcome)}\n\n"
-        f"Supplier reply: {_clean_text(outcome.original_text)}\n\n"
-        f"Suggested reply: {suggested_reply or 'not available'}\n\n"
-        "Reason:\n"
-        "Negotiation requires manual review.\n\n"
+        f"Заявка #{outcome.task_id}: переговоры требуют вашего участия.\n"
+        f"Поставщик: {_supplier_name_for_outcome(outcome)}\n"
+        f"Товар 1688: {_offer_id_for_outcome(outcome)}\n\n"
+        f"Ответ поставщика: {_clean_text(outcome.original_text)}\n\n"
+        f"Черновик ответа:\n{suggested_reply or 'пока нет'}\n\n"
         f"{approval}"
     )
 
@@ -877,104 +866,90 @@ def format_watch_1688_waiting_supplier_notification(
     summary: Any,
 ) -> str:
     return (
-        f"Task ID: {outcome.task_id}\n"
-        f"Status: {STATUS_WAITING_SUPPLIER}\n"
-        f"Supplier: {_supplier_name_for_outcome(outcome)}\n"
-        f"Offer ID: {_offer_id_for_outcome(outcome)}\n\n"
-        f"Negotiation summary: {_summary_detail_text(summary, fallback=outcome.summary_ru)}\n\n"
-        "No message was sent to the supplier."
+        f"Заявка #{outcome.task_id}: жду ответа поставщика.\n"
+        f"Поставщик: {_supplier_name_for_outcome(outcome)}\n"
+        f"Товар 1688: {_offer_id_for_outcome(outcome)}\n\n"
+        f"{_summary_detail_text(summary, fallback=outcome.summary_ru)}\n\n"
+        "Поставщику ничего не отправлял."
     )
 
 
 def format_watch_1688_error_notification(outcome: Check1688ReplyOutcome) -> str:
-    supplier_line = f"Supplier: {outcome.supplier_name}\n" if outcome.supplier_name else ""
-    offer_line = f"Offer ID: {outcome.offer_id}\n" if outcome.offer_id else ""
+    supplier_line = f"Поставщик: {outcome.supplier_name}\n" if outcome.supplier_name else ""
+    offer_line = f"Товар 1688: {outcome.offer_id}\n" if outcome.offer_id else ""
     return (
-        f"Task ID: {outcome.task_id}\n"
-        f"Status: {outcome.final_result}\n"
+        f"Заявка #{outcome.task_id}: не смог проверить чат поставщика в этот раз.\n"
         f"{supplier_line}"
         f"{offer_line}\n"
-        "Watch mode could not check this supplier chat right now.\n"
-        f"Reason: {outcome.error or outcome.final_result}\n\n"
-        "No message was sent to the supplier."
+        "Ничего не отправлено — попробую снова при следующей проверке.\n"
+        f"Техническая причина: {outcome.error or outcome.final_result}"
     )
 
 
 def format_watch_1688_empty_notification(*, task_id: int, notify_empty: int) -> str:
     return (
-        f"Task ID: {task_id}\n"
-        "Status: still_waiting\n"
-        f"Checked {notify_empty} times. No new supplier reply yet.\n\n"
-        "No message was sent to the supplier."
+        f"Заявка #{task_id}: поставщик ещё не ответил (проверил {notify_empty} раз).\n\n"
+        "Ничего не отправлено."
     )
 
 
 def format_watch_1688_command_result(result: Watch1688CommandResult) -> str:
     if result.status == "watch_enabled":
-        notify_empty = _notify_empty_for_watch(result.watch)
         return (
-            f"Task ID: {result.task_id}\n"
-            "Status: watch_enabled\n"
-            f"notify_empty={notify_empty if notify_empty is not None else 'off'}\n\n"
-            "Watch mode is read-only unless /auto_1688_on is enabled for this task."
+            f"Заявка #{result.task_id}: слежение включено.\n"
+            "Буду проверять ответ поставщика и напишу, когда будет что показать. "
+            "Отправки без вашего подтверждения не будет."
         )
 
     if result.status == "already_watched":
-        notify_empty = _notify_empty_for_watch(result.watch)
-        return (
-            f"Task ID: {result.task_id}\n"
-            "Status: already_watched\n"
-            f"notify_empty={notify_empty if notify_empty is not None else 'off'}\n\n"
-            "Watch was already enabled for this task."
-        )
+        return f"Заявка #{result.task_id}: слежение уже включено."
 
     if result.status == WATCH_1688_LIMIT_REACHED:
         decision = result.limit_decision
         active_count = int(getattr(decision, "active_count", 0) or 0)
         max_allowed = int(getattr(decision, "max_allowed", 0) or 0)
         return (
-            f"Task ID: {result.task_id}\n"
-            "Status: watch_limit_reached\n"
-            f"Active watches: {active_count}/{max_allowed}\n\n"
-            "No watch was enabled."
+            f"Достигнут лимит слежения: активно {active_count} из {max_allowed}.\n"
+            "Остановите одну из заявок (/stop <номер>) и попробуйте снова. Слежение не включено."
         )
 
     if result.status == "watch_disabled":
-        return f"Task ID: {result.task_id}\nStatus: watch_disabled"
+        return f"Заявка #{result.task_id}: слежение выключено."
 
     if result.status == "not_watched":
-        return f"Task ID: {result.task_id}\nStatus: not_watched"
+        return f"Заявка #{result.task_id}: эта заявка не под слежкой."
 
-    return f"Task ID: {result.task_id}\nStatus: task_not_found"
+    return f"Заявка #{result.task_id} не найдена."
 
 
 def format_watch_1688_status(watches: list[Any]) -> str:
     if not watches:
-        return "No 1688 reply watches enabled."
+        return "Сейчас я не слежу ни за одной заявкой."
 
-    lines = ["Watched 1688 tasks:"]
+    lines = ["Заявки под слежением:"]
     for watch in watches:
         task = getattr(watch, "task", None)
         task_id = int(getattr(watch, "task_id", 0) or 0)
-        supplier = _supplier_name_for_task(task) or "unknown"
-        offer_id = _offer_id_for_task(task) or "unknown"
+        supplier = _supplier_name_for_task(task) or "неизвестно"
+        offer_id = _offer_id_for_task(task) or "неизвестно"
         last_checked = getattr(watch, "last_checked_at", None)
         last_error = getattr(watch, "last_error_key", None)
-        notify_empty = _notify_empty_for_watch(watch)
         empty_count = _empty_count_for_watch(watch)
+        last_checked_text = (
+            last_checked.strftime("%Y-%m-%d %H:%M") if last_checked else "ещё не проверял"
+        )
         lines.extend(
             [
                 "",
-                f"Task ID: {task_id}",
-                f"Supplier: {supplier}",
-                f"Offer ID: {offer_id}",
-                f"notify_empty={notify_empty if notify_empty is not None else 'off'}",
-                f"consecutive_empty_checks={empty_count}",
-                f"Last checked: {last_checked.isoformat() if last_checked else 'never'}",
+                f"Заявка #{task_id}",
+                f"Поставщик: {supplier}",
+                f"Товар 1688: {offer_id}",
+                f"Пустых проверок подряд: {empty_count}",
+                f"Последняя проверка: {last_checked_text}",
             ]
         )
         if last_error:
-            lines.append(f"Last watch status: {last_error}")
+            lines.append(f"Требует внимания (техническая причина): {last_error}")
     return "\n".join(lines)
 
 
@@ -1084,27 +1059,28 @@ def _summary_detail_text(summary: Any, *, fallback: str | None = None) -> str:
     missing = _summary_missing_fields(summary)
     lines: list[str] = []
     if known is not None:
-        _append_fact_line(lines, "Requested quantity", getattr(known, "requested_quantity", None))
-        _append_fact_line(lines, "Exact unit price", getattr(known, "exact_unit_price", None))
-        _append_fact_line(lines, "Total price", getattr(known, "total_price", None))
-        _append_fact_line(lines, "MOQ", getattr(known, "moq", None))
+        _append_fact_line(lines, "Запрошенное количество", getattr(known, "requested_quantity", None))
+        _append_fact_line(lines, "Точная цена за единицу", getattr(known, "exact_unit_price", None))
+        _append_fact_line(lines, "Общая стоимость", getattr(known, "total_price", None))
+        _append_fact_line(lines, "Минимальный заказ", getattr(known, "moq", None))
         _append_shipping_lines(lines, known)
-        _append_fact_line(lines, "Shipping method", getattr(known, "shipping_method", None))
-        _append_fact_line(lines, "Dispatch time", getattr(known, "shipping_time_dispatch_time", None))
-        _append_fact_line(lines, "Package weight", getattr(known, "package_weight", None))
-        _append_fact_line(lines, "Package dimensions", getattr(known, "package_dimensions", None))
-        _append_fact_line(lines, "Packaging details", getattr(known, "packaging_details", None))
-        _append_fact_line(lines, "Product availability", getattr(known, "product_availability_stock", None))
+        _append_fact_line(lines, "Способ доставки", getattr(known, "shipping_method", None))
+        _append_fact_line(lines, "Срок отправки", getattr(known, "shipping_time_dispatch_time", None))
+        _append_fact_line(lines, "Вес посылки", getattr(known, "package_weight", None))
+        _append_fact_line(lines, "Габариты посылки", getattr(known, "package_dimensions", None))
+        _append_fact_line(lines, "Упаковка", getattr(known, "packaging_details", None))
+        _append_fact_line(lines, "Наличие товара", getattr(known, "product_availability_stock", None))
         risk_notes = _string_list(getattr(known, "risk_notes", None))
         if risk_notes:
-            lines.append(f"* Risks: {'; '.join(risk_notes[:4])}")
+            lines.append(f"* Риски: {'; '.join(risk_notes[:4])}")
     if missing:
-        lines.append(f"* Missing: {', '.join(missing[:6])}")
+        missing_labels = ", ".join(missing_field_label_ru(field) for field in missing[:6])
+        lines.append(f"* Не хватает данных: {missing_labels}")
     if not lines:
         fallback_text = _clean_text(fallback)
         if fallback_text:
             lines.append(f"* {fallback_text}")
-    return "\n".join(lines) if lines else "* No structured facts saved yet."
+    return "\n".join(lines) if lines else "* Пока нет сохранённых данных."
 
 
 def _append_fact_line(lines: list[str], label: str, value: Any) -> None:
@@ -1117,22 +1093,22 @@ def _append_shipping_lines(lines: list[str], known: Any) -> None:
     direct_refused = bool(getattr(known, "direct_international_shipping_refused", False))
     direct_available = getattr(known, "direct_international_shipping_available", None)
     if direct_refused:
-        lines.append("* Direct international shipping: refused")
+        lines.append("* Прямая международная доставка: поставщик отказал")
     elif direct_available is True:
-        lines.append("* Direct international shipping: available")
+        lines.append("* Прямая международная доставка: доступна")
     elif direct_available is False:
-        lines.append("* Direct international shipping: not available")
+        lines.append("* Прямая международная доставка: недоступна")
 
     forwarder_available = getattr(known, "china_warehouse_forwarder_available", None)
     if forwarder_available is True:
-        lines.append("* China warehouse/freight forwarder: available")
+        lines.append("* Отправка через склад/карго в Китае: доступна")
     elif forwarder_available is False:
-        lines.append("* China warehouse/freight forwarder: refused")
+        lines.append("* Отправка через склад/карго в Китае: поставщик отказал")
 
-    _append_fact_line(lines, "China domestic shipping cost", getattr(known, "china_domestic_shipping_cost", None))
+    _append_fact_line(lines, "Доставка по Китаю", getattr(known, "china_domestic_shipping_cost", None))
     _append_fact_line(
         lines,
-        "Kazakhstan international shipping cost",
+        "Доставка до Казахстана",
         getattr(known, "kazakhstan_international_shipping_cost", None),
     )
 
@@ -1155,7 +1131,10 @@ def _authoritative_watch_draft_text(value: object) -> str:
 
 
 def _summary_recommendation_text(summary: Any) -> str:
-    return _short_text(getattr(summary, "recommended_next_step", None), limit=700) or "Review manually before sending anything."
+    return (
+        _short_text(getattr(summary, "recommended_next_step", None), limit=700)
+        or "Проверьте вручную, прежде что-либо отправлять."
+    )
 
 
 def _blocked_supplier_reason(summary: Any) -> str:
@@ -1164,13 +1143,13 @@ def _blocked_supplier_reason(summary: Any) -> str:
         direct_refused = bool(getattr(known, "direct_international_shipping_refused", False))
         forwarder_available = getattr(known, "china_warehouse_forwarder_available", None)
         if direct_refused and forwarder_available is False:
-            return "Supplier refused direct international shipping and China warehouse/freight-forwarder shipping."
+            return "Поставщик отказал и в прямую международную доставку, и в отправку через склад/карго в Китае."
         if direct_refused and forwarder_available is not True:
-            return "Supplier refused direct international shipping and no usable alternate shipping path is confirmed."
+            return "Поставщик отказал в прямой международной доставке, и другой рабочий путь доставки пока не подтверждён."
         risk_notes = _string_list(getattr(known, "risk_notes", None))
         if risk_notes:
-            return _short_text(risk_notes[0], limit=300) or "Supplier may not be suitable for this task."
-    return _summary_recommendation_text(summary) or "Supplier may not be suitable for this task."
+            return _short_text(risk_notes[0], limit=300) or "Поставщик может не подойти для этой заявки."
+    return _summary_recommendation_text(summary) or "Поставщик может не подойти для этой заявки."
 
 
 def _string_list(value: Any) -> list[str]:
@@ -1212,7 +1191,7 @@ def _clean_text(value: Any) -> str:
 
 
 def _one_line(value: Any) -> str:
-    return " ".join(_clean_text(value).split()) or "safety gate blocked auto-send"
+    return " ".join(_clean_text(value).split()) or "автоотправка остановлена защитной проверкой"
 
 
 def _error_key_for_outcome(outcome: Check1688ReplyOutcome) -> str:

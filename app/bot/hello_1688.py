@@ -10,10 +10,10 @@ from app.db.repositories import get_latest_supplier_chat
 router = Router()
 
 _STATUS_LABELS: dict[str, str] = {
-    "IN_PROGRESS": "В обработке (IN_PROGRESS). Поставщик ещё не ответил.",
-    "SENT": "Сообщение отправлено (SENT). Ожидаем ответ поставщика.",
-    "FAILED": "Ошибка (FAILED).",
-    "AUTH_REQUIRED": "Требуется ручная авторизация (AUTH_REQUIRED).",
+    "IN_PROGRESS": "В обработке. Поставщик ещё не ответил.",
+    "SENT": "Сообщение отправлено. Ожидаем ответ поставщика.",
+    "FAILED": "Ошибка.",
+    "AUTH_REQUIRED": "Требуется ручная авторизация.",
 }
 
 

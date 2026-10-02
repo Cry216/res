@@ -115,8 +115,8 @@ NEGOTIATION_AUTONOMY_MODES = {"manual", "assisted", "autopilot"}
 URL_1688_RE = re.compile(r"(?:https?://)?[^\s<>]*1688\.com[^\s<>]*", flags=re.IGNORECASE)
 NEGOTIATION_LIST_STATUS_FILTERS = {"sent", "needs_review", "failed"}
 BROWSER_PROFILE_BUSY_MESSAGE = (
-    "Your 1688 browser profile is already open. Close the existing Chrome window for this bot profile, "
-    "then try again. No message was sent."
+    "Профиль 1688 уже открыт в другом окне. Закройте окно Chrome профиля бота "
+    "и попробуйте ещё раз. Ничего не отправлено."
 )
 CHROME_HEAVY_JOB_BUSY_MESSAGE = "Сейчас уже выполняется другая проверка 1688. Попробуйте чуть позже."
 CHROME_HEAVY_JOB_SEND_BUSY_MESSAGE = "Сейчас уже выполняется другая операция 1688. Попробуйте чуть позже."
@@ -146,9 +146,9 @@ LOCAL_1688_STATUS_AUTH_LINK_WARNING = (
     "Локальная ссылка работает только на компьютере с запущенным auth-server."
 )
 FIRST_CONTACT_AUTH_REQUIRED_MESSAGE = (
-    "❌ 1688 requires authorization.\n"
-    "Chrome was opened.\n"
-    "Please login manually, close Chrome, then repeat /negotiate_1688."
+    "❌ 1688 ждёт входа в аккаунт.\n"
+    "Окно Chrome уже открыто.\n"
+    "Войдите в 1688 вручную, закройте Chrome и повторите /negotiate_1688."
 )
 CONNECT_1688_MESSAGE = (
     "Ваш личный профиль 1688 подготовлен.\n"
@@ -267,8 +267,8 @@ async def negotiation_reply_handler(message: Message) -> None:
     parsed = _parse_reply_payload(payload)
     if parsed is None:
         await message.answer(
-            "Format: /negotiation_reply <task_id> [legacy text] [--send]\n"
-            "Example: /negotiation_reply 45"
+            "Формат: /negotiation_reply <номер заявки>\n"
+            "Пример: /negotiation_reply 45"
         )
         return
 
@@ -293,8 +293,8 @@ async def check_1688_reply_handler(message: Message) -> None:
     parsed = _parse_check_1688_reply_payload(_command_payload(message.text))
     if parsed is None:
         await message.answer(
-            "Format: /check_1688_reply <task_id> [force|--force]\n"
-            "Example: /check_1688_reply 57"
+            "Формат: /check_1688_reply <номер заявки> [force]\n"
+            "Пример: /check_1688_reply 57"
         )
         return
 
@@ -348,8 +348,8 @@ async def pending_1688_reply_handler(message: Message) -> None:
     task_id = _parse_task_id(_command_payload(message.text))
     if task_id is None:
         await message.answer(
-            "Format: /pending_1688_reply <task_id>\n"
-            "Example: /pending_1688_reply 57"
+            "Формат: /pending_1688_reply <номер заявки>\n"
+            "Пример: /pending_1688_reply 57"
         )
         return
 
@@ -370,8 +370,8 @@ async def owner_data_1688_handler(message: Message) -> None:
     parsed = _parse_owner_data_payload(_command_payload(message.text))
     if parsed is None:
         await message.answer(
-            "Format: /data <task_id> <данные>\n"
-            "Example: /data 4 количество=100, срок=2 недели"
+            "Формат: /data <номер заявки> <данные>\n"
+            "Пример: /data 4 количество=100, срок=2 недели"
         )
         return
 
@@ -414,8 +414,8 @@ async def owner_data_1688_handler(message: Message) -> None:
     if not entries:
         await message.answer(
             f"Сохранил текст, но не распознал данные по заявке #{task_id}.\n"
-            "Format: /data <task_id> <ключ>=<значение>\n"
-            "Example: /data 4 количество=100, срок=2 недели"
+            "Формат: /data <номер заявки> <ключ>=<значение>\n"
+            "Пример: /data 4 количество=100, срок=2 недели"
         )
         return
     recognized = "; ".join(
@@ -434,8 +434,8 @@ async def preflight_1688_reply_handler(message: Message) -> None:
     task_id = _parse_task_id(_command_payload(message.text))
     if task_id is None:
         await message.answer(
-            "Format: /preflight_1688_reply <task_id>\n"
-            "Example: /preflight_1688_reply 57"
+            "Формат: /preflight_1688_reply <номер заявки>\n"
+            "Пример: /preflight_1688_reply 57"
         )
         return
 
@@ -571,8 +571,8 @@ async def send_1688_reply_handler(message: Message) -> None:
     task_id = _parse_task_id(_command_payload(message.text))
     if task_id is None:
         await message.answer(
-            "Format: /send_1688_reply <task_id>\n"
-            "Example: /send_1688_reply 57"
+            "Формат: /send_1688_reply <номер заявки>\n"
+            "Пример: /send_1688_reply 57"
         )
         return
 
@@ -593,10 +593,8 @@ async def send_1688_reply_handler(message: Message) -> None:
             metadata={"task_id": task_id, "final_result": "browser_task_already_running"},
         )
         await message.answer(
-            f"Task ID: {task_id}\n"
-            "Status: browser_task_already_running\n\n"
-            "A 1688 browser task is already running. Please wait for it to finish and try again.\n"
-            "No message was sent.",
+            "Сейчас уже выполняется другая операция с браузером 1688. "
+            "Подождите пару минут и попробуйте ещё раз. Ничего не отправлено.",
             disable_web_page_preview=True,
         )
         return
@@ -1009,7 +1007,7 @@ async def send_1688_initial_handler(message: Message) -> None:
     task_id = _parse_task_id(_command_payload(message.text))
     if task_id is None:
         await message.answer(
-            "Формат: /send_1688_initial <task_id>\n"
+            "Формат: /send_1688_initial <номер заявки>\n"
             "Пример: /send_1688_initial 1"
         )
         return
@@ -1070,12 +1068,12 @@ async def send_1688_initial_handler(message: Message) -> None:
 async def diagnose_1688_chat_handler(message: Message) -> None:
     task_id = _parse_task_id(_command_payload(message.text))
     if task_id is None:
-        await message.answer("Format: /diagnose_1688_chat <task_id>")
+        await message.answer("Формат: /diagnose_1688_chat <номер заявки>")
         return
 
     telegram_id = _telegram_id(message)
     if not local_owner_log_service.is_admin(telegram_id):
-        await message.answer("Access denied: admin only.")
+        await message.answer("Эта команда доступна только администратору.")
         return
 
     chrome_lease = await chrome_heavy_job_guard.try_acquire(
@@ -1187,8 +1185,8 @@ async def auto_1688_on_handler(message: Message) -> None:
     task_id = _parse_task_id(_command_payload(message.text))
     if task_id is None:
         await message.answer(
-            "Format: /auto_1688_on <task_id>\n"
-            "Example: /auto_1688_on 57"
+            "Формат: /auto_1688_on <номер заявки>\n"
+            "Пример: /auto_1688_on 57"
         )
         return
 
@@ -1198,7 +1196,7 @@ async def auto_1688_on_handler(message: Message) -> None:
         enabled=False,
     )
     if task is None:
-        await message.answer(f"Task ID: {task_id}\nStatus: task_not_found")
+        await message.answer(f"Заявка #{task_id} не найдена.")
         return
     await message.answer(
         "Автоотправка пока недоступна. Предпочтение можно сохранить через /negotiation_mode; подтверждение сообщений остаётся обязательным."
@@ -1210,8 +1208,8 @@ async def auto_1688_off_handler(message: Message) -> None:
     task_id = _parse_task_id(_command_payload(message.text))
     if task_id is None:
         await message.answer(
-            "Format: /auto_1688_off <task_id>\n"
-            "Example: /auto_1688_off 57"
+            "Формат: /auto_1688_off <номер заявки>\n"
+            "Пример: /auto_1688_off 57"
         )
         return
 
@@ -1240,8 +1238,8 @@ async def watch_1688_handler(message: Message) -> None:
     task_id = _parse_watch_1688_payload(_command_payload(message.text))
     if task_id is None:
         await message.answer(
-            "Format: /watch_1688 <task_id>\n"
-            "Example: /watch_1688 57"
+            "Формат: /watch_1688 <номер заявки>\n"
+            "Пример: /watch_1688 57"
         )
         return
 
@@ -1263,8 +1261,8 @@ async def unwatch_1688_handler(message: Message) -> None:
     task_id = _parse_task_id(_command_payload(message.text))
     if task_id is None:
         await message.answer(
-            "Format: /unwatch_1688 <task_id>\n"
-            "Example: /unwatch_1688 57"
+            "Формат: /unwatch_1688 <номер заявки>\n"
+            "Пример: /unwatch_1688 57"
         )
         return
 
@@ -1289,8 +1287,8 @@ async def repair_1688_chat_url_handler(message: Message) -> None:
     task_id = _parse_task_id(_command_payload(message.text))
     if task_id is None:
         await message.answer(
-            "Format: /repair_1688_chat_url <task_id>\n"
-            "Example: /repair_1688_chat_url 55"
+            "Формат: /repair_1688_chat_url <номер заявки>\n"
+            "Пример: /repair_1688_chat_url 55"
         )
         return
 
@@ -1329,15 +1327,15 @@ async def negotiation_summary_handler(message: Message) -> None:
     if parsed[1] == "missing":
         _log_negotiation_summary_empty(task_id="missing")
         await message.answer(
-            "Format: /negotiation_summary <task_id>\n"
-            "Example: /negotiation_summary 45"
+            "Формат: /negotiation_summary <номер заявки>\n"
+            "Пример: /negotiation_summary 45"
         )
         return
     if parsed[1] == "invalid" or parsed[0] is None:
         _log_negotiation_summary_empty(task_id="invalid")
         await message.answer(
-            "Task ID must be a positive number.\n"
-            "Format: /negotiation_summary <task_id>"
+            "Номер заявки — положительное число.\n"
+            "Формат: /negotiation_summary <номер заявки>"
         )
         return
 
@@ -1353,14 +1351,14 @@ async def summary_1688_handler(message: Message) -> None:
     parsed = _parse_summary_task_id(_command_payload(message.text))
     if parsed[1] == "missing":
         await message.answer(
-            "Format: /summary_1688 <task_id>\n"
-            "Example: /summary_1688 72"
+            "Формат: /summary_1688 <номер заявки>\n"
+            "Пример: /summary_1688 72"
         )
         return
     if parsed[1] == "invalid" or parsed[0] is None:
         await message.answer(
-            "Task ID must be a positive number.\n"
-            "Format: /summary_1688 <task_id>"
+            "Номер заявки — положительное число.\n"
+            "Формат: /summary_1688 <номер заявки>"
         )
         return
 
@@ -1405,8 +1403,8 @@ async def negotiate_1688_handler(message: Message) -> None:
             safe_guard_result="invalid_input",
         )
         await message.answer(
-            "Format: /negotiate_1688 <1688_url> <conditions>\n"
-            "Example: /negotiate_1688 https://detail.1688.com/offer/123.html consoles, 100pcs, free shipping"
+            "Формат: /negotiate_1688 <ссылка 1688> <что узнать>\n"
+            "Пример: /negotiate_1688 https://detail.1688.com/offer/123.html цена за 20 шт, доставка в Казахстан"
         )
         return
 
@@ -1445,8 +1443,8 @@ async def negotiate_1688_handler(message: Message) -> None:
             safe_guard_result="negotiation_already_running",
         )
         await message.answer(
-            "Result: negotiation_already_running\n"
-            "A 1688 browser negotiation is already running. Please wait for it to finish and try again.",
+            "Сейчас уже выполняется другая заявка на 1688. "
+            "Дождитесь завершения и повторите попытку.",
             disable_web_page_preview=True,
         )
         return
@@ -1500,14 +1498,14 @@ async def negotiate_1688_handler(message: Message) -> None:
 async def negotiation_status_handler(message: Message) -> None:
     task_id = _parse_task_id(_command_payload(message.text))
     if task_id is None:
-        await message.answer("Format: /negotiation_status <task_id>")
+        await message.answer("Формат: /negotiation_status <номер заявки>")
         return
 
     task = await get_negotiation_task(task_id=task_id)
     found = task is not None
     logger.info("[NEGOTIATION_STATUS] task_id=%s found=%s", task_id, str(found).lower())
     if task is None:
-        await message.answer(f"Task ID: {task_id}\nStatus: not_found")
+        await message.answer(f"Заявка #{task_id} не найдена.")
         return
 
     await message.answer(format_negotiation_status(task), disable_web_page_preview=True)
@@ -1519,7 +1517,10 @@ async def negotiation_list_handler(message: Message) -> None:
     status_filter = _parse_list_status_filter(_command_payload(message.text))
     if status_filter == "invalid":
         _log_negotiation_list(telegram_id=telegram_id, count=0, status_filter="invalid")
-        await message.answer("Format: /negotiation_list [sent|needs_review|failed]")
+        await message.answer(
+            "Формат: /negotiation_list [sent|needs_review|failed]\n"
+            "Пример: /negotiation_list sent"
+        )
         return
 
     tasks = await list_negotiation_tasks_for_user(
@@ -1688,52 +1689,60 @@ def _format_negotiation_reply_result(outcome) -> str:
     """Format the legacy-command retirement redirect without draft content."""
     task_id = int(getattr(outcome, "task_id", 0) or 0)
     send_note = (
-        "\n\nThe legacy --send flag is inactive. "
-        "Use /send_1688_reply only after reviewing the current pending draft."
+        "\n\nФлаг --send больше не работает: отправка — только после проверки "
+        "черновика командой /send_1688_reply."
         if bool(getattr(outcome, "send_requested", False))
         else ""
     )
     return (
-        f"Task ID: {task_id}\n"
-        "Status: legacy_command_retired\n\n"
-        "This legacy command no longer creates negotiation drafts or sends supplier messages.\n"
-        "Run the canonical workflow:\n"
-        f"/check_1688_reply {task_id}\n"
-        f"/pending_1688_reply {task_id}\n"
-        f"/send_1688_reply {task_id}"
+        f"Заявка #{task_id}: эта команда устарела — черновики больше не создаёт "
+        "и сообщения не отправляет.\n\n"
+        "Актуальный порядок:\n"
+        f"/check_1688_reply {task_id} — проверить ответ поставщика\n"
+        f"/pending_1688_reply {task_id} — посмотреть черновик\n"
+        f"/send_1688_reply {task_id} — отправить черновик"
         f"{send_note}"
     )
 
 
 def format_check_1688_reply_result(outcome: Check1688ReplyOutcome) -> str:
     if outcome.final_result == "task_not_found":
-        return f"Task ID: {outcome.task_id}\nResult: task_not_found"
+        return f"Заявка #{outcome.task_id} не найдена."
 
     if outcome.final_result == "browser_profile_busy":
         return BROWSER_PROFILE_BUSY_MESSAGE
 
     if outcome.final_result in {"supplier_chat_url_missing", "supplier_chat_url_invalid"}:
-        return "This task has no valid saved supplier chat URL. Run /repair_1688_chat_url <task_id> first. No message was sent."
+        return (
+            "У заявки нет рабочей ссылки на чат с поставщиком. "
+            "Сначала выполните /repair_1688_chat_url <номер заявки>. Ничего не отправлено."
+        )
 
     if outcome.final_result in {"chat_not_loaded", "chat_not_ready"}:
         return (
-            f"Task ID: {outcome.task_id}\n"
-            "Status: chat_not_loaded\n\n"
-            "Chat opened, but the conversation did not fully load yet. "
-            "No message was sent. Please retry in a minute."
+            f"Заявка #{outcome.task_id}: чат открылся, но переписка ещё не догрузилась.\n"
+            "Ничего не отправлено — попробуйте ещё раз через минуту."
         )
 
-    if outcome.final_result in {
-        "chat_open_failed",
-        "login_required",
-        "manual_action_required",
-        "extraction_failed",
-    }:
+    if outcome.final_result == "chat_open_failed":
         return (
-            f"Task ID: {outcome.task_id}\n"
-            f"Result: {outcome.final_result}\n"
-            f"Reason: {outcome.error or outcome.final_result}\n"
-            "No message was sent."
+            f"Заявка #{outcome.task_id}: не смог открыть чат с поставщиком.\n"
+            "Проверьте ссылку на товар или попробуйте ещё раз позже. Ничего не отправлено."
+        )
+    if outcome.final_result == "login_required":
+        return (
+            f"Заявка #{outcome.task_id}: 1688 ждёт входа в аккаунт.\n"
+            "Войдите в 1688 в открытом окне Chrome и повторите проверку. Ничего не отправлено."
+        )
+    if outcome.final_result == "manual_action_required":
+        return (
+            f"Заявка #{outcome.task_id}: 1688 требует ручного действия (проверка или капча).\n"
+            "Пройдите проверку в открытом браузере и повторите. Ничего не отправлено."
+        )
+    if outcome.final_result == "extraction_failed":
+        return (
+            f"Заявка #{outcome.task_id}: не смог прочитать переписку с поставщиком.\n"
+            "Попробуйте ещё раз позже. Ничего не отправлено."
         )
 
     if outcome.final_result == "no_new_reply":
@@ -1744,55 +1753,52 @@ def format_check_1688_reply_result(outcome: Check1688ReplyOutcome) -> str:
                 + format_1688_deal_brief(outcome, include_event_header=False)
             )
         return (
-            f"Task ID: {outcome.task_id}\n"
-            "Status: canonical_state_unavailable\n\n"
-            "Canonical negotiation state is unavailable, so no legacy commercial reconstruction "
-            "or supplier draft is shown.\n"
-            f"Run /check_1688_reply {outcome.task_id} to refresh canonical state.\n\n"
-            "No message was sent."
+            f"Заявка #{outcome.task_id}: переговоры только начинаются — "
+            "пришлю разбор, когда поставщик ответит.\n\n"
+            f"Свежий разбор: /check_1688_reply {outcome.task_id}\n\n"
+            "Ничего не отправлено."
         )
 
     if outcome.final_result == FINAL_PLATFORM_WAIT_NOTICE:
-        supplier_line = f"Supplier: {outcome.supplier_name}\n" if outcome.supplier_name else ""
-        offer_line = f"Offer ID: {outcome.offer_id}\n" if outcome.offer_id else ""
+        supplier_line = f"Поставщик: {outcome.supplier_name}\n" if outcome.supplier_name else ""
+        offer_line = f"Товар 1688: {outcome.offer_id}\n" if outcome.offer_id else ""
         translation = outcome.translation_ru or PLATFORM_WAIT_NOTICE_EXPLANATION_RU
         return (
-            "Platform notice detected.\n\n"
-            f"Task ID: {outcome.task_id}\n"
+            f"Заявка #{outcome.task_id}: поставщик ещё не ответил — "
+            "1688 показал служебное сообщение.\n\n"
             f"{supplier_line}"
             f"{offer_line}"
             "\n"
-            "Original:\n"
+            "Оригинал:\n"
             f"{outcome.original_text or ''}\n\n"
-            "Translation:\n"
+            "Перевод:\n"
             f"{translation}\n\n"
             f"{PLATFORM_WAIT_NOTICE_EXPLANATION_RU}\n"
             f"{PLATFORM_WAIT_NOTICE_NO_DETAILS_RU}\n\n"
-            "No message was sent."
+            "Ничего не отправлено."
         )
 
     if outcome.final_result == "reply_found":
         return format_1688_deal_brief(outcome)
 
     return (
-        f"Task ID: {outcome.task_id}\n"
-        f"Result: {outcome.final_result or 'unknown'}\n"
-        "No message was sent."
+        f"Заявка #{outcome.task_id}: проверка не удалась ({outcome.final_result or 'unknown'}).\n"
+        "Ничего не отправлено — попробуйте ещё раз позже."
     )
 
 
 def format_connect_1688_result(session: User1688SessionView) -> str:
-    auth_link = str(session.latest_auth_link or "").strip() or "(auth link unavailable)"
-    expires_at = _datetime_short_text(session.latest_auth_session_expires_at) or "unknown"
+    auth_link = str(session.latest_auth_link or "").strip() or "(ссылка ещё не готова)"
+    expires_at = _datetime_short_text(session.latest_auth_session_expires_at) or "неизвестно"
     return "\n".join(
         (
-            "Your personal 1688 profile is prepared",
-            "Login link:",
+            "Ваш личный профиль 1688 подготовлен.",
+            "Ссылка для входа:",
             auth_link,
             "",
-            f"Expiration time: {expires_at} UTC",
-            "Warning: open this link only through a reachable public VPS/domain URL.",
-            "Check status: /browser_status_1688",
+            f"Действует до: {expires_at} UTC",
+            "Открывайте ссылку там, где доступен адрес сервера (VPS/домен).",
+            "Проверить статус: /browser_status_1688",
         )
     )
 
@@ -1876,7 +1882,7 @@ def format_pending_1688_reply_result(
     pending: dict[str, object] | None,
 ) -> str:
     if task is None:
-        return f"Task ID: {task_id}\nStatus: task_not_found"
+        return f"Заявка #{task_id} не найдена."
 
     validated_pending = validate_pending_1688_reply_suggestion(
         task=task,
@@ -1885,11 +1891,9 @@ def format_pending_1688_reply_result(
     )
     if validated_pending is None:
         return (
-            f"Task ID: {task_id}\n"
-            "Status: no_valid_pending_reply\n\n"
-            "Нет целостного сохранённого черновика для отправки.\n"
+            f"Заявка #{task_id}: свежего черновика для отправки нет.\n"
             f"Сначала выполните /check_1688_reply {task_id}.\n\n"
-            "No browser was opened. No message was sent."
+            "Браузер не открывался, ничего не отправлено."
         )
 
     # 2B-v3: the initial-contact path is status-keyed in the send service, so
@@ -1903,21 +1907,18 @@ def format_pending_1688_reply_result(
         getattr(task, "sent_message_zh", None),
     ):
         return (
-            f"Task ID: {task_id}\n"
-            "Status: draft_already_sent\n\n"
+            f"Заявка #{task_id}: повторную отправку не делал.\n\n"
             "Этот вопрос уже отправлен — ожидаем ответа поставщика.\n"
             "Повторная отправка продублировала бы сообщение поставщику.\n\n"
-            "No browser was opened. No message was sent."
+            "Браузер не открывался, ничего не отправлено."
         )
 
     canonical_state = _canonical_state_for_pending(task=task, task_id=task_id)
     if canonical_state is None:
         return (
-            f"Task ID: {task_id}\n"
-            "Status: canonical_state_unavailable\n\n"
-            "Каноническое состояние переговоров недоступно, поэтому черновик не показан.\n"
-            f"Выполните /check_1688_reply {task_id} для обновления.\n\n"
-            "No browser was opened. No message was sent."
+            f"Заявка #{task_id}: черновик пока не готов — данные переговоров ещё собираются.\n"
+            f"Выполните /check_1688_reply {task_id} — после обновления покажу черновик.\n\n"
+            "Браузер не открывался, ничего не отправлено."
         )
 
     view = build_canonical_deal_brief_view(
@@ -1946,77 +1947,59 @@ def format_send_1688_reply_result(outcome: Send1688ReplyOutcome) -> str:
     if outcome.final_result == "sent":
         task = outcome.task
         return (
-            f"Task ID: {outcome.task_id}\n"
-            "Status: sent\n"
-            f"Supplier: {_supplier_text(task) if task is not None else 'unknown'}\n"
-            f"Offer ID: {_offer_id_for_pending_task(task) if task is not None else 'unknown'}\n\n"
-            f"Message sent to supplier: {outcome.message}\n\n"
-            "Message was sent after user approval."
+            f"Заявка #{outcome.task_id}: сообщение отправлено поставщику.\n"
+            f"Поставщик: {_supplier_text(task) if task is not None else 'неизвестно'}\n"
+            f"Товар 1688: {_offer_id_for_pending_task(task) if task is not None else 'неизвестно'}\n\n"
+            f"Отправленный текст:\n{outcome.message}\n\n"
+            "Отправлено после вашего подтверждения."
         )
 
     if outcome.final_result == "task_not_found":
-        return f"Task ID: {outcome.task_id}\nStatus: task_not_found\n\nNo message was sent."
+        return f"Заявка #{outcome.task_id} не найдена. Ничего не отправлено."
 
     if outcome.final_result == "no_pending_reply":
         return (
-            f"Task ID: {outcome.task_id}\n"
-            "Status: no_pending_reply\n\n"
-            f"No saved pending suggested reply exists. Run /check_1688_reply {outcome.task_id} first.\n"
-            "No message was sent."
+            f"Заявка #{outcome.task_id}: свежего черновика нет.\n"
+            f"Сначала выполните /check_1688_reply {outcome.task_id}. Ничего не отправлено."
         )
 
     if outcome.final_result == "empty_pending_reply":
         return (
-            f"Task ID: {outcome.task_id}\n"
-            "Status: empty_pending_reply\n\n"
-            "Saved suggested reply is empty.\n"
-            "No message was sent."
+            f"Заявка #{outcome.task_id}: черновик сохранился пустым — отправлять нечего.\n"
+            f"Выполните /check_1688_reply {outcome.task_id}, чтобы собрать черновик заново. "
+            "Ничего не отправлено."
         )
 
     if outcome.final_result == "already_sent":
         return (
-            f"Task ID: {outcome.task_id}\n"
-            "Status: already_sent\n\n"
-            "Latest saved suggested reply is already marked sent.\n"
-            "No message was sent."
+            f"Заявка #{outcome.task_id}: этот текст уже отправлен — повтор не делал.\n"
+            "Ничего не отправлено."
         )
 
     if outcome.final_result == "draft_already_sent":
         return (
-            f"Task ID: {outcome.task_id}\n"
-            "Status: draft_already_sent\n\n"
+            f"Заявка #{outcome.task_id}: повторную отправку не делал.\n\n"
             "Этот вопрос уже отправлен — ожидаем ответа поставщика.\n"
             "Повторная отправка продублировала бы сообщение поставщику.\n\n"
-            "No browser was opened. No message was sent."
+            "Браузер не открывался, ничего не отправлено."
         )
 
     if outcome.final_result == "browser_profile_busy":
         if outcome.error == "profile_lock_busy":
-            return (
-                f"Task ID: {outcome.task_id}\n"
-                "Status: browser_profile_busy\n\n"
-                f"{BROWSER_PROFILE_LOCK_BUSY_MESSAGE}"
-            )
-        return (
-            f"Task ID: {outcome.task_id}\n"
-            "Status: browser_profile_busy\n\n"
-            f"{BROWSER_PROFILE_BUSY_MESSAGE}"
-        )
+            return f"Заявка #{outcome.task_id}: {BROWSER_PROFILE_LOCK_BUSY_MESSAGE}"
+        return f"Заявка #{outcome.task_id}: {BROWSER_PROFILE_BUSY_MESSAGE}"
 
     if outcome.final_result == "login_required":
         return (
-            f"Task ID: {outcome.task_id}\n"
-            "Status: login_required\n\n"
-            "1688 requires authorization. Please login manually, then retry /send_1688_reply.\n"
-            "No message was sent."
+            f"Заявка #{outcome.task_id}: 1688 ждёт входа в аккаунт.\n"
+            "Войдите в 1688 в открытом окне Chrome и повторите /send_1688_reply. "
+            "Ничего не отправлено."
         )
 
     if outcome.final_result == "chat_not_loaded_retry_later":
         return (
-            f"Task ID: {outcome.task_id}\n"
-            "Status: chat_not_loaded_retry_later\n\n"
-            "Chat opened, but the conversation did not fully load yet. "
-            "No message was sent. Please retry in a minute."
+            f"Заявка #{outcome.task_id}: чат открылся, но переписка ещё не догрузилась.\n"
+            "Ничего не отправлено — попробуйте ещё раз через минуту."
         )
 
     if outcome.final_result in {
@@ -2027,18 +2010,16 @@ def format_send_1688_reply_result(outcome: Send1688ReplyOutcome) -> str:
         SEND_1688_TASK_NOT_FOUND_BEFORE_SEND,
     }:
         return (
-            f"Task ID: {outcome.task_id}\n"
-            f"Status: {outcome.final_result}\n\n"
-            "Автоотправка отменена: заявка уже остановлена или автоответы выключены.\n"
-            "No message was sent."
+            f"Заявка #{outcome.task_id}: отправка отменена — заявка уже остановлена "
+            "или автоответы выключены.\n"
+            "Ничего не отправлено."
         )
 
     reason = sanitize_text(outcome.error or outcome.final_result, max_length=500) or "unknown"
     return (
-        f"Task ID: {outcome.task_id}\n"
-        f"Status: {outcome.final_result or 'send_failed'}\n"
-        f"Reason: {reason}\n"
-        "No message was sent."
+        f"Заявка #{outcome.task_id}: не смог отправить сообщение поставщику.\n"
+        f"Техническая причина: {reason}.\n"
+        "Ничего не отправлено — попробуйте ещё раз через пару минут."
     )
 
 
@@ -2060,16 +2041,12 @@ def format_send_1688_reply_preflight_result(outcome: Send1688ReplyPreflightResul
 
 def format_auto_1688_command_result(*, task_id: int, task: object | None, enabled: bool) -> str:
     if task is None:
-        return f"Task ID: {task_id}\nStatus: task_not_found"
+        return f"Заявка #{task_id} не найдена."
 
     if enabled:
-        return (
-            f"Task ID: {task_id}\n"
-            "Status: auto_enabled\n"
-            "Auto mode is enabled with safety gates. Pause state was cleared."
-        )
+        return f"Заявка #{task_id}: автоотправка включена с защитными проверками. Пауза сброшена."
 
-    return f"Task ID: {task_id}\nStatus: auto_disabled"
+    return f"Заявка #{task_id}: автоотправка выключена."
 
 
 def _format_chat_open_diagnostic_result(outcome: ChatOpenDiagnosticOutcome) -> str:
@@ -2096,31 +2073,30 @@ def _format_chat_open_diagnostic_result(outcome: ChatOpenDiagnosticOutcome) -> s
 
 def format_auto_1688_status(tasks: list[object], *, watched_task_ids: set[int] | None = None) -> str:
     if not tasks:
-        return "No 1688 auto-enabled tasks."
+        return "Заявок с включённой автоотправкой нет."
 
     watched = watched_task_ids or set()
-    lines = ["Auto-enabled 1688 tasks:"]
+    lines = ["Заявки с автоотправкой:"]
     for task in tasks:
         task_id = int(getattr(task, "task_id", 0) or 0)
-        watch_state = "enabled" if task_id in watched else "disabled"
         pause_reason = _one_line_text(getattr(task, "auto_1688_paused_reason", None), max_length=500)
         last_status = _one_line_text(getattr(task, "last_negotiation_status", None), max_length=200)
-        auto_state = "paused" if pause_reason else "enabled"
+        auto_state = "на паузе" if pause_reason else "включена"
         lines.extend(
             [
                 "",
-                f"Task ID: {task_id}",
-                f"Supplier: {_supplier_text(task)}",
-                f"Offer ID: {_offer_id_for_pending_task(task)}",
-                f"Watch: {watch_state}",
-                f"Auto: {auto_state}",
+                f"Заявка #{task_id}",
+                f"Поставщик: {_supplier_text(task)}",
+                f"Товар 1688: {_offer_id_for_pending_task(task)}",
+                f"Слежение: {'включено' if task_id in watched else 'выключено'}",
+                f"Автоотправка: {auto_state}",
             ]
         )
         if pause_reason:
             lines.extend(
                 [
-                    f"Pause reason: {pause_reason}",
-                    f"Last negotiation status: {last_status or 'unknown'}",
+                    f"Причина паузы: {pause_reason}",
+                    f"Статус переговоров: {_negotiation_status_label_ru(last_status) if last_status else 'неизвестно'}",
                 ]
             )
     return "\n".join(lines)
@@ -2479,27 +2455,27 @@ def _buyer_last_checked_text(value: object | None) -> str:
 def format_repair_1688_chat_url_result(outcome: Repair1688ChatUrlOutcome) -> str:
     if outcome.final_result == "repaired":
         return (
-            f"Supplier chat URL repaired for task {outcome.task_id}. "
-            f"You can now run /check_1688_reply {outcome.task_id}. No message was sent."
+            f"Заявка #{outcome.task_id}: ссылку на чат поставщика восстановил. "
+            f"Теперь выполните /check_1688_reply {outcome.task_id}. Ничего не отправлено."
         )
 
     if outcome.final_result == "already_valid":
         return (
-            f"Supplier chat URL is already valid for task {outcome.task_id}. "
-            "No browser was started. No message was sent."
+            f"Заявка #{outcome.task_id}: ссылка на чат поставщика уже рабочая. "
+            "Браузер не открывался, ничего не отправлено."
         )
 
     if outcome.final_result == "task_not_found":
-        return f"Task ID: {outcome.task_id}\nResult: task_not_found"
+        return f"Заявка #{outcome.task_id} не найдена."
 
     if outcome.final_result == "browser_profile_busy":
         return BROWSER_PROFILE_BUSY_MESSAGE
 
     return (
-        f"Task ID: {outcome.task_id}\n"
-        f"Result: {outcome.final_result or 'unknown'}\n"
-        f"Reason: {outcome.error or outcome.final_result or 'unknown'}\n"
-        "No message was sent."
+        f"Заявка #{outcome.task_id}: не смог восстановить ссылку на чат "
+        f"({outcome.final_result or 'unknown'}).\n"
+        f"Техническая причина: {outcome.error or outcome.final_result or 'unknown'}.\n"
+        "Ничего не отправлено."
     )
 
 
@@ -2528,33 +2504,27 @@ def format_send_1688_initial_result(outcome: NegotiationFirstMessageOutcome) -> 
             f"Причина: {error}. Сообщение не отправлено."
         )
     if status == "sent" and not error:
-        return (
-            f"Заявка #{task_id}\n"
-            "Статус: sent\n\n"
-            "Первое сообщение поставщику успешно отправлено."
-        )
+        return f"Заявка #{task_id}: первое сообщение поставщику успешно отправлено."
     if error == "browser_profile_busy":
         return BROWSER_PROFILE_BUSY_MESSAGE
     if error == "login_required":
         return (
-            f"Заявка #{task_id}\n"
-            "Статус: needs_review\n\n"
-            "Авторизация 1688 ещё не завершена. Войдите в аккаунт в открытом окне Chrome, затем повторите:\n"
+            f"Заявка #{task_id}: авторизация 1688 ещё не завершена.\n"
+            "Войдите в аккаунт в открытом окне Chrome, затем повторите:\n"
             f"/send_1688_initial {task_id}"
         )
     if error == "browser_session_died_before_product_open":
         return (
-            f"Заявка #{task_id}\n"
-            "Статус: failed\n\n"
-            "Сессия Chrome завершилась до открытия товара. Сообщение точно не отправлено.\n"
+            f"Заявка #{task_id}: сессия Chrome завершилась до открытия товара. "
+            "Сообщение точно не отправлено.\n"
             "Закройте открытое окно Chrome и повторите:\n"
             f"/send_1688_initial {task_id}"
         )
+    status_label = _negotiation_status_label_ru(status)
     return (
-        f"Заявка #{task_id}\n"
-        f"Статус: {status}\n\n"
-        "Первое сообщение поставщику не отправлено.\n"
-        f"Причина: {error or 'send_not_verified'}\n"
+        f"Заявка #{task_id}: первое сообщение поставщику не отправлено "
+        f"(статус — {status_label}).\n"
+        f"Техническая причина: {error or 'send_not_verified'}.\n"
         "После устранения причины повторите:\n"
         f"/send_1688_initial {task_id}"
     )
@@ -2563,13 +2533,10 @@ def format_send_1688_initial_result(outcome: NegotiationFirstMessageOutcome) -> 
 def format_negotiation_first_message_result(outcome: NegotiationFirstMessageOutcome) -> str:
     if outcome.duplicate_blocked:
         return (
-            "⚠️ Duplicate blocked.\n"
-            "A message was already sent for this product/supplier.\n\n"
-            f"Existing Task ID: {outcome.task_id}\n"
-            f"Status: {outcome.status}\n\n"
-            "Use:\n"
-            f"/negotiation_status {outcome.task_id}\n\n"
-            "If you really want to send again, use --force."
+            "⚠️ Этому поставщику уже писали по этому товару — повторно не отправлял.\n\n"
+            f"Существующая заявка: #{outcome.task_id}\n\n"
+            f"Посмотреть: /negotiation_status {outcome.task_id}\n\n"
+            "Если нужно отправить снова — повторите команду с --force."
         )
 
     if outcome.last_error == "browser_profile_busy":
@@ -2577,85 +2544,68 @@ def format_negotiation_first_message_result(outcome: NegotiationFirstMessageOutc
 
     if outcome.last_error == "browser_start_failed":
         technical_reason = _browser_start_technical_reason(outcome)
-        technical_line = f"\nTechnical reason: {technical_reason}" if technical_reason else ""
+        technical_line = f"\nТехническая причина: {technical_reason}" if technical_reason else ""
         return (
-            f"Task ID: {outcome.task_id}\n"
-            f"Status: {outcome.status}\n"
-            "Result: browser_start_failed\n"
-            "Browser could not start. No message was sent."
+            f"Заявка #{outcome.task_id}: не смог запустить Chrome — сообщение не отправлено.\n"
+            "Закройте лишние окна Chrome и повторите /negotiate_1688."
             f"{technical_line}"
         )
 
     if outcome.last_error == "approval_required":
         return (
-            f"Task ID: {outcome.task_id}\n"
-            "Status: approval_required\n\n"
-            f"Chinese draft:\n{outcome.sent_message_zh or ''}\n\n"
-            f"No browser was opened. No message was sent. Use /send_1688_initial {outcome.task_id} to approve."
+            f"Заявка #{outcome.task_id}: черновик первого сообщения готов, "
+            "но пока ничего не отправлено.\n\n"
+            f"Черновик на китайском:\n{outcome.sent_message_zh or ''}\n\n"
+            f"Проверьте текст и подтвердите отправку: /send_1688_initial {outcome.task_id}"
         )
 
     if outcome.status == "sent":
         duration_line = _duration_line(outcome.duration_seconds)
         return (
-            f"Task ID: {outcome.task_id}\n"
-            f"Status: {outcome.status}\n"
-            "Result: sent\n"
+            f"Заявка #{outcome.task_id}: сообщение отправлено поставщику.\n"
             f"{duration_line}"
-            f"Planner strategy: {outcome.message_strategy or 'unknown'}\n"
-            f"Message sent to supplier: {outcome.sent_message_zh or ''}"
+            f"Отправленный текст:\n{outcome.sent_message_zh or ''}"
         )
 
     if outcome.last_error == "browser_version_mismatch":
         return (
-            f"Task ID: {outcome.task_id}\n"
-            f"Status: {outcome.status}\n"
-            "Result: browser_version_mismatch\n"
-            "Meaning: ChromeDriver version does not match installed Chrome. "
-            "Update Chrome or set UC_CHROME_VERSION_MAIN correctly."
+            f"Заявка #{outcome.task_id}: служебный драйвер не совпадает с версией Chrome.\n"
+            "Обновите Chrome и повторите попытку. Ничего не отправлено."
         )
 
     if outcome.last_error == "chat_opened":
         return (
-            f"Task ID: {outcome.task_id}\n"
-            f"Status: {outcome.status}\n"
-            "Result: chat_opened\n"
-            "Chrome opened the 1688 supplier chat.\n"
-            "No message was typed or sent."
+            f"Заявка #{outcome.task_id}: чат с поставщиком открылся, "
+            "но текст не вводился и не отправлялся."
         )
 
     if outcome.last_error == "window_closed":
         return (
-            f"Task ID: {outcome.task_id}\n"
-            f"Status: {outcome.status}\n"
-            "Result: window_closed\n"
-            "Chrome window handle was lost before supplier chat could be opened.\n"
-            "No message was typed or sent."
+            f"Заявка #{outcome.task_id}: окно Chrome закрылось до открытия чата поставщика.\n"
+            "Ничего не вводилось и не отправлялось — повторите попытку."
         )
 
     if outcome.last_error == "automation_timeout":
         duration_line = _duration_line(outcome.duration_seconds)
         return (
-            f"Task ID: {outcome.task_id}\n"
-            f"Status: {outcome.status}\n"
-            "Result: automation_timeout\n"
+            f"Заявка #{outcome.task_id}: не успел завершить первое сообщение "
+            "за отведённое время.\n"
             f"{duration_line}"
-            "Meaning: first contact automation exceeded the allowed time budget."
+            "Ничего не отправлено — повторите попытку."
         )
 
     if outcome.last_error == "wrong_product_tab":
         return (
-            f"Task ID: {outcome.task_id}\n"
-            f"Status: {outcome.status}\n"
-            "Result: wrong_product_tab\n"
-            "Meaning: browser switched to a tab for a different offerId."
+            f"Заявка #{outcome.task_id}: браузер открыл страницу другого товара — "
+            "отправка остановлена.\n"
+            "Ничего не отправлено."
         )
 
     if outcome.status == "needs_review":
         if outcome.last_error == "login_required":
             return (
-                f"Task ID: {outcome.task_id}\n"
-                f"Status: {outcome.status}\n\n"
-                "Result: login_required\n\n"
+                f"Заявка #{outcome.task_id}: сообщение пока не отправлено — "
+                "1688 ждёт входа в аккаунт.\n\n"
                 f"{FIRST_CONTACT_AUTH_REQUIRED_MESSAGE}"
             )
         if outcome.last_error in {
@@ -2676,29 +2626,23 @@ def format_negotiation_first_message_result(outcome: NegotiationFirstMessageOutc
             "send_failed",
         }:
             return (
-                f"Task ID: {outcome.task_id}\n"
-                f"Status: {outcome.status}\n"
-                f"Result: {outcome.last_error}\n"
-                "Manual review is needed.\n"
-                f"Planner strategy: {outcome.message_strategy or 'unknown'}\n"
-                f"Planned message: {outcome.sent_message_zh or ''}\n"
-                f"Last error: {outcome.last_error or ''}"
+                f"Заявка #{outcome.task_id}: автоматическая отправка не прошла — "
+                "нужна ручная проверка.\n"
+                f"Подготовленный текст:\n{outcome.sent_message_zh or ''}\n\n"
+                "Ничего не отправлено. Проверьте заявку и повторите /send_1688_initial."
             )
         return (
-            f"Task ID: {outcome.task_id}\n"
-            f"Status: {outcome.status}\n"
-            "Manual review is needed.\n"
-            f"Planner strategy: {outcome.message_strategy or 'unknown'}\n"
-            f"Planned message: {outcome.sent_message_zh or ''}\n"
-            f"Last error: {outcome.last_error or ''}"
+            f"Заявка #{outcome.task_id}: нужна ручная проверка — сообщение не отправлено.\n"
+            f"Подготовленный текст:\n{outcome.sent_message_zh or ''}\n\n"
+            f"Статус заявки: {_negotiation_status_label_ru(outcome.status)}. "
+            "Повторите /send_1688_initial после проверки."
         )
 
+    status_label = _negotiation_status_label_ru(outcome.status)
     return (
-        f"Task ID: {outcome.task_id}\n"
-        f"Status: {outcome.status}\n"
-        f"Planner strategy: {outcome.message_strategy or 'unknown'}\n"
-        f"Planned message: {outcome.sent_message_zh or ''}\n"
-        f"Last error: {outcome.last_error or ''}"
+        f"Заявка #{outcome.task_id}: статус — {status_label}. "
+        "Сообщение поставщику не отправлено.\n"
+        f"Подготовленный текст:\n{outcome.sent_message_zh or ''}"
     )
 
 
@@ -2712,7 +2656,7 @@ def _duration_line(duration_seconds: float | None) -> str:
     if seconds < 0:
         return ""
     text = f"{seconds:.1f}".rstrip("0").rstrip(".")
-    return f"Duration: {text}s\n"
+    return f"Время: {text} с\n"
 
 
 def _browser_start_technical_reason(outcome: object) -> str:
@@ -2732,131 +2676,122 @@ def _browser_start_technical_reason(outcome: object) -> str:
 def format_negotiation_status(task: object) -> str:
     supplier_chat_url = getattr(task, "supplier_chat_url", None)
     return (
-        f"Task ID: {getattr(task, 'task_id')}\n"
-        f"Status: {_status_text(getattr(task, 'status', 'unknown'))}\n"
-        f"Product URL: {_product_url(task)}\n"
-        f"Supplier chat URL exists: {'yes' if supplier_chat_url else 'no'}\n"
-        f"Sent message zh: {getattr(task, 'sent_message_zh', None) or ''}\n"
-        f"Last error: {getattr(task, 'last_error', None) or ''}\n"
-        f"Updated at: {_datetime_text(getattr(task, 'updated_at', None))}"
+        f"Заявка #{getattr(task, 'task_id')}\n"
+        f"Статус: {_negotiation_status_label_ru(_status_text(getattr(task, 'status', 'unknown')))}\n"
+        f"Товар: {_product_url(task)}\n"
+        f"Ссылка на чат поставщика: {'сохранена' if supplier_chat_url else 'нет'}\n"
+        f"Отправленное сообщение: {getattr(task, 'sent_message_zh', None) or ''}\n"
+        f"Последняя ошибка: {getattr(task, 'last_error', None) or '—'}\n"
+        f"Обновлено: {_datetime_text(getattr(task, 'updated_at', None))}"
     )
 
 
 def format_negotiation_list(tasks: list[object], *, status_filter: str | None = None) -> str:
     if not tasks:
-        return "No saved negotiations yet."
+        return "Сохранённых переговоров пока нет."
 
-    title = "Recent negotiations:"
+    title = "Недавние переговоры:"
     if status_filter:
-        title = f"Recent negotiations ({status_filter}):"
+        title = f"Недавние переговоры ({status_filter}):"
 
     blocks = [title]
     for index, task in enumerate(tasks, start=1):
         task_id = getattr(task, "task_id")
         product_url = _product_url(task)
         blocks.append(
-            f"{index}) Task ID: {task_id}\n"
-            f"Status: {_status_text(getattr(task, 'status', 'unknown'))}\n"
-            f"Offer: {_offer_text(product_url)}\n"
-            f"Product URL: {_shorten(product_url, limit=86)}\n"
-            f"Chat saved: {'yes' if getattr(task, 'supplier_chat_url', None) else 'no'}\n"
-            f"Message: {_shorten(getattr(task, 'sent_message_zh', None) or '', limit=48)}\n"
-            f"Updated: {_datetime_short_text(getattr(task, 'updated_at', None))}\n\n"
-            f"Status: /negotiation_status {task_id}\n"
-            f"Check: /negotiation_check {task_id}"
+            f"{index}) Заявка #{task_id}\n"
+            f"Статус: {_negotiation_status_label_ru(_status_text(getattr(task, 'status', 'unknown')))}\n"
+            f"Товар 1688: {_offer_text(product_url)}\n"
+            f"Ссылка: {_shorten(product_url, limit=86)}\n"
+            f"Чат сохранён: {'да' if getattr(task, 'supplier_chat_url', None) else 'нет'}\n"
+            f"Сообщение: {_shorten(getattr(task, 'sent_message_zh', None) or '', limit=48)}\n"
+            f"Обновлено: {_datetime_short_text(getattr(task, 'updated_at', None))}\n\n"
+            f"Подробнее: /negotiation_status {task_id}\n"
+            f"Проверить ответ: /negotiation_check {task_id}"
         )
     return "\n\n".join(blocks)
 
 
 def format_negotiation_check_result(outcome: NegotiationCheckOutcome) -> str:
     if outcome.status == "not_found":
-        return f"Task ID: {outcome.task_id}\nStatus: not_found"
+        return f"Заявка #{outcome.task_id} не найдена."
 
     if outcome.status == "forbidden":
-        return (
-            f"Task ID: {outcome.task_id}\n"
-            "Status: forbidden\n"
-            "This negotiation task belongs to another Telegram user."
-        )
+        return f"Заявка #{outcome.task_id} принадлежит другому пользователю."
 
     if outcome.manual_required and outcome.analysis is None:
         return (
-            f"Task ID: {outcome.task_id}\n"
-            "Status: manual_required\n\n"
-            "Could not safely open or read the 1688 supplier chat.\n"
-            f"Reason: {outcome.error or 'unknown'}\n"
-            "\n"
-            "No message was sent."
+            f"Заявка #{outcome.task_id}: не смог безопасно открыть и прочитать чат поставщика.\n"
+            f"Техническая причина: {outcome.error or 'unknown'}.\n\n"
+            "Ничего не отправлено."
         )
 
     analysis = outcome.analysis
     if analysis is None:
         return (
-            f"Task ID: {outcome.task_id}\n"
-            "Status: manual_required\n"
-            "No analysis was produced. No message was sent."
+            f"Заявка #{outcome.task_id}: разбор не удался.\n"
+            "Ничего не отправлено — попробуйте ещё раз позже."
         )
 
     if outcome.canonical_state_available:
         facts_text = _canonical_facts_text(analysis.extracted_facts)
         return (
-            f"Task ID: {outcome.task_id}\n\n"
-            "Supplier reply summary:\n"
+            f"Заявка #{outcome.task_id}\n\n"
+            "Кратко об ответе поставщика:\n"
             f"{analysis.supplier_reply_summary_ru}\n\n"
-            "Canonical supplier facts:\n"
+            "Что известно:\n"
             f"{facts_text}\n\n"
-            "Canonical actionable missing info:\n"
+            "Ещё нужно уточнить:\n"
             f"{_list_text(list(outcome.actionable_fields))}\n\n"
-            "Deferred info (not an immediate question):\n"
+            "Обещано позже (не срочно):\n"
             f"{_list_text(list(outcome.deferred_fields))}\n\n"
-            "Risk notes:\n"
+            "Риски:\n"
             f"{_list_text(analysis.risk_notes)}\n\n"
-            "Canonical recommendation:\n"
-            f"{analysis.recommended_next_step_ru or 'not specified'}\n"
-            f"Decision: {analysis.decision}\n\n"
-            "Chinese draft reply:\n"
-            f"{analysis.chinese_draft_reply or 'not needed'}\n\n"
-            "No message was sent."
+            "Рекомендация:\n"
+            f"{analysis.recommended_next_step_ru or 'не указано'}\n"
+            f"Решение: {_decision_label_ru(analysis.decision)}\n\n"
+            "Черновик ответа на китайском:\n"
+            f"{analysis.chinese_draft_reply or 'не нужен'}\n\n"
+            "Ничего не отправлено."
         )
 
     if analysis.decision == "WAIT_FOR_SUPPLIER":
         return (
-            f"Task ID: {outcome.task_id}\n\n"
-            "No supplier reply yet. Check again later.\n\n"
-            "No message was sent."
+            f"Заявка #{outcome.task_id}: новых ответов поставщика пока нет.\n\n"
+            "Ничего не отправлено — проверьте позже."
         )
 
     facts = analysis.extracted_facts
     return (
-        f"Task ID: {outcome.task_id}\n\n"
-        "Supplier reply summary:\n"
+        f"Заявка #{outcome.task_id}\n\n"
+        "Кратко об ответе поставщика:\n"
         f"{analysis.supplier_reply_summary_ru}\n\n"
-        "Extracted facts:\n"
-        f"Price: {_fact_text(facts.get('price'), facts.get('currency'))}\n"
-        f"MOQ: {_fact_text(facts.get('moq'))}\n"
-        f"Discount: {_fact_text(facts.get('discount'))}\n"
-        f"Packaging: {_fact_text(facts.get('packaging'))}\n"
-        f"Weight: {_fact_text(facts.get('weight'))}\n"
-        f"Photos/video: {_fact_text(facts.get('photos'))}\n"
-        f"Shipping: {_fact_text(facts.get('shipping'))}\n"
-        f"Production time: {_fact_text(facts.get('production_time'))}\n\n"
-        "Missing info:\n"
+        "Что удалось узнать:\n"
+        f"Цена: {_fact_text(facts.get('price'), facts.get('currency'))}\n"
+        f"Минимальный заказ: {_fact_text(facts.get('moq'))}\n"
+        f"Скидка: {_fact_text(facts.get('discount'))}\n"
+        f"Упаковка: {_fact_text(facts.get('packaging'))}\n"
+        f"Вес: {_fact_text(facts.get('weight'))}\n"
+        f"Фото/видео: {_fact_text(facts.get('photos'))}\n"
+        f"Доставка: {_fact_text(facts.get('shipping'))}\n"
+        f"Срок производства: {_fact_text(facts.get('production_time'))}\n\n"
+        "Не хватает данных:\n"
         f"{_list_text(analysis.missing_info)}\n\n"
-        "Risk notes:\n"
+        "Риски:\n"
         f"{_list_text(analysis.risk_notes)}\n\n"
-        "AI recommendation:\n"
+        "Рекомендация:\n"
         f"{analysis.recommended_next_step_ru}\n"
-        f"Decision: {analysis.decision}\n"
-        f"Confidence: {analysis.confidence}\n\n"
-        "Chinese draft reply:\n"
-        f"{analysis.chinese_draft_reply or 'not needed'}\n\n"
-        "No message was sent."
+        f"Решение: {_decision_label_ru(analysis.decision)}\n"
+        f"Уверенность: {analysis.confidence}\n\n"
+        "Черновик ответа на китайском:\n"
+        f"{analysis.chinese_draft_reply or 'не нужен'}\n\n"
+        "Ничего не отправлено."
     )
 
 
 def _fact_text(value: object, currency: object | None = None) -> str:
     if value is None or value == "":
-        return "not specified"
+        return "не указано"
     if currency:
         return f"{value} {currency}"
     return str(value)
@@ -2864,18 +2799,50 @@ def _fact_text(value: object, currency: object | None = None) -> str:
 
 def _canonical_facts_text(facts: dict[str, object]) -> str:
     if not facts:
-        return "not specified"
+        return "не указано"
     return "\n".join(f"- {key}: {_fact_text(value)}" for key, value in facts.items())
 
 
 def _list_text(values: list[str]) -> str:
     if not values:
-        return "none"
+        return "—"
     return "\n".join(f"- {value}" for value in values)
 
 
 def _status_text(status: object) -> str:
     return str(getattr(status, "value", status) or "unknown")
+
+
+_NEGOTIATION_STATUS_LABELS_RU = {
+    "sent": "отправлено, ждём ответа",
+    "queued": "создаётся",
+    "needs_review": "нужна проверка",
+    "failed": "остановлена",
+    "ready_for_user_decision": "ответ получен, нужно решение",
+    "blocked_by_supplier": "поставщик отказал",
+    "needs_manual_review": "нужна ручная проверка",
+    "needs_more_info": "уточняем детали у поставщика",
+    "waiting_supplier": "ждём ответ поставщика",
+}
+
+
+def _negotiation_status_label_ru(status: object) -> str:
+    value = str(status or "").strip()
+    return _NEGOTIATION_STATUS_LABELS_RU.get(value, value)
+
+
+_DECISION_LABELS_RU = {
+    "WAIT_FOR_SUPPLIER": "ждём ответа поставщика",
+    "SEND_FOLLOW_UP": "отправить уточнение",
+    "NEEDS_REVIEW": "нужна ручная проверка",
+    "ASK_SUPPLIER": "спросить поставщика",
+    "READY_TO_SEND": "можно отправлять",
+}
+
+
+def _decision_label_ru(decision: object) -> str:
+    value = str(decision or "").strip()
+    return _DECISION_LABELS_RU.get(value, value)
 
 
 def _is_local_auth_link(auth_link: str | None) -> bool:

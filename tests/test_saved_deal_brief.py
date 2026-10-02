@@ -171,11 +171,11 @@ def test_pending_reply_fails_closed_for_legacy_saved_deal_brief_without_writes()
         pending=task.pending_suggested_reply_json,
     )
 
-    assert "Status: no_valid_pending_reply" in text
+    assert "свежего черновика для отправки нет" in text
     assert STALE_DRAFT not in text
     assert "/send_1688_reply" not in text
     assert task.__dict__ == before
-    assert "No browser was opened. No message was sent." in text
+    assert "Браузер не открывался, ничего не отправлено." in text
 
 
 def test_fresh_reply_found_uses_same_contradiction_safe_deal_brief(monkeypatch) -> None:
@@ -359,11 +359,11 @@ def test_no_new_reply_without_canonical_state_fails_closed_without_writes() -> N
 
     text = format_check_1688_reply_result(outcome)
 
-    assert "Status: canonical_state_unavailable" in text
+    assert "переговоры только начинаются" in text
     assert STALE_DRAFT not in text
     assert "/send_1688_reply" not in text
     assert task.__dict__ == before
-    assert "No message was sent." in text
+    assert "Ничего не отправлено." in text
 
 
 def test_no_new_reply_without_saved_context_keeps_existing_fallback() -> None:
@@ -382,6 +382,6 @@ def test_no_new_reply_without_saved_context_keeps_existing_fallback() -> None:
 
     text = format_check_1688_reply_result(outcome)
 
-    assert "Status: canonical_state_unavailable" in text
+    assert "переговоры только начинаются" in text
     assert "/check_1688_reply 2" in text
     assert "/send_1688_reply" not in text

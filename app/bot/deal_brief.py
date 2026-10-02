@@ -249,9 +249,9 @@ def _format_canonical_1688_deal_brief(
     supplier_content_missing = not supplier_raw
     if supplier_content_missing:
         sections.append(
-            "Ответ поставщика:\nMISSING: не принято ни одного сообщения поставщика — чат не прочитан."
+            "Ответ поставщика:\nПока не прочитал ни одного сообщения поставщика — чат ещё не прочитан."
         )
-        sections.append("Перевод:\nMISSING: переводить нечего — нет принятого текста поставщика.")
+        sections.append("Перевод:\nПереводить пока нечего — нет принятого текста поставщика.")
     else:
         sections.extend(
             (
@@ -312,9 +312,9 @@ def _format_canonical_1688_deal_brief(
     sections.append("Моя рекомендация:\n" + recommendation)
     if supplier_content_missing:
         sections.append(
-            "Контракт ответа:\n"
-            "Текст поставщика не прочитан — следующим сообщением может быть только нейтральный "
-            "уточняющий вопрос. Извинения и упоминания перевода запрещены."
+            "Что дальше:\n"
+            "Сначала перечитаю чат поставщика. Первым сообщением отправлю только нейтральный "
+            "уточняющий вопрос — без извинений и упоминаний перевода."
         )
     if authoritative_draft_zh:
         sections.extend(
@@ -331,7 +331,8 @@ def _format_canonical_1688_deal_brief(
     else:
         sections.append(
             "Черновик поставщику:\n"
-            "Нет целостного сохранённого черновика. Выполните /check_1688_reply для обновления."
+            "Свежего черновика пока нет — выполните /check_1688_reply, "
+            "и я покажу черновик после обновления."
         )
     body = "\n\n".join(sections)
     read_only_note = _text(getattr(outcome, "read_only_note", None), limit=300)

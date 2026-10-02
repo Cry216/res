@@ -472,7 +472,7 @@ def _split_1688_url_and_request(text: str) -> tuple[str, str] | None:
 def _format_prepared_message_result(result: PreparedSupplierMessageResult) -> str:
     status = "Черновик подготовлен"
     if result.status == "manual_required":
-        status = "manual_required"
+        status = "Нужны действия вручную — бот не смог вставить текст сам"
     elif result.sent:
         status = "Сообщение отправлено"
     elif result.blocked_reason:
@@ -480,24 +480,28 @@ def _format_prepared_message_result(result: PreparedSupplierMessageResult) -> st
     elif result.draft_filled:
         status = "Черновик вставлен в браузере"
     elif result.browser_error:
-        status = f"Browser sending is not ready: {result.browser_error}"
+        status = f"Браузерная отправка пока не готова: {result.browser_error}"
 
     send_note = ""
     if not result.sent:
-        send_note = "\n\nSend не нажимался."
+        send_note = "\n\nКнопку Send не нажимал."
 
     if result.status == "manual_required":
         supplier_message = result.message_for_supplier or result.generated_reply or ""
-        reason = result.manual_required_reason or result.browser_error or "Could not detect 1688 chat input, please copy this message manually"
+        reason = (
+            result.manual_required_reason
+            or result.browser_error
+            or "не нашёл поле ввода в чате 1688 — скопируйте сообщение вручную"
+        )
         return (
-            "status = manual_required\n\n"
-            f"1688 URL: {result.supplier_url}\n\n"
-            "message_for_supplier:\n"
+            "Нужны действия вручную — бот не смог вставить текст сам.\n\n"
+            f"Ссылка 1688: {result.supplier_url}\n\n"
+            "Сообщение для поставщика:\n"
             "```\n"
             f"{supplier_message}\n"
             "```\n\n"
-            f"reason: {reason}\n\n"
-            "Следующий шаг:\n"
+            f"Причина: {reason}\n\n"
+            "Что дальше:\n"
             f"{result.next_step}{send_note}"
         )
 

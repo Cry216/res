@@ -121,7 +121,7 @@ async def help_handler(message: Message) -> None:
 async def ping_handler(message: Message, bot: Bot) -> None:
     me = await bot.get_me()
     print("[TRACE] ping handler reached", flush=True)
-    await message.answer(f"pong from @{me.username}")
+    await message.answer(f"Я на связи (@{me.username})")
 
 
 @router.message(Command("history"))
@@ -241,7 +241,7 @@ async def product_show_more_callback(callback: CallbackQuery) -> None:
     _, job_id_value, start_value = callback.data.split(":", maxsplit=2)
     result = get_product_search_result(int(job_id_value))
     if not result:
-        await callback.message.answer("Search result is no longer available. Please run a new search.")
+        await callback.message.answer("Этот результат поиска уже неактуален — запустите поиск заново.")
         return
 
     start_index = int(start_value)
@@ -265,12 +265,12 @@ async def product_bad_match_callback(callback: CallbackQuery) -> None:
     _, job_id_value, index_value = callback.data.split(":", maxsplit=2)
     result = get_product_search_result(int(job_id_value))
     if not result:
-        await callback.answer("Search result is no longer available.", show_alert=False)
+        await callback.answer("Результат поиска уже неактуален.", show_alert=False)
         return
 
     index = int(index_value)
     if index < 0 or index >= len(result.candidates):
-        await callback.answer("This product is no longer available.", show_alert=False)
+        await callback.answer("Этого товара больше нет в списке.", show_alert=False)
         return
 
     candidate = result.candidates[index]
@@ -280,7 +280,7 @@ async def product_bad_match_callback(callback: CallbackQuery) -> None:
         job_id=result.job_id,
         product_url=candidate.url,
     )
-    await callback.answer("Feedback saved." if saved else "Could not save feedback.", show_alert=False)
+    await callback.answer("Спасибо, учёл!" if saved else "Не получилось сохранить, попробуйте ещё раз.", show_alert=False)
 
 
 @router.callback_query(F.data == "check_another_product")
@@ -367,10 +367,10 @@ async def pending_product_search_callback(callback: CallbackQuery) -> None:
 
 async def _send_product_photo_search(message: Message) -> None:
     if not message.photo:
-        await message.answer("Send a product photo, product link, or product name.")
+        await message.answer("Пришлите фото товара, ссылку на товар или его название.")
         return
 
-    await message.answer("Searching for visually similar products...")
+    await message.answer("Ищу похожие товары по фото…")
     photo = message.photo[-1]
     temp_path: Path | None = None
 
@@ -395,7 +395,7 @@ async def _send_product_photo_search(message: Message) -> None:
         )
     except SearchLimitExceeded as exc:
         await message.answer(
-            f"Daily search limit reached ({exc.status.used}/{exc.status.limit}). Please try again tomorrow."
+            f"Дневной лимит поисков исчерпан ({exc.status.used}/{exc.status.limit}). Попробуйте завтра."
         )
         return
     except Exception:
@@ -417,7 +417,7 @@ async def _send_product_photo_search(message: Message) -> None:
 
 
 async def _send_product_link_search(message: Message, url: str) -> None:
-    await message.answer("Searching for similar products...")
+    await message.answer("Ищу похожие товары…")
     try:
         result = await SearchService().search(
             telegram_id=_telegram_id_from_message(message),
@@ -428,7 +428,7 @@ async def _send_product_link_search(message: Message, url: str) -> None:
         )
     except SearchLimitExceeded as exc:
         await message.answer(
-            f"Daily search limit reached ({exc.status.used}/{exc.status.limit}). Please try again tomorrow."
+            f"Дневной лимит поисков исчерпан ({exc.status.used}/{exc.status.limit}). Попробуйте завтра."
         )
         return
     except Exception:
@@ -449,7 +449,7 @@ async def _send_product_link_search(message: Message, url: str) -> None:
 async def _send_product_text_search(message: Message, text: str) -> None:
     raw_query = text.strip()
     if not raw_query:
-        await message.answer("Send a product photo, product link, or product name.")
+        await message.answer("Пришлите фото товара, ссылку на товар или его название.")
         return
 
     query = SearchQueryBuilder().build(product_title=raw_query)
@@ -461,7 +461,7 @@ async def _send_product_text_search(message: Message, text: str) -> None:
         chinese_query=query.chinese_query,
         search_mode="text_fallback",
     )
-    await message.answer("Searching by product name. Send a photo too for better visual matching.")
+    await message.answer("Ищу по названию. Для точного соответствия пришлите ещё и фото товара.")
     try:
         result = await SearchService().search(
             telegram_id=_telegram_id_from_message(message),
@@ -474,7 +474,7 @@ async def _send_product_text_search(message: Message, text: str) -> None:
         )
     except SearchLimitExceeded as exc:
         await message.answer(
-            f"Daily search limit reached ({exc.status.used}/{exc.status.limit}). Please try again tomorrow."
+            f"Дневной лимит поисков исчерпан ({exc.status.used}/{exc.status.limit}). Попробуйте завтра."
         )
         return
     except Exception:
@@ -599,7 +599,7 @@ async def _send_pending_product_search_with_user_photo(message: Message, pending
         )
     except SearchLimitExceeded as exc:
         await message.answer(
-            f"Daily search limit reached ({exc.status.used}/{exc.status.limit}). Please try again tomorrow."
+            f"Дневной лимит поисков исчерпан ({exc.status.used}/{exc.status.limit}). Попробуйте завтра."
         )
         return
     except Exception as exc:
@@ -636,7 +636,7 @@ async def _send_pending_product_search_without_user_photo(message: Message, pend
         )
     except SearchLimitExceeded as exc:
         await message.answer(
-            f"Daily search limit reached ({exc.status.used}/{exc.status.limit}). Please try again tomorrow."
+            f"Дневной лимит поисков исчерпан ({exc.status.used}/{exc.status.limit}). Попробуйте завтра."
         )
         return
     except Exception as exc:

@@ -991,9 +991,9 @@ def test_watch_1688_handler_enables_watch_for_current_user(monkeypatch) -> None:
         await bot_module.watch_1688_handler(message)
 
         assert fake_service.enable_calls == [{"task_id": 45, "telegram_user_id": 42, "notify_empty": None}]
-        assert "Status: watch_enabled" in message.answers[0][0]
-        assert "notify_empty=off" in message.answers[0][0]
-        assert "read-only" in message.answers[0][0]
+        assert "слежение включено" in message.answers[0][0]
+        assert "notify_empty" not in message.answers[0][0]
+        assert "подтверждения не будет" in message.answers[0][0]
 
     asyncio.run(run())
 
@@ -1008,8 +1008,8 @@ def test_watch_1688_handler_respects_watch_limit(monkeypatch) -> None:
 
         assert fake_service.enable_calls == [{"task_id": 45, "telegram_user_id": 42, "notify_empty": None}]
         text = message.answers[0][0]
-        assert "Status: watch_limit_reached" in text
-        assert "Active watches: 3/3" in text
+        assert "лимит слежения" in text
+        assert "активно 3 из 3" in text
         assert "MAX_ACTIVE_1688_WATCH_PER_USER" not in text
 
     asyncio.run(run())
@@ -1026,7 +1026,7 @@ def test_watch_1688_handler_rejects_notify_empty_param(monkeypatch) -> None:
         # 3a-1a: the notify_empty knob is retired — the command only takes a
         # task id, nothing is enabled, and the help shows the new format.
         assert fake_service.enable_calls == []
-        assert "Format: /watch_1688 <task_id>" in message.answers[0][0]
+        assert "Формат: /watch_1688 <номер заявки>" in message.answers[0][0]
 
     asyncio.run(run())
 
@@ -1377,7 +1377,7 @@ def test_unwatch_1688_handler_disables_watch_for_current_user(monkeypatch) -> No
         await bot_module.unwatch_1688_handler(message)
 
         assert fake_service.disable_calls == [{"task_id": 45, "telegram_user_id": 42}]
-        assert "Status: watch_disabled" in message.answers[0][0]
+        assert "слежение выключено" in message.answers[0][0]
 
     asyncio.run(run())
 
@@ -1435,14 +1435,14 @@ def test_watch_1688_status_shows_current_user_watched_tasks(monkeypatch) -> None
         await bot_module.watch_1688_status_handler(message)
 
         assert fake_service.status_calls == [42]
-        assert "Watched 1688 tasks:" in message.answers[0][0]
-        assert "Task ID: 45" in message.answers[0][0]
-        assert "Offer ID: 789" in message.answers[0][0]
+        assert "Заявки под слежением:" in message.answers[0][0]
+        assert "Заявка #45" in message.answers[0][0]
+        assert "Товар 1688: 789" in message.answers[0][0]
         # 3a-1a: persisted notify_empty_every=3 renders as off — the knob is
         # inert, no watch ever pings on empty checks anymore.
-        assert "notify_empty=off" in message.answers[0][0]
+        assert "notify_empty" not in message.answers[0][0]
         assert "notify_empty=3" not in message.answers[0][0]
-        assert "consecutive_empty_checks=2" in message.answers[0][0]
+        assert "Пустых проверок подряд: 2" in message.answers[0][0]
 
     asyncio.run(run())
 
@@ -1773,10 +1773,10 @@ def test_guard_blocked_send_result_formats_safe_user_message() -> None:
 
     text = bot_module.format_send_1688_reply_result(outcome)
 
-    assert "Task ID: 45" in text
-    assert "Status: stopped_before_send" in text
-    assert "Автоотправка отменена: заявка уже остановлена или автоответы выключены." in text
-    assert "No message was sent." in text
+    assert "Заявка #45" in text
+    assert "отправка отменена" in text
+    assert "заявка уже остановлена или автоответы выключены." in text
+    assert "Ничего не отправлено." in text
 
 
 def test_max_active_1688_watch_per_user_defaults_to_3(monkeypatch) -> None:
@@ -2533,10 +2533,10 @@ def test_background_watcher_no_contact_selected_transient_does_not_send_no_new_r
         assert store.watches[0].consecutive_empty_checks == 0
         assert len(bot.messages) == 1
         text = bot.messages[0]["text"]
-        assert "Status: chat_not_loaded" in text
-        assert "Reason: current_contact_not_selected" in text
+        assert "не смог проверить чат поставщика" in text
+        assert "Техническая причина: current_contact_not_selected" in text
         assert "No new supplier reply yet" not in text
-        assert "No message was sent to the supplier." in text
+        assert "Ничего не отправлено — попробую снова при следующей проверке." in text
 
     asyncio.run(run())
 
@@ -2758,7 +2758,7 @@ def _retired_test_background_watcher_guard_blocks_in_flight_stop_before_browser_
         text = bot.messages[0]["text"]
         assert "Ничего не отправлено" in text
         assert "Status: auto_sent" not in text
-        assert "Автоотправка отменена: заявка уже остановлена или автоответы выключены." in text
+        assert "заявка уже остановлена или автоответы выключены." in text
 
     asyncio.run(run())
 
@@ -3259,7 +3259,7 @@ def test_background_watcher_uses_canonical_conflict_and_deferred_operational_out
 
         assert conflict_result.needs_approval_count == 1
         assert pause_calls[0]["negotiation_status"] == "canonical_conflict"
-        assert "Status: needs_manual_review" in conflict_bot.messages[0]["text"]
+        assert "требуют вашего участия" in conflict_bot.messages[0]["text"]
 
         deferred_store = FakeWatchStore([_watch()])
         deferred_summary = FakeNegotiationSummaryService(
@@ -3282,8 +3282,8 @@ def test_background_watcher_uses_canonical_conflict_and_deferred_operational_out
         deferred_result = await deferred_service.run_once(bot=deferred_bot)
 
         assert deferred_result.needs_approval_count == 0
-        assert "Status: waiting_supplier" in deferred_bot.messages[0]["text"]
-        assert "No message was sent to the supplier." in deferred_bot.messages[0]["text"]
+        assert "жду ответа поставщика" in deferred_bot.messages[0]["text"]
+        assert "Поставщику ничего не отправлял." in deferred_bot.messages[0]["text"]
 
         actionable_store = FakeWatchStore([_watch()])
         actionable_summary = FakeNegotiationSummaryService(
@@ -3559,13 +3559,11 @@ def test_background_watcher_paused_auto_task_does_not_call_send_service() -> Non
         assert sender.calls == []
         assert len(bot.messages) == 1
         assert bot.messages[0]["text"] == (
-            "Task ID: 45\n"
-            "Status: auto_paused\n"
-            "Supplier: SupplierX\n"
-            "Offer ID: 789\n\n"
-            "Pause reason: summary.status=ready_for_user_decision\n"
-            "Last negotiation status: ready_for_user_decision\n\n"
-            "No message was sent. Run a fresh /check_1688_reply before approving a current draft."
+            "Заявка #45: автоотправка поставлена на паузу — нужно ваше решение.\n"
+            "Поставщик: SupplierX\n"
+            "Товар 1688: 789\n\n"
+            "Причина: summary.status=ready_for_user_decision\n\n"
+            "Ничего не отправлено. Выполните /check_1688_reply, чтобы получить свежий разбор и черновик."
         )
         assert store.mark_notified_calls == [{"watch_id": 1, "supplier_message_hash": "reply-hash-paused"}]
 

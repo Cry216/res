@@ -20,15 +20,15 @@ def product_results_keyboard(
     for offset, candidate in enumerate(visible, start=start_index):
         rows.append(
             [
-                InlineKeyboardButton(text=f"Open product #{offset + 1}", url=candidate.url),
-                InlineKeyboardButton(text=f"Bad match #{offset + 1}", callback_data=f"product_bad:{job_id}:{offset}"),
+                InlineKeyboardButton(text=f"Открыть товар #{offset + 1}", url=candidate.url),
+                InlineKeyboardButton(text=f"Не тот товар #{offset + 1}", callback_data=f"product_bad:{job_id}:{offset}"),
             ]
         )
 
     if len(candidates) > start_index + limit:
         rows.append(
             [
-                InlineKeyboardButton(text="Show more", callback_data=f"product_more:{job_id}:{start_index + limit}"),
+                InlineKeyboardButton(text="Показать ещё", callback_data=f"product_more:{job_id}:{start_index + limit}"),
             ]
         )
 

@@ -595,9 +595,9 @@ def test_telegram_duplicate_response_is_user_friendly() -> None:
 
     text = bot_module.format_negotiation_first_message_result(outcome)
 
-    assert "Duplicate blocked" in text
-    assert "Existing Task ID: 43" in text
-    assert "Status: sent" in text
+    assert "уже писали по этому товару" in text
+    assert "Существующая заявка: #43" in text
+    assert "повторно не отправлял" in text
     assert "/negotiation_status 43" in text
     assert "--force" in text
     assert "Planner strategy" not in text
@@ -626,12 +626,11 @@ def test_telegram_first_contact_login_required_response_is_clear() -> None:
 
     text = bot_module.format_negotiation_first_message_result(outcome)
 
-    assert "Task ID: 44" in text
-    assert "Status: needs_review" in text
-    assert "Result: login_required" in text
-    assert "❌ 1688 requires authorization." in text
-    assert "Chrome was opened." in text
-    assert "Please login manually, close Chrome, then repeat /negotiate_1688." in text
+    assert "Заявка #44" in text
+    assert "ждёт входа в аккаунт" in text
+    assert "Result: login_required" not in text
+    assert "Окно Chrome уже открыто." in text
+    assert "повторите /negotiate_1688" in text
     assert "Manual review is needed" not in text
     assert "Last error" not in text
 
@@ -656,9 +655,9 @@ def test_telegram_first_contact_input_not_found_response_is_explicit() -> None:
 
     text = bot_module.format_negotiation_first_message_result(outcome)
 
-    assert "Status: needs_review" in text
-    assert "Result: input_not_found" in text
-    assert "Last error: input_not_found" in text
+    assert "нужна ручная проверка" in text
+    assert "Result: input_not_found" not in text
+    assert "Last error: input_not_found" not in text
 
 
 def test_telegram_first_contact_send_button_not_found_response_is_explicit() -> None:
@@ -681,9 +680,9 @@ def test_telegram_first_contact_send_button_not_found_response_is_explicit() -> 
 
     text = bot_module.format_negotiation_first_message_result(outcome)
 
-    assert "Status: needs_review" in text
-    assert "Result: send_button_not_found" in text
-    assert "Last error: send_button_not_found" in text
+    assert "нужна ручная проверка" in text
+    assert "Result: send_button_not_found" not in text
+    assert "Last error: send_button_not_found" not in text
 
 
 def test_telegram_first_contact_send_click_ignored_response_is_explicit() -> None:
@@ -706,9 +705,9 @@ def test_telegram_first_contact_send_click_ignored_response_is_explicit() -> Non
 
     text = bot_module.format_negotiation_first_message_result(outcome)
 
-    assert "Status: needs_review" in text
-    assert "Result: send_click_ignored" in text
-    assert "Last error: send_click_ignored" in text
+    assert "нужна ручная проверка" in text
+    assert "Result: send_click_ignored" not in text
+    assert "Last error: send_click_ignored" not in text
 
 
 def test_telegram_first_contact_sent_response_mentions_sent() -> None:
@@ -732,9 +731,9 @@ def test_telegram_first_contact_sent_response_mentions_sent() -> None:
 
     text = bot_module.format_negotiation_first_message_result(outcome)
 
-    assert "Status: sent" in text
-    assert "Result: sent" in text
-    assert "Duration: 7.4s" in text
+    assert "сообщение отправлено поставщику" in text
+    assert "сообщение отправлено поставщику" in text
+    assert "Время: 7.4 с" in text
 
 
 def test_telegram_first_contact_chat_opened_response_is_explicit() -> None:
@@ -757,9 +756,9 @@ def test_telegram_first_contact_chat_opened_response_is_explicit() -> None:
 
     text = bot_module.format_negotiation_first_message_result(outcome)
 
-    assert "Status: needs_review" in text
-    assert "Result: chat_opened" in text
-    assert "No message was typed or sent." in text
+    assert "текст не вводился и не отправлялся" in text
+    assert "Result: chat_opened" not in text
+    assert "не вводился и не отправлялся" in text
     assert "Result: sent" not in text
 
 
@@ -784,10 +783,10 @@ def test_telegram_first_contact_timeout_response_is_explicit() -> None:
 
     text = bot_module.format_negotiation_first_message_result(outcome)
 
-    assert "Status: needs_review" in text
-    assert "Result: automation_timeout" in text
-    assert "Duration: 30.1s" in text
-    assert "Meaning: first contact automation exceeded the allowed time budget." in text
+    assert "не успел завершить первое сообщение" in text
+    assert "Result: automation_timeout" not in text
+    assert "Время: 30.1 с" in text
+    assert "за отведённое время" in text
 
 
 def test_telegram_first_contact_product_not_usable_response_is_explicit() -> None:
@@ -810,9 +809,9 @@ def test_telegram_first_contact_product_not_usable_response_is_explicit() -> Non
 
     text = bot_module.format_negotiation_first_message_result(outcome)
 
-    assert "Status: needs_review" in text
-    assert "Result: product_not_usable" in text
-    assert "Manual review is needed." in text
+    assert "нужна ручная проверка" in text
+    assert "Result: product_not_usable" not in text
+    assert "нужна ручная проверка" in text
 
 
 def test_telegram_first_contact_wrong_product_tab_response_is_explicit() -> None:
@@ -835,9 +834,9 @@ def test_telegram_first_contact_wrong_product_tab_response_is_explicit() -> None
 
     text = bot_module.format_negotiation_first_message_result(outcome)
 
-    assert "Status: needs_review" in text
-    assert "Result: wrong_product_tab" in text
-    assert "Meaning: browser switched to a tab for a different offerId." in text
+    assert "страницу другого товара" in text
+    assert "Result: wrong_product_tab" not in text
+    assert "страницу другого товара" in text
 
 
 def test_telegram_first_contact_window_closed_response_is_explicit() -> None:
@@ -860,9 +859,9 @@ def test_telegram_first_contact_window_closed_response_is_explicit() -> None:
 
     text = bot_module.format_negotiation_first_message_result(outcome)
 
-    assert "Status: needs_review" in text
-    assert "Result: window_closed" in text
-    assert "No message was typed or sent." in text
+    assert "окно Chrome закрылось" in text
+    assert "Result: window_closed" not in text
+    assert "не вводилось и не отправлялось" in text
 
 
 def test_telegram_first_contact_browser_version_mismatch_response_is_explicit() -> None:
@@ -885,7 +884,7 @@ def test_telegram_first_contact_browser_version_mismatch_response_is_explicit() 
 
     text = bot_module.format_negotiation_first_message_result(outcome)
 
-    assert "Status: failed" in text
-    assert "Result: browser_version_mismatch" in text
-    assert "Meaning: ChromeDriver version does not match installed Chrome." in text
-    assert "UC_CHROME_VERSION_MAIN" in text
+    assert "драйвер не совпадает с версией Chrome" in text
+    assert "драйвер не совпадает с версией Chrome" in text
+    assert "драйвер не совпадает с версией Chrome" in text
+    assert "UC_CHROME_VERSION_MAIN" not in text

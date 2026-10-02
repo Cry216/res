@@ -111,10 +111,8 @@ class NegotiationSummaryService:
                 task_id=task_id,
                 status="task_not_found",
                 telegram_text=(
-                    f"Task ID: {task_id}\n"
-                    "Status: task_not_found\n\n"
-                    "Task not found.\n\n"
-                    "No browser was opened. No message was sent."
+                    f"Заявка #{task_id} не найдена.\n\n"
+                    "Браузер не открывался, ничего не отправлено."
                 ),
             )
 
@@ -123,10 +121,8 @@ class NegotiationSummaryService:
                 task_id=task_id,
                 status="forbidden",
                 telegram_text=(
-                    f"Task ID: {task_id}\n"
-                    "Status: forbidden\n\n"
-                    "This negotiation task belongs to another Telegram user.\n\n"
-                    "No browser was opened. No message was sent."
+                    f"Заявка #{task_id} принадлежит другому пользователю.\n\n"
+                    "Браузер не открывался, ничего не отправлено."
                 ),
             )
 
@@ -215,7 +211,7 @@ class NegotiationSummaryService:
                 task_id=task_id,
                 status=STATUS_NEEDS_MANUAL_REVIEW,
                 telegram_text="",
-                recommended_next_step="Review the task id and owner before continuing.",
+                recommended_next_step="Проверьте номер заявки и владельца.",
             )
 
         check_context = _saved_check_context(task)
@@ -491,10 +487,9 @@ def _canonical_state_unavailable_summary(
         task_id=task_id,
         status="canonical_state_unavailable",
         telegram_text=(
-            f"Task ID: {task_id}\n"
-            "Status: canonical_state_unavailable\n\n"
-            "Canonical negotiation state is unavailable or invalid; no legacy semantic summary was used.\n\n"
-            "No browser was opened. No message was sent."
+            f"Заявка #{task_id}: подробный разбор ещё не готов.\n"
+            f"Сначала выполните /check_1688_reply {task_id} — после проверки пришлю разбор.\n\n"
+            "Браузер не открывался, ничего не отправлено."
         ),
         latest_supplier_messages=list(supplier_messages),
         latest_outgoing_messages=list(outgoing_messages),
@@ -668,23 +663,27 @@ def _structured_recommended_next_step(
     platform_wait_notice_only: bool = False,
 ) -> str:
     if platform_wait_notice_only:
-        return "Waiting for supplier. Platform notice received, no useful supplier details yet."
+        return "Ждём поставщика: 1688 показал служебное сообщение, полезных деталей пока нет."
     if known_facts.direct_international_shipping_refused and known_facts.china_warehouse_forwarder_available is not True:
         return (
-            "Ask whether the supplier can ship to a China domestic warehouse/freight forwarder and request exact price, "
-            "domestic shipping cost, dispatch time, package weight and dimensions."
+            "Спросить поставщика про отправку на склад/карго в Китае, точную цену, "
+            "доставку по Китаю, срок отправки, вес и габариты посылки."
         )
     if status == STATUS_BLOCKED_BY_SUPPLIER:
-        return "Supplier appears to block the available shipping paths. Review manually before continuing."
+        return "Поставщик, похоже, отказал по всем путям доставки. Проверьте вручную, прежде чем продолжать."
     if status == STATUS_READY_FOR_USER_DECISION:
-        return "Review the saved price and logistics details and decide whether to approve the next action."
+        return "Сверьте сохранённые цену и условия доставки и решите, подтверждать ли следующий шаг."
     if pending and _pending_suggested_reply_text(pending):
-        return "Review the latest pending suggested reply before sending anything."
+        return "Проверьте последний черновик ответа, прежде чем что-то отправлять."
     if status == STATUS_WAITING_SUPPLIER:
-        return "Wait for supplier reply; no new price/shipping details are available yet."
+        return "Ждём ответ поставщика: новых данных о цене и доставке пока нет."
     if missing_fields:
-        return "Ask supplier for: " + ", ".join(missing_fields[:6]) + "."
-    return "Review saved context manually before continuing."
+        return (
+            "Спросить у поставщика: "
+            + ", ".join(missing_field_label_ru(field) for field in missing_fields[:6])
+            + "."
+        )
+    return "Проверьте сохранённые данные вручную, прежде чем продолжать."
 
 
 def _format_structured_summary_text(
@@ -698,51 +697,49 @@ def _format_structured_summary_text(
     pending: dict[str, Any] | None,
 ) -> str:
     lines = [
-        f"Task ID: {task_id}",
-        f"Status: {status}",
+        f"Заявка #{task_id}",
+        f"Статус: {negotiation_status_label_ru(status)}",
         "",
-        "Known:",
-        f"* Requested quantity: {_fact_text(known_facts.requested_quantity)}",
-        f"* Exact unit price: {_fact_text(known_facts.exact_unit_price)}",
-        f"* Direct international shipping refused: {str(known_facts.direct_international_shipping_refused).lower()}",
-        f"* China warehouse/forwarder available: {_fact_text(known_facts.china_warehouse_forwarder_available)}",
-        f"* China domestic shipping cost: {_fact_text(known_facts.china_domestic_shipping_cost)}",
-        f"* Shipping time/dispatch time: {_fact_text(known_facts.shipping_time_dispatch_time)}",
-        f"* Package weight: {_fact_text(known_facts.package_weight)}",
-        f"* Package dimensions: {_fact_text(known_facts.package_dimensions)}",
+        "Что известно:",
+        f"* Запрошенное количество: {_fact_text(known_facts.requested_quantity)}",
+        f"* Точная цена за единицу: {_fact_text(known_facts.exact_unit_price)}",
+        f"* Прямая международная доставка отказана: {str(known_facts.direct_international_shipping_refused).lower()}",
+        f"* Отправка через склад/карго в Китае доступна: {_fact_text(known_facts.china_warehouse_forwarder_available)}",
+        f"* Доставка по Китаю: {_fact_text(known_facts.china_domestic_shipping_cost)}",
+        f"* Срок отправки: {_fact_text(known_facts.shipping_time_dispatch_time)}",
+        f"* Вес посылки: {_fact_text(known_facts.package_weight)}",
+        f"* Габариты посылки: {_fact_text(known_facts.package_dimensions)}",
         "",
-        "Missing:",
-        _bullet_list(missing_fields, empty="none", limit=12),
+        "Не хватает данных:",
+        _bullet_list([missing_field_label_ru(field) for field in missing_fields], empty="нет", limit=12),
         "",
-        "Deferred:",
-        _bullet_list(deferred_fields, empty="none", limit=12),
+        "Отложено (не срочно):",
+        _bullet_list([missing_field_label_ru(field) for field in deferred_fields], empty="нет", limit=12),
         "",
-        "Recommended next step:",
+        "Рекомендация:",
         recommended_next_step,
     ]
     if pending:
         lines.extend(
             [
                 "",
-                "Latest pending suggested reply:",
-                "A validated draft is saved. View it with /pending_1688_reply.",
+                "Последний черновик ответа:",
+                "Черновик сохранён и проверен. Посмотреть: /pending_1688_reply.",
             ]
         )
-    lines.extend(["", "No browser opened. No message was sent."])
+    lines.extend(["", "Браузер не открывался, ничего не отправлено."])
     return _fit_telegram("\n".join(lines))
 
 
 def _format_1688_missing_check_context(*, task: Any, task_id: int) -> str:
     lines = [
-        f"Task ID: {task_id}",
-        "Status: no_check_context",
-        f"Supplier: {_supplier_text(task)}",
-        f"Offer ID: {_offer_id_for_task(task)}",
+        f"Заявка #{task_id}: проверок ещё не было — данных о переговорах нет.",
+        f"Поставщик: {_supplier_text(task)}",
+        f"Товар 1688: {_offer_id_for_task(task)}",
         "",
-        f"No saved check context exists yet. Run /check_1688_reply {task_id} first.",
-        "Canonical negotiation state is not available yet.",
+        f"Сначала выполните /check_1688_reply {task_id}.",
         "",
-        "No browser was opened. No message was sent.",
+        "Браузер не открывался, ничего не отправлено.",
     ]
     return _fit_telegram("\n".join(lines))
 
@@ -761,52 +758,88 @@ def _format_1688_summary_text(
     sent_followup: dict[str, Any] | None,
 ) -> str:
     lines = [
-        f"Task ID: {task_id}",
-        f"Status: {status}",
-        f"Supplier: {_supplier_text(task)}",
-        f"Offer ID: {_offer_id_for_task(task)}",
+        f"Заявка #{task_id}",
+        f"Статус: {negotiation_status_label_ru(status)}",
+        f"Поставщик: {_supplier_text(task)}",
+        f"Товар 1688: {_offer_id_for_task(task)}",
     ]
     original_request = _original_request_text(task)
     if original_request:
-        lines.extend(["", "Original request:", original_request])
+        lines.extend(["", "Исходный запрос:", original_request])
 
-    lines.extend(["", "Known:", _known_facts_lines(known_facts)])
-    lines.extend(["", "Missing:", _human_missing_lines(missing_fields)])
-    lines.extend(["", "Deferred:", _human_missing_lines(deferred_fields)])
-    lines.extend(["", "Current risk notes:", _risk_note_lines(known_facts.risk_notes)])
-    lines.extend(["", "Recommended next step:", recommended_next_step])
+    lines.extend(["", "Что известно:", _known_facts_lines(known_facts)])
+    lines.extend(["", "Не хватает данных:", _human_missing_lines(missing_fields)])
+    lines.extend(["", "Отложено (не срочно):", _human_missing_lines(deferred_fields)])
+    lines.extend(["", "Риски:", _risk_note_lines(known_facts.risk_notes)])
+    lines.extend(["", "Рекомендация:", recommended_next_step])
     lines.extend(["", *_latest_followup_action_lines(pending=pending, sent_followup=sent_followup)])
-    lines.extend(["", "No browser was opened. No message was sent."])
+    lines.extend(["", "Браузер не открывался, ничего не отправлено."])
     return _fit_telegram("\n".join(lines))
 
 
 def _known_facts_lines(known_facts: NegotiationKnownFacts) -> str:
     lines: list[str] = []
     if known_facts.requested_quantity:
-        lines.append(f"* Quantity: {known_facts.requested_quantity} pcs requested")
+        lines.append(f"* Запрошенное количество: {known_facts.requested_quantity} шт.")
     if known_facts.exact_unit_price:
-        lines.append(f"* Exact unit price: {known_facts.exact_unit_price}")
+        lines.append(f"* Точная цена за единицу: {known_facts.exact_unit_price}")
     if known_facts.direct_international_shipping_refused:
-        lines.append("* Direct international shipping: refused by supplier")
+        lines.append("* Прямая международная доставка: поставщик отказал")
     elif known_facts.direct_international_shipping_available is True:
-        lines.append("* Direct international shipping: available")
+        lines.append("* Прямая международная доставка: доступна")
     if known_facts.china_warehouse_forwarder_available is True:
-        lines.append("* China warehouse/freight forwarder shipping: available")
+        lines.append("* Отправка через склад/карго в Китае: доступна")
     elif known_facts.china_warehouse_forwarder_available is False:
-        lines.append("* China warehouse/freight forwarder shipping: refused by supplier")
+        lines.append("* Отправка через склад/карго в Китае: поставщик отказал")
     if known_facts.china_domestic_shipping_cost:
-        lines.append(f"* China domestic shipping cost: {known_facts.china_domestic_shipping_cost}")
+        lines.append(f"* Доставка по Китаю: {known_facts.china_domestic_shipping_cost}")
     if known_facts.shipping_method:
-        lines.append(f"* Freight calculation: {known_facts.shipping_method}")
+        lines.append(f"* Способ доставки: {known_facts.shipping_method}")
     if known_facts.shipping_time_dispatch_time:
-        lines.append(f"* Dispatch time: {known_facts.shipping_time_dispatch_time}")
+        lines.append(f"* Срок отправки: {known_facts.shipping_time_dispatch_time}")
     if known_facts.package_weight:
-        lines.append(f"* Package weight: {known_facts.package_weight}")
+        lines.append(f"* Вес посылки: {known_facts.package_weight}")
     if known_facts.package_dimensions:
-        lines.append(f"* Package dimensions: {known_facts.package_dimensions}")
+        lines.append(f"* Габариты посылки: {known_facts.package_dimensions}")
     if known_facts.packaging_details:
-        lines.append(f"* Carton quantity: {known_facts.packaging_details}")
-    return "\n".join(lines) if lines else "* none saved"
+        lines.append(f"* Количество в коробке: {known_facts.packaging_details}")
+    return "\n".join(lines) if lines else "* пока нет данных"
+
+
+_STATUS_LABELS_RU = {
+    "needs_more_info": "уточняем детали у поставщика",
+    "waiting_supplier": "ждём ответ поставщика",
+    "ready_for_user_decision": "ответ получен, нужно решение",
+    "blocked_by_supplier": "поставщик отказал",
+    "needs_manual_review": "нужна проверка",
+}
+
+
+def negotiation_status_label_ru(status: str) -> str:
+    return _STATUS_LABELS_RU.get(str(status or "").strip(), str(status or ""))
+
+
+_MISSING_FIELD_LABELS_RU = {
+    "MOQ": "минимальный заказ",
+    "material": "материал",
+    "dispatch time": "срок отправки",
+    "package weight/dimensions": "вес и габариты посылки",
+    "packaging details": "детали упаковки",
+    "shipping path": "путь доставки",
+    "latest supplier reply": "последний ответ поставщика",
+    "China domestic shipping cost": "стоимость доставки по Китаю",
+    "Kazakhstan/international shipping cost": "стоимость доставки до Казахстана",
+    "whether supplier can ship to China warehouse/freight forwarder": "отправит ли поставщик на склад/карго в Китае",
+    "requested quantity": "запрошенное количество",
+}
+
+
+def missing_field_label_ru(field: str) -> str:
+    text = _shorten(field, limit=240)
+    if text.startswith("exact unit price for "):
+        rest = text.removeprefix("exact unit price for ").strip()
+        return f"точная цена за {rest}"
+    return _MISSING_FIELD_LABELS_RU.get(text, text)
 
 
 def _human_missing_lines(missing_fields: Sequence[str]) -> str:
@@ -816,32 +849,17 @@ def _human_missing_lines(missing_fields: Sequence[str]) -> str:
 
 
 def _human_missing_field(field: str) -> str:
-    text = _shorten(field, limit=240)
-    if text.startswith("exact unit price for "):
-        return "Exact unit price for " + text.removeprefix("exact unit price for ")
-    if text == "whether supplier can ship to China warehouse/freight forwarder":
-        return "Can ship to China warehouse/freight forwarder"
-    if text == "dispatch time":
-        return "Dispatch time"
-    if text == "package weight/dimensions":
-        return "Package weight/dimensions"
-    if text == "shipping path":
-        return "Shipping path"
-    if text == "latest supplier reply":
-        return "Latest supplier reply"
-    if text:
-        return text[:1].upper() + text[1:]
-    return ""
+    return missing_field_label_ru(field)
 
 
 def _risk_note_lines(risk_notes: Sequence[str]) -> str:
     if not risk_notes:
-        return "* none"
+        return "* явных рисков нет"
     return "\n".join(f"* {_shorten(note, limit=300)}" for note in risk_notes if _shorten(note, limit=300))
 
 
 def _latest_pending_reply_line(pending: dict[str, Any] | None) -> str:
-    return "validated draft saved" if pending else "none saved"
+    return "черновик сохранён" if pending else "черновика нет"
 
 
 def _latest_followup_action_lines(
@@ -851,22 +869,22 @@ def _latest_followup_action_lines(
 ) -> list[str]:
     if pending:
         return [
-            "Latest suggested draft:",
-            "A validated draft is saved. View it with /pending_1688_reply.",
-            "Not sent yet.",
+            "Последний черновик ответа:",
+            "Черновик сохранён и проверен. Посмотреть: /pending_1688_reply.",
+            "Ещё не отправлен.",
         ]
 
     sent_text = _sent_followup_text(sent_followup)
     if sent_text:
         return [
-            "Last sent follow-up:",
+            "Последнее отправленное сообщение:",
             _shorten(sent_text, limit=1200),
-            "Sent after user approval.",
+            "Отправлено после вашего подтверждения.",
         ]
 
     return [
-        "Suggested draft/follow-up:",
-        "No draft or sent follow-up saved.",
+        "Черновики и отправленные сообщения:",
+        "Пока ничего нет.",
     ]
 
 
@@ -1298,10 +1316,10 @@ def _followup_sent_text(*, task_id: int, sent_followups: Sequence[Any]) -> str:
     latest = _latest_sent_followup(sent_followups)
     if latest is None:
         return (
-            "No follow-up sent yet. You can prepare a draft with "
-            f"/negotiation_reply {task_id} <instruction>."
+            "Пока ничего не отправлял. Подготовить сообщение: "
+            f"/negotiation_reply {task_id} <инструкция>."
         )
-    return _shorten(_message_text(latest), limit=900) or "sent follow-up exists, but text is empty"
+    return _shorten(_message_text(latest), limit=900) or "отправленное сообщение есть, но текст пуст"
 
 
 def _current_context_guard_text(
@@ -1312,18 +1330,18 @@ def _current_context_guard_text(
 ) -> str:
     if current_context_followup_sent:
         return (
-            "Follow-up already sent for current supplier reply context. "
-            "Wait for supplier reply before sending another."
+            "На текущий ответ поставщика уже отправлено сообщение. "
+            "Дождитесь ответа, прежде чем писать снова."
         )
     if any(_message_status(message) == "sent" for message in followup_messages):
-        return "No sent follow-up found for the latest saved supplier reply context."
-    return "No follow-up sent yet."
+        return "Для последнего сохранённого ответа поставщика отправленных сообщений нет."
+    return "Пока ничего не отправлял."
 
 
 def _send_command_hint(task_id: int, *, current_context_followup_sent: bool) -> str:
     if current_context_followup_sent:
-        return f"* /negotiation_reply {task_id} <instruction> --send only after new supplier reply"
-    return f"* /negotiation_reply {task_id} <instruction> --send only when ready to send"
+        return f"* /negotiation_reply {task_id} <инструкция> --send — только после нового ответа поставщика"
+    return f"* /negotiation_reply {task_id} <инструкция> --send — когда будете готовы отправить"
 
 
 def _recommendation_text(
@@ -1564,14 +1582,14 @@ def _product_url(task: Any) -> str:
 def _price_text(facts: dict[str, Any]) -> str:
     price = facts.get("price")
     if not _has_value(price):
-        return "unclear"
+        return "неизвестна"
     currency = facts.get("currency")
     if _has_value(currency):
         return f"{_fact_text(price)} {_fact_text(currency)}"
     return _fact_text(price)
 
 
-def _fact_text(value: Any, default: str = "not specified") -> str:
+def _fact_text(value: Any, default: str = "не указано") -> str:
     if not _has_value(value):
         return default
     if isinstance(value, (list, tuple, set)):
