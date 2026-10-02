@@ -257,8 +257,8 @@ class TranslationService:
             data = response.json()
             content = data["choices"][0]["message"]["content"]
             return _clean_ai_translation(content)
-        except Exception:
-            logger.exception("supplier_translation_openai_failed")
+        except Exception as exc:
+            logger.exception("supplier_translation_openai_failed exc_type=%s", exc.__class__.__name__)
             return None
 
     async def _translate_with_gemini(self, text: str, context: str | None = None) -> str | None:
@@ -316,7 +316,7 @@ class TranslationService:
                         )
                     return cleaned
                 except Exception as exc:
-                    logger.warning("supplier_translation_gemini_failed model=%s error=%s", model, sanitize_error(exc))
+                    logger.warning("supplier_translation_gemini_failed model=%s exc_type=%s error=%s", model, exc.__class__.__name__, sanitize_error(exc))
         return None
 
     def _fallback_translate(self, text: str) -> list[str]:

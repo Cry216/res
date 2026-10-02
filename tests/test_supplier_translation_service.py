@@ -1,10 +1,83 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from types import SimpleNamespace
+
+import httpx
 
 import app.services.supplier_chat.translation_service as translation_module
 from app.services.supplier_chat.translation_service import TranslationService
+
+_TRANSLATION_LOGGER = "app.services.supplier_chat.translation_service"
+
+
+class _TimeoutingAsyncClient:
+    """AsyncClient whose POST dies with an httpx read timeout.
+
+    Battle shape (task 4, 都是5元的基础运费的…): httpx timeout exceptions
+    stringify to an empty message, so only exc_type makes the failure mode
+    visible in the journal.
+    """
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        return None
+
+    async def __aenter__(self) -> "_TimeoutingAsyncClient":
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+    async def post(self, *args: object, **kwargs: object) -> object:
+        raise httpx.ReadTimeout("")
+
+
+def test_supplier_translation_gemini_failure_logs_exc_type(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(
+        translation_module,
+        "settings",
+        SimpleNamespace(openai_api_key="", gemini_api_key="test-key"),
+    )
+    monkeypatch.setattr(translation_module.httpx, "AsyncClient", _TimeoutingAsyncClient)
+
+    with caplog.at_level(logging.WARNING, logger=_TRANSLATION_LOGGER):
+        translated = asyncio.run(
+            TranslationService()._translate_with_gemini("都是5元的基础运费的，偏远地区20起步另算的")
+        )
+
+    assert translated is None
+    failure_lines = [
+        record.getMessage()
+        for record in caplog.records
+        if "supplier_translation_gemini_failed" in record.getMessage()
+    ]
+    assert failure_lines
+    assert all("exc_type=ReadTimeout" in line for line in failure_lines)
+    assert all(line.rstrip().endswith("error=") for line in failure_lines)
+
+
+def test_supplier_translation_openai_failure_logs_exc_type(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(
+        translation_module,
+        "settings",
+        SimpleNamespace(openai_api_key="test-key", gemini_api_key=""),
+    )
+    monkeypatch.setattr(translation_module.httpx, "AsyncClient", _TimeoutingAsyncClient)
+
+    with caplog.at_level(logging.ERROR, logger=_TRANSLATION_LOGGER):
+        translated = asyncio.run(
+            TranslationService()._translate_with_openai("都是5元的基础运费的，偏远地区20起步另算的")
+        )
+
+    assert translated is None
+    failure_lines = [
+        record.getMessage()
+        for record in caplog.records
+        if "supplier_translation_openai_failed" in record.getMessage()
+    ]
+    assert failure_lines
+    assert all("exc_type=ReadTimeout" in line for line in failure_lines)
 
 
 def test_supplier_translation_extracts_moq_price_photos_and_packaging() -> None:

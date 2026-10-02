@@ -57,6 +57,10 @@ from app.services.watch_1688_reply_service import (
     watch_1688_reply_service,
 )
 from app.services.local_owner_log_service import local_owner_log_service
+from app.services.supplier_message_planner import (
+    normalize_product_identity,
+    parse_strict_1688_product_identity,
+)
 from app.services.repair_1688_chat_url_service import (
     Repair1688ChatUrlOutcome,
     repair_1688_chat_url_service,
@@ -617,6 +621,25 @@ async def new_1688_request_handler(message: Message) -> None:
     product_url, conditions = parsed
     safe_conditions = sanitize_text(conditions, max_length=2000) or ""
 
+    # 2B-v4: same non-product URL gate as /negotiate_1688 — refuse BEFORE any
+    # task row is created, without waiting on the browser lock.
+    if _validate_negotiate_1688_product_url(product_url) is None:
+        await local_owner_log_service.log_audit_from_message(
+            message,
+            event_type="1688_buyer_new_invalid_product_url",
+            feature="automated_1688_negotiation",
+            command="/new",
+            status="blocked",
+            supplier_url=product_url,
+            safe_guard_result="invalid_input",
+        )
+        await message.answer(
+            "Пришли ссылку на конкретный товар: https://detail.1688.com/offer/…html — "
+            "ссылки на категории и витрины не подходят",
+            disable_web_page_preview=True,
+        )
+        return
+
     if _NEGOTIATE_1688_BROWSER_LOCK.locked():
         await local_owner_log_service.log_audit_from_message(
             message,
@@ -1082,6 +1105,22 @@ async def summary_1688_handler(message: Message) -> None:
     await message.answer(outcome.telegram_text, disable_web_page_preview=True)
 
 
+def _validate_negotiate_1688_product_url(product_url: str) -> object | None:
+    """Accept only a real 1688 product URL, in the send boundary's own terms.
+
+    Battle: a category ranking URL (air.1688.com/kapp/1688-global/sales/ranking,
+    task 3) was accepted at creation and the task could never send
+    (supplier_chat_url=None, chat_open_failed at 16 ms).  Run the same identity
+    chain the irreversible send boundary runs: normalize first, then strict-parse
+    the canonical product URL, so real product URLs with query params
+    (?offerId=…&spm=…) keep passing while category and showcase URLs are refused.
+    """
+    product_identity = normalize_product_identity(product_url)
+    if product_identity is None:
+        return None
+    return parse_strict_1688_product_identity(product_identity.normalized_url)
+
+
 @router.message(Command("negotiate_1688"))
 async def negotiate_1688_handler(message: Message) -> None:
     print("[TRACE] negotiate_1688 handler reached", flush=True)
@@ -1107,6 +1146,26 @@ async def negotiate_1688_handler(message: Message) -> None:
 
     product_url, conditions = parsed
     safe_conditions = sanitize_text(conditions, max_length=2000) or ""
+
+    # 2B-v4: refuse non-product URLs BEFORE creating any task row (a rejected
+    # URL must leave no negotiation task behind and must not wait on the
+    # browser lock).
+    if _validate_negotiate_1688_product_url(product_url) is None:
+        await local_owner_log_service.log_audit_from_message(
+            message,
+            event_type="1688_negotiation_invalid_product_url",
+            feature="automated_1688_negotiation",
+            command="/negotiate_1688",
+            status="blocked",
+            supplier_url=product_url,
+            safe_guard_result="invalid_input",
+        )
+        await message.answer(
+            "Пришли ссылку на конкретный товар: https://detail.1688.com/offer/…html — "
+            "ссылки на категории и витрины не подходят",
+            disable_web_page_preview=True,
+        )
+        return
 
     if _NEGOTIATE_1688_BROWSER_LOCK.locked():
         await local_owner_log_service.log_audit_from_message(

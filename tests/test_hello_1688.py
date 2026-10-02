@@ -11559,3 +11559,114 @@ def test_duplicate_matching_product_tab_is_closed_before_product_open(
     assert "[VISIBLE_1688] unused_start_tabs_closed_count=1" in output
     assert "[VISIBLE_1688] product_tab_handle=product_current" in output
     assert "[VISIBLE_1688] created_fresh_product_tab=false" in output
+
+
+# --- 2B-v4: video-noise-tolerant seller-card stability (task 7 battle) -------
+
+
+class _FakeWaitClock:
+    """Deterministic clock for the readiness wait loop (0.2 s per call)."""
+
+    def __init__(self, step: float = 0.2) -> None:
+        self._now = 0.0
+        self._step = step
+
+    def monotonic(self) -> float:
+        now = self._now
+        self._now += self._step
+        return now
+
+    def sleep(self, _seconds: float) -> None:
+        return None
+
+
+def _ready_seller_card_state(text: str) -> dict[str, object]:
+    return {
+        "element": object(),
+        "selectedSource": "seller_card_row",
+        "method": "seller_card_row",
+        "supplierCardVisible": True,
+        "sellerCardRow": {"detected": True, "resolution": "row", "anchors": {}},
+        "candidates": [],
+        "rect": {},
+        "text": text,
+    }
+
+
+_VIDEO_NOISE_SAMPLE_A = "主图视频\n有点小卡，请重试\n00:00 00:00\n关注\n零售价 18.80 元"
+_VIDEO_NOISE_SAMPLE_B = "主图视频\n主图视频\nretry Play\n00:01 00:01 有点小卡，请重试\n关注\n零售价 18.80 元"
+_REAL_CONTENT_SAMPLE_A = "关注\n零售价 18.80 元\n支持7天无理由退换"
+_REAL_CONTENT_SAMPLE_B = "关注\n零售价 25.00 元\n48小时内发货"
+
+
+def test_video_player_noise_normalizer_strips_only_known_noise() -> None:
+    normalized_noise_a = hello_module._strip_video_player_text_noise(_VIDEO_NOISE_SAMPLE_A)
+    normalized_noise_b = hello_module._strip_video_player_text_noise(_VIDEO_NOISE_SAMPLE_B)
+
+    # Both battle-shaped player renderings collapse to the same card text:
+    assert normalized_noise_a == normalized_noise_b == "主图视频\n关注\n零售价 18.80 元"
+    # Real content differences survive normalization:
+    assert hello_module._strip_video_player_text_noise(_REAL_CONTENT_SAMPLE_A) != (
+        hello_module._strip_video_player_text_noise(_REAL_CONTENT_SAMPLE_B)
+    )
+    # Letter-bounded tokens: real words containing "play" stay intact.
+    assert hello_module._strip_video_player_text_noise("Display 关注") == "Display 关注"
+    assert hello_module._strip_video_player_text_noise("") == ""
+
+
+def test_seller_card_wait_stabilizes_when_only_video_player_noise_mutates(monkeypatch) -> None:
+    samples = [_VIDEO_NOISE_SAMPLE_A, _VIDEO_NOISE_SAMPLE_B]
+
+    class VideoNoiseDriver:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def execute_script(self, script: str, *args: object) -> dict[str, object]:
+            assert script == hello_module._FIRST_CONTACT_PRODUCT_DIAGNOSTIC_CANDIDATE_SCAN_SCRIPT
+            assert args == (False,)
+            self.calls += 1
+            return _ready_seller_card_state(samples[(self.calls - 1) % len(samples)])
+
+    driver = VideoNoiseDriver()
+    monkeypatch.setattr(hello_module, "time", _FakeWaitClock())
+    assert hello_module._wait_for_supplier_chat_entry_ready(
+        driver,
+        visible_debug=False,
+        timeout_seconds=1.0,
+    ) is True
+    assert driver.calls == 2
+
+
+def test_seller_card_wait_breaks_when_real_card_content_changes(monkeypatch) -> None:
+    samples = [_REAL_CONTENT_SAMPLE_A, _REAL_CONTENT_SAMPLE_B]
+
+    class ChangingCardDriver:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def execute_script(self, script: str, *args: object) -> dict[str, object]:
+            self.calls += 1
+            return _ready_seller_card_state(samples[(self.calls - 1) % len(samples)])
+
+    driver = ChangingCardDriver()
+    monkeypatch.setattr(hello_module, "time", _FakeWaitClock())
+    assert hello_module._wait_for_supplier_chat_entry_ready(
+        driver,
+        visible_debug=False,
+        timeout_seconds=1.0,
+    ) is False
+    assert driver.calls >= 2
+
+
+def test_seller_card_wait_never_stabilizes_on_empty_card(monkeypatch) -> None:
+    class EmptyCardDriver:
+        def execute_script(self, script: str, *args: object) -> dict[str, object]:
+            return {}
+
+    driver = EmptyCardDriver()
+    monkeypatch.setattr(hello_module, "time", _FakeWaitClock())
+    assert hello_module._wait_for_supplier_chat_entry_ready(
+        driver,
+        visible_debug=False,
+        timeout_seconds=1.0,
+    ) is False

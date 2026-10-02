@@ -10059,6 +10059,52 @@ _SELLER_CARD_FOLLOW_EVIDENCE_MARKERS = (
 )
 
 
+# Auto-playing 主图视频 player chrome observed on product pages (battle: task 7,
+# offer 1042153061037): mutating «有点小卡，请重试», «retry», «Play» labels and
+# bare «00:00 00:00» counters made two observations of an unchanged card never
+# compare equal, so the send was refused with seller_card_not_ready.
+_SELLER_CARD_VIDEO_NOISE_FRAGMENTS = (
+    "有点小卡，请重试",
+    "有点小卡,请重试",
+)
+_SELLER_CARD_VIDEO_NOISE_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z])(?:retry|play)(?![A-Za-z])",
+    re.IGNORECASE,
+)
+_SELLER_CARD_VIDEO_TIMESTAMP_LINE_RE = re.compile(r"^(?:\s*\d{1,2}:\d{2})+\s*$")
+_SELLER_CARD_VIDEO_MARKER = "主图视频"
+
+
+def _strip_video_player_text_noise(text: str) -> str:
+    """Strip known 主图视频 player noise from a seller-card stability sample.
+
+    Removes exactly the known video-player chrome — noise phrases, standalone
+    retry/play labels (letter-bounded, so real text like «Display» survives),
+    timestamp-only lines, and duplicated 主图视频 markers — and nothing else:
+    any remaining difference between two samples still breaks stability, and
+    a genuinely absent/unloaded card never stabilizes.
+    """
+    kept_lines: list[str] = []
+    marker_seen = False
+    for raw_line in re.split(r"[\r\n]+", str(text or "")):
+        line = raw_line
+        for fragment in _SELLER_CARD_VIDEO_NOISE_FRAGMENTS:
+            line = line.replace(fragment, "")
+        line = _SELLER_CARD_VIDEO_NOISE_TOKEN_RE.sub(" ", line)
+        line = re.sub(r"\s+", " ", line).strip()
+        if not line or _SELLER_CARD_VIDEO_TIMESTAMP_LINE_RE.fullmatch(line):
+            continue
+        if _SELLER_CARD_VIDEO_MARKER in line:
+            if marker_seen:
+                line = line.replace(_SELLER_CARD_VIDEO_MARKER, " ")
+                line = re.sub(r"\s+", " ", line).strip()
+                if not line:
+                    continue
+            else:
+                marker_seen = True
+        kept_lines.append(line)
+    return "\n".join(kept_lines)
+
 def _seller_card_readiness_evidence(state: dict[str, Any]) -> tuple[bool, tuple[str, ...]]:
     """Return the trusted seller-card proof and its stable-observation key.
 
@@ -10111,7 +10157,7 @@ def _seller_card_readiness_evidence(state: dict[str, Any]) -> tuple[bool, tuple[
         selected_method,
         str(seller_card_row.get("resolution") or ""),
         json.dumps(seller_card_row.get("anchors") or {}, ensure_ascii=False, sort_keys=True),
-        str(state.get("text") or ""),
+        _strip_video_player_text_noise(str(state.get("text") or "")),
         _round_log_number(contact_rect.get("x", contact_rect.get("left", ""))),
         _round_log_number(contact_rect.get("y", contact_rect.get("top", ""))),
         _round_log_number(contact_rect.get("w", contact_rect.get("width", ""))),
