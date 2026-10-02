@@ -114,7 +114,6 @@ BROWSER_PROFILE_BUSY_MESSAGE = (
 CHROME_HEAVY_JOB_BUSY_MESSAGE = "Сейчас уже выполняется другая проверка 1688. Попробуйте чуть позже."
 CHROME_HEAVY_JOB_SEND_BUSY_MESSAGE = "Сейчас уже выполняется другая операция 1688. Попробуйте чуть позже."
 BROWSER_PROFILE_LOCK_BUSY_MESSAGE = "Бот сейчас проверяет этого поставщика. Попробуй ещё раз через минуту."
-BUYER_NOTIFY_EMPTY_EVERY = 5
 BUYER_VISIBLE_REQUEST_LIMIT = 5
 BUYER_RECENT_REQUEST_FETCH_LIMIT = 10
 BUYER_WATCH_LIMIT_REACHED_MESSAGE = (
@@ -705,7 +704,7 @@ async def new_1688_request_handler(message: Message) -> None:
             watch_result = await watch_1688_reply_service.enable_watch(
                 task_id=outcome.task_id,
                 telegram_user_id=telegram_id,
-                notify_empty=BUYER_NOTIFY_EMPTY_EVERY,
+                notify_empty=None,
             )
         except Exception as exc:
             logger.warning(
@@ -841,7 +840,7 @@ async def buyer_watch_handler(message: Message) -> None:
     outcome = await watch_1688_reply_service.enable_watch(
         task_id=task_id,
         telegram_user_id=_telegram_id(message),
-        notify_empty=BUYER_NOTIFY_EMPTY_EVERY,
+        notify_empty=None,
     )
     await message.answer(format_buyer_watch_result(outcome), disable_web_page_preview=True)
 
@@ -972,19 +971,20 @@ async def auto_1688_status_handler(message: Message) -> None:
 
 @router.message(Command("watch_1688"))
 async def watch_1688_handler(message: Message) -> None:
-    parsed = _parse_watch_1688_payload(_command_payload(message.text))
-    if parsed is None:
+    task_id = _parse_watch_1688_payload(_command_payload(message.text))
+    if task_id is None:
         await message.answer(
-            "Format: /watch_1688 <task_id> [notify_empty=N]\n"
-            "Example: /watch_1688 57 notify_empty=3"
+            "Format: /watch_1688 <task_id>\n"
+            "Example: /watch_1688 57"
         )
         return
 
-    task_id, notify_empty = parsed
+    # 3a-1a: event-only notifications for every watch — periodic
+    # still_waiting pings are retired, so the notify_empty knob is gone.
     outcome = await watch_1688_reply_service.enable_watch(
         task_id=task_id,
         telegram_user_id=_telegram_id(message),
-        notify_empty=notify_empty,
+        notify_empty=None,
     )
     await message.answer(
         format_watch_1688_command_result(outcome),
@@ -1351,23 +1351,13 @@ def _parse_owner_data_payload(payload: str) -> tuple[int, str] | None:
     return task_id, match.group(2).strip()
 
 
-def _parse_watch_1688_payload(payload: str) -> tuple[int, int | None] | None:
+def _parse_watch_1688_payload(payload: str) -> int | None:
+    # 3a-1a: task id only — the notify_empty knob is retired with the
+    # still_waiting pings it controlled.
     parts = (payload or "").strip().split()
-    if len(parts) not in {1, 2}:
+    if len(parts) != 1 or not parts[0].isdigit():
         return None
-    if not parts[0].isdigit():
-        return None
-    task_id = int(parts[0])
-    if len(parts) == 1:
-        return task_id, None
-
-    match = re.fullmatch(r"notify_empty=(\d+)", parts[1], flags=re.IGNORECASE)
-    if not match:
-        return None
-    notify_empty = int(match.group(1))
-    if notify_empty <= 0:
-        return None
-    return task_id, notify_empty
+    return int(parts[0])
 
 
 def _parse_check_1688_reply_payload(payload: str) -> tuple[int, bool] | None:

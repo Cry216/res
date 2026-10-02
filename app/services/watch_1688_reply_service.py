@@ -1179,14 +1179,12 @@ def _error_key_for_outcome(outcome: Check1688ReplyOutcome) -> str:
 
 
 def _notify_empty_for_watch(watch: Any | None) -> int | None:
-    value = getattr(watch, "notify_empty_every", None)
-    if value is None:
-        return None
-    try:
-        normalized = int(value)
-    except (TypeError, ValueError):
-        return None
-    return normalized if normalized > 0 else None
+    # 3a-1a: event-only notifications for EVERY watch (product decision
+    # 2026-10-02: "всех на умный режим").  Periodic still_waiting pings are
+    # retired, so persisted notify_empty_every values — including rows enabled
+    # before this change — are inert; the no_new_reply branch in run_once
+    # keeps its shape and simply never fires.
+    return None
 
 
 def _empty_count_for_watch(watch: Any | None) -> int:

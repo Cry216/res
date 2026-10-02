@@ -893,7 +893,7 @@ def test_new_with_link_routes_to_existing_flow_and_enables_buyer_defaults(monkey
                 "force": False,
             }
         ]
-        assert watch_service.enable_calls == [{"task_id": 81, "telegram_user_id": 42, "notify_empty": 5}]
+        assert watch_service.enable_calls == [{"task_id": 81, "telegram_user_id": 42, "notify_empty": None}]
         assert auto_calls == [{"task_id": 81, "telegram_user_id": 42, "enabled": True}]
         text = message.answers[0][0]
         assert "Заявка #81 создана." in text
@@ -962,7 +962,7 @@ def test_new_with_link_auto_watch_respects_watch_limit(monkeypatch) -> None:
         )
         await bot_module.new_1688_request_handler(message)
 
-        assert watch_service.enable_calls == [{"task_id": 81, "telegram_user_id": 42, "notify_empty": 5}]
+        assert watch_service.enable_calls == [{"task_id": 81, "telegram_user_id": 42, "notify_empty": None}]
         assert auto_calls == [{"task_id": 81, "telegram_user_id": 42, "enabled": True}]
         text = message.answers[0][0]
         assert BUYER_WATCH_LIMIT_MESSAGE in text
@@ -1006,7 +1006,7 @@ def test_watch_1688_handler_respects_watch_limit(monkeypatch) -> None:
     asyncio.run(run())
 
 
-def test_watch_1688_handler_accepts_notify_empty(monkeypatch) -> None:
+def test_watch_1688_handler_rejects_notify_empty_param(monkeypatch) -> None:
     async def run() -> None:
         fake_service = FakeCommandWatchService()
         monkeypatch.setattr(bot_module, "watch_1688_reply_service", fake_service)
@@ -1014,9 +1014,10 @@ def test_watch_1688_handler_accepts_notify_empty(monkeypatch) -> None:
         message = FakeMessage("/watch_1688 45 notify_empty=3", user_id=42)
         await bot_module.watch_1688_handler(message)
 
-        assert fake_service.enable_calls == [{"task_id": 45, "telegram_user_id": 42, "notify_empty": 3}]
-        assert "Status: watch_enabled" in message.answers[0][0]
-        assert "notify_empty=3" in message.answers[0][0]
+        # 3a-1a: the notify_empty knob is retired — the command only takes a
+        # task id, nothing is enabled, and the help shows the new format.
+        assert fake_service.enable_calls == []
+        assert "Format: /watch_1688 <task_id>" in message.answers[0][0]
 
     asyncio.run(run())
 
@@ -1029,7 +1030,7 @@ def test_buyer_watch_alias_respects_watch_limit(monkeypatch) -> None:
         message = FakeMessage("/watch 45", user_id=42)
         await bot_module.buyer_watch_handler(message)
 
-        assert fake_service.enable_calls == [{"task_id": 45, "telegram_user_id": 42, "notify_empty": 5}]
+        assert fake_service.enable_calls == [{"task_id": 45, "telegram_user_id": 42, "notify_empty": None}]
         text = message.answers[0][0]
         assert text == BUYER_WATCH_LIMIT_MESSAGE
         assert "MAX_ACTIVE_1688_WATCH_PER_USER" not in text
@@ -1047,7 +1048,7 @@ def test_buyer_watch_alias_enables_default_antispam_without_exposing_notify_empt
         message = FakeMessage("/watch 45", user_id=42)
         await bot_module.buyer_watch_handler(message)
 
-        assert fake_service.enable_calls == [{"task_id": 45, "telegram_user_id": 42, "notify_empty": 5}]
+        assert fake_service.enable_calls == [{"task_id": 45, "telegram_user_id": 42, "notify_empty": None}]
         text = message.answers[0][0]
         assert "Слежение включено для заявки #45." in text
         assert "Пустыми проверками спамить не буду." in text
@@ -1428,7 +1429,10 @@ def test_watch_1688_status_shows_current_user_watched_tasks(monkeypatch) -> None
         assert "Watched 1688 tasks:" in message.answers[0][0]
         assert "Task ID: 45" in message.answers[0][0]
         assert "Offer ID: 789" in message.answers[0][0]
-        assert "notify_empty=3" in message.answers[0][0]
+        # 3a-1a: persisted notify_empty_every=3 renders as off — the knob is
+        # inert, no watch ever pings on empty checks anymore.
+        assert "notify_empty=off" in message.answers[0][0]
+        assert "notify_empty=3" not in message.answers[0][0]
         assert "consecutive_empty_checks=2" in message.answers[0][0]
 
     asyncio.run(run())
@@ -2132,6 +2136,27 @@ def test_background_watcher_calls_check_service_for_watched_tasks(monkeypatch, c
         assert checker.calls == [_check_call()]
         assert "heavy_job_chrome_acquired chrome_job_type=watch_1688_reply task_id=45 user_id=42" in caplog.text
         assert "heavy_job_chrome_released chrome_job_type=watch_1688_reply task_id=45 user_id=42" in caplog.text
+
+    asyncio.run(run())
+
+
+def test_background_watcher_never_sends_still_waiting_even_with_persisted_notify_empty() -> None:
+    async def run() -> None:
+        # 3a-1a regression: a watch row enabled before the still_waiting
+        # retirement (notify_empty_every=5, counter already past the old
+        # threshold) must stay silent on empty checks — the battle spam
+        # (tasks 1/2, ~12 pings overnight) must never come back.
+        store = FakeWatchStore([_watch(notify_empty_every=5, consecutive_empty_checks=10)])
+        checker = FakeCheckService([_no_new_reply()])
+        service = _service(checker, store)
+        bot = FakeBot()
+
+        result = await service.run_once(bot=bot)
+
+        assert result.checked_count == 1
+        assert result.empty_notification_count == 0
+        assert bot.messages == []
+        assert store.mark_empty_calls == [1]
 
     asyncio.run(run())
 
@@ -2863,8 +2888,10 @@ def test_background_watcher_close_after_check_does_not_delete_profile_directory(
     asyncio.run(run())
 
 
-def test_background_watcher_notify_empty_third_empty_sends_heartbeat_and_resets() -> None:
+def test_background_watcher_notify_empty_never_sends_heartbeat() -> None:
     async def run() -> None:
+        # 3a-1a: even with a persisted notify_empty_every=3, empty checks stay
+        # silent — the still_waiting heartbeat is retired for every watch.
         store = FakeWatchStore([_watch(notify_empty_every=3)])
         checker = FakeCheckService([_no_new_reply(), _no_new_reply(), _no_new_reply()])
         bot = FakeBot()
@@ -2876,53 +2903,31 @@ def test_background_watcher_notify_empty_third_empty_sends_heartbeat_and_resets(
 
         assert first.empty_notification_count == 0
         assert second.empty_notification_count == 0
-        assert third.empty_notification_count == 1
-        assert bot.messages == [
-            {
-                "chat_id": 42,
-                "text": (
-                    "Task ID: 45\n"
-                    "Status: still_waiting\n"
-                    "Checked 3 times. No new supplier reply yet.\n\n"
-                    "No message was sent to the supplier."
-                ),
-                "kwargs": {"disable_web_page_preview": True},
-            }
-        ]
+        assert third.empty_notification_count == 0
+        assert bot.messages == []
         assert store.mark_empty_calls == [1, 1, 1]
-        assert store.reset_empty_calls == [1]
-        assert store.watches[0].consecutive_empty_checks == 0
+        assert store.reset_empty_calls == []
+        assert store.watches[0].consecutive_empty_checks == 3
 
     asyncio.run(run())
 
 
-def test_background_watcher_buyer_default_fifth_empty_sends_heartbeat_and_resets() -> None:
+def test_background_watcher_buyer_default_never_sends_heartbeat() -> None:
     async def run() -> None:
+        # 3a-1a: the buyer default row (notify_empty_every=5) never pings —
+        # the 5th empty check stays silent like every other one.
         store = FakeWatchStore([_watch(notify_empty_every=5)])
-        checker = FakeCheckService(
-            [_no_new_reply(), _no_new_reply(), _no_new_reply(), _no_new_reply(), _no_new_reply()]
-        )
+        checker = FakeCheckService([_no_new_reply() for _ in range(5)])
         bot = FakeBot()
         service = _service(checker, store)
 
         results = [await service.run_once(bot=bot) for _ in range(5)]
 
-        assert [result.empty_notification_count for result in results] == [0, 0, 0, 0, 1]
-        assert bot.messages == [
-            {
-                "chat_id": 42,
-                "text": (
-                    "Task ID: 45\n"
-                    "Status: still_waiting\n"
-                    "Checked 5 times. No new supplier reply yet.\n\n"
-                    "No message was sent to the supplier."
-                ),
-                "kwargs": {"disable_web_page_preview": True},
-            }
-        ]
+        assert [result.empty_notification_count for result in results] == [0, 0, 0, 0, 0]
+        assert bot.messages == []
         assert store.mark_empty_calls == [1, 1, 1, 1, 1]
-        assert store.reset_empty_calls == [1]
-        assert store.watches[0].consecutive_empty_checks == 0
+        assert store.reset_empty_calls == []
+        assert store.watches[0].consecutive_empty_checks == 5
 
     asyncio.run(run())
 
