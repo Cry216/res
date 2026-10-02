@@ -525,7 +525,8 @@ async def test_watcher_never_calls_send_service_even_when_legacy_auto_flag_is_se
             telegram_user_id=105,
         )
         assert status == "needs_approval"
-        assert "No message was sent" in text
+        # 3a-1b: client-facing RU text replaced the English service wording.
+        assert "Ничего не отправлено" in text
 
 
 @_run_async

@@ -7,10 +7,16 @@ import re
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, unquote, urlparse
 
-from aiogram import Router
+from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    CallbackQuery,
+    ForceReply,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 from app.bot.deal_brief import draft_matches_sent_outbound_text, format_1688_deal_brief
 from app.core.config import (
@@ -28,6 +34,7 @@ from app.db.repositories import (
     list_active_1688_reply_watches,
     list_auto_1688_tasks_for_user,
     list_negotiation_tasks_for_user,
+    save_pending_1688_reply_suggestion,
     set_1688_auto_mode,
     save_negotiation_memory,
     set_task_negotiation_autonomy_mode_override,
@@ -518,6 +525,47 @@ async def negotiation_mode_handler(message: Message) -> None:
     await message.answer(format_negotiation_mode_result(resolution, task_id=task_id), disable_web_page_preview=True)
 
 
+async def _send_latest_pending_reply_core(
+    *,
+    task_id: int,
+    telegram_user_id: int,
+) -> tuple[Send1688ReplyOutcome | None, str | None]:
+    """Shared approval+send flow for /send_1688_reply and the notification
+    [Отправить] button (3a-1b).  Returns (outcome, error_kind); error_kind is
+    "browser_lock" / "chrome_busy" when the flow never started, so callers
+    keep their own busy-side texts and audit shapes.
+    """
+    if _NEGOTIATE_1688_BROWSER_LOCK.locked():
+        return None, "browser_lock"
+    await _NEGOTIATE_1688_BROWSER_LOCK.acquire()
+    try:
+        chrome_lease = await chrome_heavy_job_guard.try_acquire(
+            chrome_job_type="manual_send_1688_reply",
+            task_id=task_id,
+            user_id=telegram_user_id,
+        )
+        if chrome_lease is None:
+            return None, "chrome_busy"
+
+        try:
+            approval = await issue_pending_1688_send_approval(
+                task_id=task_id,
+                telegram_user_id=telegram_user_id,
+            )
+            outcome = await send_1688_reply_service.send_latest_pending_reply(
+                task_id=task_id,
+                telegram_user_id=telegram_user_id,
+                approval_token=getattr(approval, "approval_token", None),
+                approval_revision=getattr(approval, "draft_revision", None),
+                approval_draft_hash=getattr(approval, "draft_hash", None),
+            )
+        finally:
+            chrome_lease.release()
+    finally:
+        _NEGOTIATE_1688_BROWSER_LOCK.release()
+    return outcome, None
+
+
 @router.message(Command("send_1688_reply"))
 async def send_1688_reply_handler(message: Message) -> None:
     task_id = _parse_task_id(_command_payload(message.text))
@@ -528,7 +576,12 @@ async def send_1688_reply_handler(message: Message) -> None:
         )
         return
 
-    if _NEGOTIATE_1688_BROWSER_LOCK.locked():
+    user_id = _telegram_id(message)
+    outcome, error_kind = await _send_latest_pending_reply_core(
+        task_id=task_id,
+        telegram_user_id=user_id,
+    )
+    if error_kind == "browser_lock":
         await local_owner_log_service.log_audit_from_message(
             message,
             event_type="1688_pending_reply_send_blocked",
@@ -547,35 +600,9 @@ async def send_1688_reply_handler(message: Message) -> None:
             disable_web_page_preview=True,
         )
         return
-
-    await _NEGOTIATE_1688_BROWSER_LOCK.acquire()
-    try:
-        user_id = _telegram_id(message)
-        chrome_lease = await chrome_heavy_job_guard.try_acquire(
-            chrome_job_type="manual_send_1688_reply",
-            task_id=task_id,
-            user_id=user_id,
-        )
-        if chrome_lease is None:
-            await message.answer(CHROME_HEAVY_JOB_SEND_BUSY_MESSAGE)
-            return
-
-        try:
-            approval = await issue_pending_1688_send_approval(
-                task_id=task_id,
-                telegram_user_id=user_id,
-            )
-            outcome = await send_1688_reply_service.send_latest_pending_reply(
-                task_id=task_id,
-                telegram_user_id=user_id,
-                approval_token=getattr(approval, "approval_token", None),
-                approval_revision=getattr(approval, "draft_revision", None),
-                approval_draft_hash=getattr(approval, "draft_hash", None),
-            )
-        finally:
-            chrome_lease.release()
-    finally:
-        _NEGOTIATE_1688_BROWSER_LOCK.release()
+    if error_kind == "chrome_busy" or outcome is None:
+        await message.answer(CHROME_HEAVY_JOB_SEND_BUSY_MESSAGE)
+        return
 
     await local_owner_log_service.log_audit_from_message(
         message,
@@ -597,6 +624,245 @@ async def send_1688_reply_handler(message: Message) -> None:
         },
     )
     await message.answer(format_send_1688_reply_result(outcome), disable_web_page_preview=True)
+
+
+# --- 3a-1b: notification buttons -------------------------------------------
+#
+# The draft notification carries [Отправить][Изменить][Стоп].  Every press
+# re-validates the pending draft server-side (approval token/revision/hash),
+# so a stale keyboard can never send an outdated or already-sent text.
+
+_WATCH_EDIT_ASK_PREFIX = "Напишите ваш ответ поставщику одним сообщением (заявка #"
+
+
+def _task_id_from_callback_data(data: str | None) -> int | None:
+    value = str(data or "").split(":", 1)[-1].strip()
+    if not value.isdigit():
+        return None
+    return int(value)
+
+
+async def _clear_notification_buttons(callback: CallbackQuery) -> None:
+    # Best effort: the notification keyboard is single-use in practice, so a
+    # completed action removes the buttons; failures (old message, edits)
+    # never block the flow.
+    message = callback.message
+    if message is None:
+        return
+    try:
+        await message.edit_reply_markup(reply_markup=None)
+    except Exception as exc:
+        logger.warning(
+            "watch_button_keyboard_cleanup_failed chat_id=%s error=%s",
+            getattr(message, "chat", None) and message.chat.id,
+            sanitize_text(str(exc), max_length=200) or exc.__class__.__name__,
+        )
+
+
+def _watch_button_send_result_text(outcome: Send1688ReplyOutcome) -> str:
+    task_id = getattr(outcome, "task_id", "?")
+    if getattr(outcome, "sent", False):
+        return f"✅ Отправил поставщику по заявке #{task_id}."
+    final_result = str(getattr(outcome, "final_result", None) or "")
+    if final_result == "draft_already_sent":
+        return f"Этот черновик по заявке #{task_id} уже был отправлен — повторно не отправлял."
+    if final_result == "no_pending_reply":
+        return (
+            f"Черновик по заявке #{task_id} уже неактуален (устарел или отправлен). "
+            "Ничего не отправлял — свежий придёт с ответом поставщика."
+        )
+    if final_result == "browser_profile_busy" or str(getattr(outcome, "error", None) or "") == "browser_profile_busy":
+        return "Профиль 1688 сейчас занят другим действием. Нажмите кнопку ещё раз через пару минут — ничего не отправлено."
+    return (
+        f"Не смог отправить по заявке #{task_id} — ничего не отправлено. "
+        "Нажмите кнопку ещё раз через пару минут."
+    )
+
+
+@router.callback_query(F.data.startswith("watch_send:"))
+async def watch_send_callback(callback: CallbackQuery) -> None:
+    task_id = _task_id_from_callback_data(callback.data)
+    if task_id is None:
+        await callback.answer("Некорректная кнопка", show_alert=True)
+        return
+
+    from_user = callback.from_user
+    user_id = int(getattr(from_user, "id", 0) or 0)
+    await callback.answer("Отправляю поставщику…", show_alert=False)
+    outcome, error_kind = await _send_latest_pending_reply_core(
+        task_id=task_id,
+        telegram_user_id=user_id,
+    )
+    if error_kind == "browser_lock":
+        text = (
+            "Сейчас уже выполняется другая операция с браузером 1688 — "
+            "нажмите кнопку ещё раз через пару минут. Ничего не отправлено."
+        )
+    elif error_kind == "chrome_busy" or outcome is None:
+        text = CHROME_HEAVY_JOB_SEND_BUSY_MESSAGE
+    else:
+        text = _watch_button_send_result_text(outcome)
+
+    await local_owner_log_service.log_audit(
+        telegram_user_id=user_id,
+        telegram_username=getattr(from_user, "username", None),
+        event_type="1688_pending_reply_send_completed",
+        feature="automated_1688_negotiation",
+        command="watch_send_button",
+        status=str(getattr(outcome, "final_result", None) or error_kind or "unknown"),
+        mode="inline_button",
+        safe_guard_result="human_approved_send" if getattr(outcome, "sent", False) else "not_sent",
+        sanitized_error=getattr(outcome, "error", None),
+        metadata={
+            "task_id": task_id,
+            "final_result": getattr(outcome, "final_result", None),
+            "sent": getattr(outcome, "sent", False),
+        },
+    )
+    await _clear_notification_buttons(callback)
+    if callback.message is not None:
+        await callback.message.answer(text, disable_web_page_preview=True)
+
+
+@router.callback_query(F.data.startswith("watch_edit:"))
+async def watch_edit_callback(callback: CallbackQuery) -> None:
+    task_id = _task_id_from_callback_data(callback.data)
+    if task_id is None:
+        await callback.answer("Некорректная кнопка", show_alert=True)
+        return
+
+    from_user = callback.from_user
+    user_id = int(getattr(from_user, "id", 0) or 0)
+    _task, pending = await get_valid_pending_1688_reply_suggestion(
+        task_id=task_id,
+        telegram_user_id=user_id,
+    )
+    if pending is None:
+        await callback.answer(
+            "Черновик по этой заявке уже устарел — свежий придёт с следующим ответом поставщика.",
+            show_alert=True,
+        )
+        return
+
+    await callback.answer()
+    if callback.message is not None:
+        await callback.message.answer(
+            f"{_WATCH_EDIT_ASK_PREFIX}{task_id}). "
+            "Он заменит черновик; отправка — только после нажатия «Отправить».",
+            reply_markup=ForceReply(selective=True),
+            disable_web_page_preview=True,
+        )
+
+
+@router.message(F.reply_to_message, F.reply_to_message.text.startswith(_WATCH_EDIT_ASK_PREFIX))
+async def watch_edit_text_handler(message: Message) -> None:
+    reply_marker = str(getattr(message.reply_to_message, "text", None) or "")
+    marker_match = re.search(r"\(заявка #(\d+)\)", reply_marker)
+    task_id = int(marker_match.group(1)) if marker_match else None
+    new_text = (message.text or "").strip()
+    user_id = _telegram_id(message)
+    if task_id is None or not new_text:
+        await message.answer(
+            "Не понял текст — напишите ваш ответ поставщику одним сообщением, "
+            "отвечая на запрос черновика."
+        )
+        return
+
+    _task, pending = await get_valid_pending_1688_reply_suggestion(
+        task_id=task_id,
+        telegram_user_id=user_id,
+    )
+    if pending is None:
+        await message.answer(
+            f"Черновик по заявке #{task_id} уже устарел — сохранить ваш текст нельзя. "
+            "Свежий черновик придёт с следующим ответом поставщика."
+        )
+        return
+
+    saved = await save_pending_1688_reply_suggestion(
+        task_id=task_id,
+        telegram_user_id=user_id,
+        suggested_reply_text=new_text,
+        supplier_message_hash=pending.get("supplier_message_hash"),
+        supplier_reply_text=pending.get("supplier_reply_text"),
+        supplier_messages=pending.get("supplier_messages"),
+        draft_kind=str(pending.get("draft_kind") or "reply"),
+        target_url=pending.get("target_url"),
+        source_provenance=pending.get("source_provenance"),
+        canonical_state_revision=pending.get("canonical_state_revision"),
+    )
+    if saved is None:
+        await message.answer(
+            f"Не смог сохранить текст по заявке #{task_id} — попробуйте ещё раз."
+        )
+        return
+
+    await local_owner_log_service.log_audit(
+        telegram_user_id=user_id,
+        telegram_username=_username(message),
+        event_type="1688_watch_reply_edited",
+        feature="automated_1688_negotiation",
+        command="watch_edit_button",
+        status="edited",
+        mode="inline_button",
+        safe_guard_result="not_sent",
+        metadata={
+            "task_id": task_id,
+            "draft_revision": saved.get("draft_revision"),
+            "text_chars": len(new_text),
+        },
+    )
+    await message.answer(
+        f"Записал ваш текст по заявке #{task_id} — черновик обновлён. "
+        "Кнопкой «Отправить» отправлю его как есть.",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="Отправить", callback_data=f"watch_send:{task_id}"),
+                    InlineKeyboardButton(text="Изменить", callback_data=f"watch_edit:{task_id}"),
+                    InlineKeyboardButton(text="Стоп", callback_data=f"watch_stop:{task_id}"),
+                ]
+            ]
+        ),
+        disable_web_page_preview=True,
+    )
+
+
+@router.callback_query(F.data.startswith("watch_stop:"))
+async def watch_stop_callback(callback: CallbackQuery) -> None:
+    task_id = _task_id_from_callback_data(callback.data)
+    if task_id is None:
+        await callback.answer("Некорректная кнопка", show_alert=True)
+        return
+
+    from_user = callback.from_user
+    user_id = int(getattr(from_user, "id", 0) or 0)
+    result = await watch_1688_reply_service.disable_watch(
+        task_id=task_id,
+        telegram_user_id=user_id,
+    )
+    await local_owner_log_service.log_audit(
+        telegram_user_id=user_id,
+        telegram_username=getattr(from_user, "username", None),
+        event_type="1688_watch_stopped",
+        feature="automated_1688_negotiation",
+        command="watch_stop_button",
+        status=str(getattr(result, "status", None) or "unknown"),
+        mode="inline_button",
+        safe_guard_result="not_applicable",
+        metadata={"task_id": task_id},
+    )
+    await callback.answer()
+    await _clear_notification_buttons(callback)
+    if callback.message is not None:
+        if getattr(result, "status", None) == "watch_disabled":
+            text = (
+                f"Остановил слежку по заявке #{task_id} — ответ поставщика больше не придет уведомлением. "
+                f"Включить снова: /watch {task_id}."
+            )
+        else:
+            text = f"Эта заявка (# {task_id}) уже не под слежкой."
+        await callback.message.answer(text, disable_web_page_preview=True)
 
 
 @router.message(Command("new"))

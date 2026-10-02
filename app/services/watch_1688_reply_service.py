@@ -4,9 +4,12 @@ import asyncio
 import hashlib
 import logging
 from dataclasses import dataclass
+from datetime import datetime
 from os import getenv
 from typing import Any, Protocol
 from urllib.parse import parse_qs, unquote, urlparse
+
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from app.core.config import get_watch_1688_reply_interval_seconds, settings
 from app.db.repositories import (
@@ -350,6 +353,11 @@ class Watch1688ReplyService:
                         bot=bot,
                         chat_id=telegram_user_id,
                         text=notification_text,
+                        reply_markup=(
+                            _draft_action_reply_markup(outcome.task_id)
+                            if outcome.suggested_reply_saved is True
+                            else None
+                        ),
                     )
                     if sent:
                         notification_count += 1
@@ -456,9 +464,33 @@ class Watch1688ReplyService:
             except Exception as exc:
                 logger.warning("watch_1688_reply_loop_failed error=%s", sanitize_error(exc) or exc.__class__.__name__)
 
-    async def _send_message(self, *, bot: WatchBot, chat_id: int, text: str) -> bool:
+    async def _send_message(
+        self,
+        *,
+        bot: WatchBot,
+        chat_id: int,
+        text: str,
+        reply_markup: Any | None = None,
+    ) -> bool:
+        # 3a-1b quiet hours: night ticks keep READING the supplier chat (the
+        # notification-hash dedup acts as the queue — nothing is lost), but
+        # Telegram pushes are deferred to the first tick after the window,
+        # which delivers one morning digest per task.
+        if _in_watch_quiet_hours():
+            logger.info(
+                "watch_1688_reply_push_deferred_quiet_hours chat_id=%s window=%02d:00-%02d:00",
+                chat_id,
+                WATCH_QUIET_HOURS_START_HOUR,
+                WATCH_QUIET_HOURS_END_HOUR,
+            )
+            return False
         try:
-            await bot.send_message(chat_id=chat_id, text=text, disable_web_page_preview=True)
+            await bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                disable_web_page_preview=True,
+                reply_markup=reply_markup,
+            )
             return True
         except Exception as exc:
             logger.warning("watch_1688_reply_telegram_send_failed chat_id=%s error=%s", chat_id, sanitize_error(exc))
@@ -678,30 +710,33 @@ class Watch1688ReplyService:
 
 
 def format_watch_1688_reply_notification(outcome: Check1688ReplyOutcome) -> str:
-    supplier = outcome.supplier_name or "unknown"
+    """Client-facing (Russian) notification: supplier replied, draft ready.
+
+    The `reason` operator diagnostics stay in the journal; the client sees
+    plain language only.  Buttons are attached by the run loop when a
+    draft is saved.
+    """
+    supplier = outcome.supplier_name or "неизвестный поставщик"
     offer_id = outcome.offer_id or "unknown"
-    translation = outcome.translation_ru or "translation_failed=true"
-    summary = outcome.summary_ru or "summary_unavailable"
+    translation = outcome.translation_ru or "Перевод недоступен — попробую ещё раз при следующей проверке."
+    summary = outcome.summary_ru or "Краткое содержание недоступно."
     suggested_reply = _authoritative_watch_draft_text(outcome.suggested_reply_zh)
     draft_section = (
-        "Suggested reply:\n"
+        "Черновик вашего ответа:\n"
         f"{suggested_reply}\n\n"
         if suggested_reply
-        else "No integrity-valid supplier draft is available.\n\n"
+        else "Готового черновика пока нет — бот подготовит его после проверки данных заявки.\n\n"
     )
     return (
-        "1688 watch mode found a new supplier reply.\n\n"
-        f"Task ID: {outcome.task_id}\n"
-        f"Supplier: {supplier}\n"
-        f"Offer ID: {offer_id}\n\n"
-        "Original supplier reply:\n"
+        f"Поставщик ответил по заявке #{outcome.task_id} ({supplier}, товар {offer_id}).\n\n"
+        "Ответ поставщика:\n"
         f"{outcome.original_text or ''}\n\n"
-        "Translation:\n"
+        "Перевод:\n"
         f"{translation}\n\n"
-        "Summary:\n"
+        "Кратко:\n"
         f"{summary}\n\n"
         f"{draft_section}"
-        "This is only a draft. Nothing was sent."
+        "Пока ничего не отправлено."
     )
 
 
@@ -731,21 +766,28 @@ def format_watch_1688_needs_approval_notification(
     message: str,
     reason: str,
 ) -> str:
+    """Client-facing (Russian) notification: draft saved, awaiting approval.
+
+    `reason` is kept for call-site stability (operator diagnostics stay in
+    the journal), but is no longer rendered into the client text.
+    """
     suggested_reply = _authoritative_watch_draft_text(message)
-    approval = (
-        f"No message was sent. Use /send_1688_reply {outcome.task_id} to approve manually."
-        if suggested_reply
-        else "No message was sent. No integrity-valid draft is available to approve."
-    )
+    supplier = _supplier_name_for_outcome(outcome)
+    if suggested_reply:
+        return (
+            f"Поставщик ответил по заявке #{outcome.task_id} ({supplier}).\n\n"
+            "Ответ поставщика:\n"
+            f"{_clean_text(outcome.original_text)}\n\n"
+            "Черновик вашего ответа:\n"
+            f"{suggested_reply}\n\n"
+            "Ничего не отправлено — черновик ждёт подтверждения кнопкой ниже."
+        )
     return (
-        f"Task ID: {outcome.task_id}\n"
-        "Status: needs_approval\n"
-        f"Supplier: {_supplier_name_for_outcome(outcome)}\n"
-        f"Offer ID: {_offer_id_for_outcome(outcome)}\n\n"
-        f"Supplier reply: {_clean_text(outcome.original_text)}\n\n"
-        f"Suggested reply: {suggested_reply or 'not available'}\n\n"
-        f"Reason: {_one_line(reason)}\n\n"
-        f"{approval}"
+        f"Поставщик ответил по заявке #{outcome.task_id} ({supplier}).\n\n"
+        "Ответ поставщика:\n"
+        f"{_clean_text(outcome.original_text)}\n\n"
+        "Готового черновика нет — бот подготовит его при следующей проверке.\n"
+        "Ничего не отправлено."
     )
 
 
@@ -1176,6 +1218,37 @@ def _one_line(value: Any) -> str:
 def _error_key_for_outcome(outcome: Check1688ReplyOutcome) -> str:
     reason = (outcome.error or outcome.final_result or "unknown").strip()
     return f"{outcome.final_result}:{reason}"[:255]
+
+
+# 3a-1b: client-facing quiet hours.  Watch ticks keep RUNNING inside the
+# window (chat reading continues, nothing is lost), but Telegram pushes are
+# deferred to the first tick after the window ends.  v1 = fixed server-time
+# window as a global constant (server runs in the client's timezone).
+WATCH_QUIET_HOURS_START_HOUR = 22
+WATCH_QUIET_HOURS_END_HOUR = 8
+
+
+def _in_watch_quiet_hours_at(hour: int) -> bool:
+    return hour >= WATCH_QUIET_HOURS_START_HOUR or hour < WATCH_QUIET_HOURS_END_HOUR
+
+
+def _in_watch_quiet_hours(now: datetime | None = None) -> bool:
+    return _in_watch_quiet_hours_at((now or datetime.now()).hour)
+
+
+def _draft_action_reply_markup(task_id: int) -> InlineKeyboardMarkup:
+    # Buttons on a saved-draft notification.  The send path re-validates the
+    # pending draft server-side on every press, so a stale keyboard can never
+    # send an outdated or already-sent text.
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="Отправить", callback_data=f"watch_send:{task_id}"),
+                InlineKeyboardButton(text="Изменить", callback_data=f"watch_edit:{task_id}"),
+                InlineKeyboardButton(text="Стоп", callback_data=f"watch_stop:{task_id}"),
+            ]
+        ]
+    )
 
 
 def _notify_empty_for_watch(watch: Any | None) -> int | None:

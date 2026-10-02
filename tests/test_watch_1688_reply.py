@@ -65,6 +65,15 @@ class FakeMessage:
         self.answers.append((text, kwargs))
 
 
+@pytest.fixture(autouse=True)
+def _watch_pushes_outside_quiet_hours(monkeypatch):
+    """Deterministic suite: default every test to outside the quiet window.
+
+    3a-1b quiet-hours tests re-patch _in_watch_quiet_hours explicitly.
+    """
+    monkeypatch.setattr(watch_module, "_in_watch_quiet_hours", lambda now=None: False)
+
+
 class FakeCommandWatchService:
     interval_seconds = 30
 
@@ -2747,7 +2756,7 @@ def _retired_test_background_watcher_guard_blocks_in_flight_stop_before_browser_
             }
         ]
         text = bot.messages[0]["text"]
-        assert "Status: needs_approval" in text
+        assert "Ничего не отправлено" in text
         assert "Status: auto_sent" not in text
         assert "Автоотправка отменена: заявка уже остановлена или автоответы выключены." in text
 
@@ -2983,14 +2992,12 @@ def test_background_watcher_reply_found_sends_one_telegram_notification() -> Non
         assert result.notification_count == 1
         assert len(bot.messages) == 1
         text = bot.messages[0]["text"]
-        assert "Task ID: 45" in text
-        assert "Supplier: SupplierX" in text
-        assert "Offer ID: 789" in text
-        assert "Original supplier reply:" in text
-        assert "Translation:" in text
-        assert "Summary:" in text
-        assert "Suggested reply:" in text
-        assert "This is only a draft. Nothing was sent." in text
+        assert "Поставщик ответил по заявке #45 (SupplierX, товар 789)." in text
+        assert "Ответ поставщика:" in text
+        assert "Перевод:" in text
+        assert "Кратко:" in text
+        assert "Черновик вашего ответа:" in text
+        assert "Пока ничего не отправлено." in text
         assert store.mark_notified_calls == [{"watch_id": 1, "supplier_message_hash": "reply-hash-1"}]
         assert store.watches[0].consecutive_empty_checks == 0
 
@@ -3035,8 +3042,8 @@ def test_background_watcher_reply_found_can_save_suggested_reply_without_supplie
             }
         ]
         assert len(bot.messages) == 1
-        assert "Suggested reply:" in bot.messages[0]["text"]
-        assert "This is only a draft. Nothing was sent." in bot.messages[0]["text"]
+        assert "Черновик вашего ответа:" in bot.messages[0]["text"]
+        assert "Ничего не отправлено" in bot.messages[0]["text"]
 
     asyncio.run(run())
 
@@ -3139,8 +3146,8 @@ def test_background_watcher_auto_disabled_reply_found_keeps_existing_draft_behav
         assert result.needs_approval_count == 0
         assert checker.calls == [_check_call()]
         assert len(bot.messages) == 1
-        assert "Suggested reply:" in bot.messages[0]["text"]
-        assert "This is only a draft. Nothing was sent." in bot.messages[0]["text"]
+        assert "Черновик вашего ответа:" in bot.messages[0]["text"]
+        assert "Ничего не отправлено" in bot.messages[0]["text"]
         assert store.mark_notified_calls == [{"watch_id": 1, "supplier_message_hash": "reply-hash-1"}]
 
     asyncio.run(run())
@@ -3175,7 +3182,8 @@ def test_background_watcher_fails_closed_when_canonical_state_is_unavailable() -
         assert result.needs_approval_count == 1
         assert pause_calls[0]["negotiation_status"] == "canonical_state_unavailable"
         text = bot.messages[0]["text"]
-        assert "canonical negotiation state is unavailable or invalid" in text
+        assert "canonical negotiation state" not in text
+        assert "Ничего не отправлено" in text
         assert "STALE_DRAFT_SHOULD_NOT_APPEAR" not in text
         assert "/send_1688_reply" not in text
 
@@ -3212,7 +3220,8 @@ def test_background_watcher_pauses_auto_when_canonical_status_is_invalid() -> No
         assert result.needs_approval_count == 1
         assert pause_calls[0]["negotiation_status"] == "canonical_status_invalid"
         text = bot.messages[0]["text"]
-        assert "canonical negotiation status is missing or invalid" in text
+        assert "canonical negotiation status" not in text
+        assert "Ничего не отправлено" in text
         assert "STALE_DRAFT_SHOULD_NOT_APPEAR" not in text
         assert "/send_1688_reply" not in text
 
@@ -3298,7 +3307,7 @@ def test_background_watcher_uses_canonical_conflict_and_deferred_operational_out
 
         assert actionable_result.needs_approval_count == 0
         assert "Status: waiting_supplier" not in actionable_bot.messages[0]["text"]
-        assert "This is only a draft. Nothing was sent." in actionable_bot.messages[0]["text"]
+        assert "Пока ничего не отправлено." in actionable_bot.messages[0]["text"]
 
     asyncio.run(run())
 
@@ -3332,7 +3341,7 @@ def test_background_watcher_needs_review_with_aggressive_flag_still_does_not_sen
         assert result.auto_sent_count == 0
         assert result.needs_approval_count == 1
         assert pause_calls == []
-        assert "automatic sending is disabled until the safety classifier is implemented" in bot.messages[0]["text"]
+        assert "Ничего не отправлено — черновик ждёт подтверждения кнопкой ниже." in bot.messages[0]["text"]
 
     asyncio.run(run())
 
@@ -4368,5 +4377,362 @@ def _retired_test_background_watcher_auto_send_browser_errors_do_not_mark_pendin
         assert "Status: needs_approval" in text
         assert f"Reason: {expected_result}" in text
         await engine.dispose()
+
+    asyncio.run(run())
+
+
+# --- 3a-1b: quiet hours, draft action buttons, watch callbacks ---------------
+
+
+def test_watch_quiet_hours_window_boundaries() -> None:
+    # The autouse fixture patches _in_watch_quiet_hours (clock wrapper), so
+    # this test asserts the pure hour logic directly.
+    assert watch_module._in_watch_quiet_hours_at(21) is False
+    assert watch_module._in_watch_quiet_hours_at(22) is True
+    assert watch_module._in_watch_quiet_hours_at(3) is True
+    assert watch_module._in_watch_quiet_hours_at(7) is True
+    assert watch_module._in_watch_quiet_hours_at(8) is False
+
+
+def test_background_watcher_defers_reply_push_during_quiet_hours_and_sends_after_window(
+    monkeypatch,
+) -> None:
+    async def run() -> None:
+        store = FakeWatchStore([_watch()])
+        checker = FakeCheckService([_reply_found(), _reply_found(hash_value="reply-hash-2")])
+        service = _service(checker, store)
+        bot = FakeBot()
+
+        monkeypatch.setattr(watch_module, "_in_watch_quiet_hours", lambda now=None: True)
+        night_result = await service.run_once(bot=bot)
+
+        # Nothing is sent and nothing is marked notified: the reply-hash dedup
+        # keeps the event queued for the first tick after the window.
+        assert night_result.notification_count == 0
+        assert bot.messages == []
+        assert store.mark_notified_calls == []
+
+        monkeypatch.setattr(watch_module, "_in_watch_quiet_hours", lambda now=None: False)
+        morning_result = await service.run_once(bot=bot)
+
+        assert morning_result.notification_count == 1
+        assert len(bot.messages) == 1
+        assert "Пока ничего не отправлено." in bot.messages[0]["text"]
+        assert store.mark_notified_calls == [
+            {"watch_id": 1, "supplier_message_hash": "reply-hash-2"}
+        ]
+
+    asyncio.run(run())
+
+
+def test_background_watcher_attaches_draft_action_buttons_when_reply_saved() -> None:
+    async def run() -> None:
+        store = FakeWatchStore([_watch()])
+        checker = FakeCheckService([_reply_found(suggested_reply_saved=True)])
+        service = _service(checker, store)
+        bot = FakeBot()
+
+        result = await service.run_once(bot=bot)
+
+        assert result.notification_count == 1
+        markup = bot.messages[0]["kwargs"]["reply_markup"]
+        assert [button.text for button in markup.inline_keyboard[0]] == [
+            "Отправить",
+            "Изменить",
+            "Стоп",
+        ]
+        assert [button.callback_data for button in markup.inline_keyboard[0]] == [
+            "watch_send:45",
+            "watch_edit:45",
+            "watch_stop:45",
+        ]
+
+    asyncio.run(run())
+
+
+def test_background_watcher_no_buttons_when_draft_not_saved() -> None:
+    async def run() -> None:
+        store = FakeWatchStore([_watch()])
+        checker = FakeCheckService([_reply_found(suggested_reply_saved=False)])
+        service = _service(checker, store)
+        bot = FakeBot()
+
+        result = await service.run_once(bot=bot)
+
+        assert result.notification_count == 1
+        assert bot.messages[0]["kwargs"]["reply_markup"] is None
+
+    asyncio.run(run())
+
+
+class _CallbackMessage:
+    def __init__(self, user_id: int = 42) -> None:
+        self.chat = SimpleNamespace(id=user_id)
+        self.edited_markups: list[dict[str, Any]] = []
+        self.answers: list[tuple[str, dict[str, Any]]] = []
+
+    async def edit_reply_markup(self, **kwargs: Any) -> None:
+        self.edited_markups.append(kwargs)
+
+    async def answer(self, text: str, **kwargs: Any) -> None:
+        self.answers.append((text, kwargs))
+
+
+class FakeCallback:
+    def __init__(
+        self,
+        data: str,
+        message: _CallbackMessage | None = None,
+        user_id: int = 42,
+        username: str | None = "watch_user",
+    ) -> None:
+        self.data = data
+        self.from_user = SimpleNamespace(id=user_id, username=username)
+        self.message = message
+        self.answers: list[dict[str, Any]] = []
+
+    async def answer(self, text: str | None = None, show_alert: bool = False) -> None:
+        self.answers.append({"text": text, "show_alert": show_alert})
+
+
+class FakeReplyMessage:
+    def __init__(self, text: str, reply_to_text: str, user_id: int = 42) -> None:
+        self.text = text
+        self.from_user = SimpleNamespace(id=user_id, username="watch_user")
+        self.chat = SimpleNamespace(id=user_id)
+        self.reply_to_message = SimpleNamespace(text=reply_to_text)
+        self.answers: list[tuple[str, dict[str, Any]]] = []
+
+    async def answer(self, text: str, **kwargs: Any) -> None:
+        self.answers.append((text, kwargs))
+
+
+class _RecordingOwnerLog:
+    def __init__(self) -> None:
+        self.audits: list[dict[str, Any]] = []
+
+    async def log_audit(self, **kwargs: Any) -> None:
+        self.audits.append(kwargs)
+
+    async def log_audit_from_message(self, *args: Any, **kwargs: Any) -> None:
+        self.audits.append(kwargs)
+
+
+def test_watch_send_button_sends_approved_reply(monkeypatch) -> None:
+    async def run() -> None:
+        lease_releases: list[int] = []
+
+        class _Lease:
+            def release(self) -> None:
+                lease_releases.append(1)
+
+        class _Guard:
+            async def try_acquire(self, **kwargs: Any) -> object:
+                return _Lease()
+
+        async def fake_issue(**kwargs: Any) -> Any:
+            return SimpleNamespace(approval_token="token-1", draft_revision=2, draft_hash="hash-2")
+
+        send_calls: list[dict[str, Any]] = []
+
+        class _SendService:
+            async def send_latest_pending_reply(self, **kwargs: Any) -> Any:
+                send_calls.append(kwargs)
+                return SimpleNamespace(
+                    task_id=45,
+                    sent=True,
+                    final_result="sent",
+                    error=None,
+                    send_clicked=True,
+                    send_verified_by="dom_click",
+                    browser_profile_busy=False,
+                    task=SimpleNamespace(),
+                )
+
+        owner_log = _RecordingOwnerLog()
+        if bot_module._NEGOTIATE_1688_BROWSER_LOCK.locked():
+            bot_module._NEGOTIATE_1688_BROWSER_LOCK.release()
+        monkeypatch.setattr(bot_module, "chrome_heavy_job_guard", _Guard())
+        monkeypatch.setattr(bot_module, "issue_pending_1688_send_approval", fake_issue)
+        monkeypatch.setattr(bot_module, "send_1688_reply_service", _SendService())
+        monkeypatch.setattr(bot_module, "local_owner_log_service", owner_log)
+
+        message = _CallbackMessage()
+        callback = FakeCallback("watch_send:45", message=message)
+        await bot_module.watch_send_callback(callback)
+
+        assert callback.answers == [{"text": "Отправляю поставщику…", "show_alert": False}]
+        assert send_calls == [
+            {
+                "task_id": 45,
+                "telegram_user_id": 42,
+                "approval_token": "token-1",
+                "approval_revision": 2,
+                "approval_draft_hash": "hash-2",
+            }
+        ]
+        assert lease_releases == [1]
+        assert message.edited_markups == [{"reply_markup": None}]
+        assert "✅ Отправил поставщику по заявке #45." in message.answers[0][0]
+        assert owner_log.audits[0]["event_type"] == "1688_pending_reply_send_completed"
+        assert owner_log.audits[0]["mode"] == "inline_button"
+        assert owner_log.audits[0]["safe_guard_result"] == "human_approved_send"
+
+    asyncio.run(run())
+
+
+def test_watch_send_button_busy_chrome_reports_without_send(monkeypatch) -> None:
+    async def run() -> None:
+        class _BusyGuard:
+            async def try_acquire(self, **kwargs: Any) -> None:
+                return None
+
+        class _ExplodingSendService:
+            async def send_latest_pending_reply(self, **kwargs: Any) -> None:
+                raise AssertionError("send must not run when the chrome lease is unavailable")
+
+        owner_log = _RecordingOwnerLog()
+        if bot_module._NEGOTIATE_1688_BROWSER_LOCK.locked():
+            bot_module._NEGOTIATE_1688_BROWSER_LOCK.release()
+        monkeypatch.setattr(bot_module, "chrome_heavy_job_guard", _BusyGuard())
+        monkeypatch.setattr(bot_module, "send_1688_reply_service", _ExplodingSendService())
+        monkeypatch.setattr(bot_module, "local_owner_log_service", owner_log)
+
+        message = _CallbackMessage()
+        callback = FakeCallback("watch_send:45", message=message)
+        await bot_module.watch_send_callback(callback)
+
+        assert "Сейчас уже выполняется другая операция 1688" in message.answers[0][0]
+        assert message.edited_markups == [{"reply_markup": None}]
+        assert owner_log.audits[0]["safe_guard_result"] == "not_sent"
+
+    asyncio.run(run())
+
+
+def test_watch_send_button_busy_browser_reports_without_send(monkeypatch) -> None:
+    async def run() -> None:
+        owner_log = _RecordingOwnerLog()
+        monkeypatch.setattr(bot_module, "local_owner_log_service", owner_log)
+        if not bot_module._NEGOTIATE_1688_BROWSER_LOCK.locked():
+            await bot_module._NEGOTIATE_1688_BROWSER_LOCK.acquire()
+        try:
+            message = _CallbackMessage()
+            callback = FakeCallback("watch_send:45", message=message)
+            await bot_module.watch_send_callback(callback)
+        finally:
+            bot_module._NEGOTIATE_1688_BROWSER_LOCK.release()
+
+        assert "другая операция с браузером 1688" in message.answers[0][0]
+
+    asyncio.run(run())
+
+
+def test_watch_edit_button_asks_for_text_and_reply_saves_new_draft(monkeypatch) -> None:
+    async def run() -> None:
+        valid_calls: list[dict[str, Any]] = []
+
+        async def fake_valid(**kwargs: Any) -> Any:
+            valid_calls.append(kwargs)
+            return SimpleNamespace(), {
+                "supplier_message_hash": "hash-1",
+                "supplier_reply_text": "price is 12",
+                "supplier_messages": [{"text": "price is 12"}],
+                "draft_kind": "reply",
+                "target_url": None,
+                "source_provenance": {"canonical_state_revision": 3},
+                "canonical_state_revision": 3,
+            }
+
+        save_calls: list[dict[str, Any]] = []
+
+        async def fake_save(**kwargs: Any) -> Any:
+            save_calls.append(kwargs)
+            return {"draft_revision": 3, "draft_hash": "hash-3"}
+
+        owner_log = _RecordingOwnerLog()
+        monkeypatch.setattr(bot_module, "get_valid_pending_1688_reply_suggestion", fake_valid)
+        monkeypatch.setattr(bot_module, "save_pending_1688_reply_suggestion", fake_save)
+        monkeypatch.setattr(bot_module, "local_owner_log_service", owner_log)
+
+        message = _CallbackMessage()
+        callback = FakeCallback("watch_edit:45", message=message)
+        await bot_module.watch_edit_callback(callback)
+
+        assert valid_calls == [{"task_id": 45, "telegram_user_id": 42}]
+        assert callback.answers == [{"text": None, "show_alert": False}]
+        ask_text, ask_kwargs = message.answers[0]
+        assert "Напишите ваш ответ поставщику одним сообщением (заявка #45)." in ask_text
+        assert isinstance(ask_kwargs["reply_markup"], bot_module.ForceReply)
+
+        new_text = "Здравствуйте! Сколько стоит доставка в Казахстан?"
+        reply = FakeReplyMessage(text=new_text, reply_to_text=ask_text)
+        await bot_module.watch_edit_text_handler(reply)
+
+        assert save_calls == [
+            {
+                "task_id": 45,
+                "telegram_user_id": 42,
+                "suggested_reply_text": new_text,
+                "supplier_message_hash": "hash-1",
+                "supplier_reply_text": "price is 12",
+                "supplier_messages": [{"text": "price is 12"}],
+                "draft_kind": "reply",
+                "target_url": None,
+                "source_provenance": {"canonical_state_revision": 3},
+                "canonical_state_revision": 3,
+            }
+        ]
+        confirm_text, confirm_kwargs = reply.answers[0]
+        assert "черновик обновлён" in confirm_text
+        buttons = [button.callback_data for button in confirm_kwargs["reply_markup"].inline_keyboard[0]]
+        assert buttons == ["watch_send:45", "watch_edit:45", "watch_stop:45"]
+        assert owner_log.audits[0]["event_type"] == "1688_watch_reply_edited"
+        assert owner_log.audits[0]["metadata"]["draft_revision"] == 3
+
+    asyncio.run(run())
+
+
+def test_watch_edit_reply_stale_draft_is_refused(monkeypatch) -> None:
+    async def run() -> None:
+        async def fake_valid(**kwargs: Any) -> Any:
+            return SimpleNamespace(), None
+
+        async def exploding_save(**kwargs: Any) -> None:
+            raise AssertionError("save must not run for a stale draft")
+
+        monkeypatch.setattr(bot_module, "get_valid_pending_1688_reply_suggestion", fake_valid)
+        monkeypatch.setattr(bot_module, "save_pending_1688_reply_suggestion", exploding_save)
+
+        ask_text = f"{bot_module._WATCH_EDIT_ASK_PREFIX}45). Он заменит черновик."
+        reply = FakeReplyMessage(text="мой текст", reply_to_text=ask_text)
+        await bot_module.watch_edit_text_handler(reply)
+
+        assert "уже устарел" in reply.answers[0][0]
+
+    asyncio.run(run())
+
+
+def test_watch_stop_button_disables_watch(monkeypatch) -> None:
+    async def run() -> None:
+        disable_calls: list[dict[str, Any]] = []
+
+        class _WatchService:
+            async def disable_watch(self, **kwargs: Any) -> Any:
+                disable_calls.append(kwargs)
+                return SimpleNamespace(status="watch_disabled")
+
+        owner_log = _RecordingOwnerLog()
+        monkeypatch.setattr(bot_module, "watch_1688_reply_service", _WatchService())
+        monkeypatch.setattr(bot_module, "local_owner_log_service", owner_log)
+
+        message = _CallbackMessage()
+        callback = FakeCallback("watch_stop:45", message=message)
+        await bot_module.watch_stop_callback(callback)
+
+        assert disable_calls == [{"task_id": 45, "telegram_user_id": 42}]
+        assert "Остановил слежку по заявке #45" in message.answers[0][0]
+        assert message.edited_markups == [{"reply_markup": None}]
+        assert owner_log.audits[0]["event_type"] == "1688_watch_stopped"
+        assert owner_log.audits[0]["mode"] == "inline_button"
 
     asyncio.run(run())

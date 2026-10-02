@@ -130,6 +130,7 @@ def test_actual_registered_supplier_message_boundaries_are_classified_and_no_han
         "/supplier_send_message": "fails_closed",
         "callback:supplier_send_approve_callback": "fails_closed",
         "callback:supplier_send_cancel_callback": "cancel_only",
+        "callback:watch_send_callback": "canonical_claimed_approval",
     }
     assert classifications.keys() == supplier_boundary_names
 
@@ -137,7 +138,24 @@ def test_actual_registered_supplier_message_boundaries_are_classified_and_no_han
         direct_calls = _call_names(function) & FORBIDDEN_HANDLER_CALLS
         assert not direct_calls, f"{route_name} in {module_name} directly invokes {sorted(direct_calls)}"
 
-    assert "send_latest_pending_reply" in _call_names(handlers["/send_1688_reply"][1])
+    # 3a-1b: the claimed approval send lives in the shared core used by both
+    # the /send_1688_reply command and the notification [Send] button.
+    def _module_function(module_name: str, function_name: str) -> ast.AsyncFunctionDef:
+        tree = ast.parse(_module_path(module_name).read_text(encoding="utf-8"))
+        for node in tree.body:
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == function_name:
+                return node
+        raise AssertionError(f"{module_name}.{function_name} not found")
+
+    assert "_send_latest_pending_reply_core" in _call_names(handlers["/send_1688_reply"][1])
+    assert "_send_latest_pending_reply_core" in _call_names(
+        handlers["callback:watch_send_callback"][1]
+    )
+    core_calls = _call_names(
+        _module_function("app.bot.negotiation_1688", "_send_latest_pending_reply_core")
+    )
+    assert "send_latest_pending_reply" in core_calls
+    assert "issue_pending_1688_send_approval" in core_calls
     assert "send_latest_pending_reply" in _call_names(handlers["/send_1688_initial"][1])
     assert "send_first_message" in _call_names(handlers["/new"][1])
     assert "send_first_message" in _call_names(handlers["/negotiate_1688"][1])
