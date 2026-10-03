@@ -148,7 +148,7 @@ def format_1688_deal_brief(outcome: object, *, include_event_header: bool = True
     )
     read_only_note = _text(getattr(outcome, "read_only_note", None), limit=300)
     note = f"\n\n{read_only_note}" if read_only_note else ""
-    approval = f"{note}\n\nОтправить после проверки:\n/send_1688_reply {task_id}"
+    approval = f"{note}\n\nОтправить после проверки:\n/reply {task_id}"
     return _fit_telegram(body, suffix=approval)
 
 
@@ -346,14 +346,14 @@ def _format_canonical_1688_deal_brief(
     else:
         sections.append(
             "Черновик поставщику:\n"
-            "Свежего черновика пока нет — выполните /check_1688_reply, "
+            "Свежего черновика пока нет — выполните /check, "
             "и я покажу черновик после обновления."
         )
     body = "\n\n".join(sections)
     read_only_note = _text(getattr(outcome, "read_only_note", None), limit=300)
     note = f"\n\n{read_only_note}" if read_only_note else ""
     approval = (
-        f"{note}\n\nОтправить после проверки:\n/send_1688_reply {task_id}"
+        f"{note}\n\nОтправить после проверки:\n/reply {task_id}"
         if authoritative_draft_zh and not supplier_content_missing
         else note
     )

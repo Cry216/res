@@ -173,7 +173,7 @@ def test_pending_reply_fails_closed_for_legacy_saved_deal_brief_without_writes()
 
     assert "свежего черновика для отправки нет" in text
     assert STALE_DRAFT not in text
-    assert "/send_1688_reply" not in text
+    assert "/reply" not in text
     assert task.__dict__ == before
     assert "Браузер не открывался, ничего не отправлено." in text
 
@@ -361,7 +361,7 @@ def test_no_new_reply_without_canonical_state_fails_closed_without_writes() -> N
 
     assert "переговоры только начинаются" in text
     assert STALE_DRAFT not in text
-    assert "/send_1688_reply" not in text
+    assert "/reply" not in text
     assert task.__dict__ == before
     assert "Ничего не отправлено." in text
 
@@ -383,5 +383,5 @@ def test_no_new_reply_without_saved_context_keeps_existing_fallback() -> None:
     text = format_check_1688_reply_result(outcome)
 
     assert "переговоры только начинаются" in text
-    assert "/check_1688_reply 2" in text
-    assert "/send_1688_reply" not in text
+    assert "/check 2" in text
+    assert "/reply" not in text

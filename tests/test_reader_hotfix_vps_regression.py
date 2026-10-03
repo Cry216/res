@@ -585,7 +585,7 @@ def test_brief_renders_already_sent_note_without_send_suggestion() -> None:
     brief = format_1688_deal_brief(outcome)
 
     assert "Этот вопрос уже отправлен — ожидаем ответа поставщика." in brief
-    assert "/send_1688_reply" not in brief
+    assert "/reply" not in brief
     assert "Следующее сообщение на китайском" not in brief
 
 
@@ -600,7 +600,7 @@ def test_brief_with_fresh_draft_keeps_send_suggestion() -> None:
 
     brief = format_1688_deal_brief(outcome)
 
-    assert "/send_1688_reply 4" in brief
+    assert "/reply 4" in brief
 
 
 def test_pending_view_blocks_draft_equal_to_sent_message(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -619,7 +619,7 @@ def test_pending_view_blocks_draft_equal_to_sent_message(monkeypatch: pytest.Mon
         pending={"suggested_reply_text": SENT_ZH},
     )
     assert "Этот вопрос уже отправлен — ожидаем ответа поставщика." in blocked
-    assert "/send_1688_reply" not in blocked
+    assert "/reply" not in blocked
 
     monkeypatch.setattr(
         negotiation_module,

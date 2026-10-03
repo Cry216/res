@@ -300,7 +300,7 @@ def test_formatter_never_falls_back_to_state_pending_draft() -> None:
 
     assert STATE_DRAFT_B not in no_pending
     assert "Следующее сообщение на китайском" not in no_pending
-    assert "/send_1688_reply 71" not in no_pending
+    assert "/reply 71" not in no_pending
 
 
 def test_watch_manual_review_prefers_current_canonical_outcome_and_fails_closed_without_one() -> None:

@@ -488,7 +488,7 @@ def _canonical_state_unavailable_summary(
         status="canonical_state_unavailable",
         telegram_text=(
             f"Заявка #{task_id}: подробный разбор ещё не готов.\n"
-            f"Сначала выполните /check_1688_reply {task_id} — после проверки пришлю разбор.\n\n"
+            f"Сначала выполните /check {task_id} — после проверки пришлю разбор.\n\n"
             "Браузер не открывался, ничего не отправлено."
         ),
         latest_supplier_messages=list(supplier_messages),
@@ -724,7 +724,7 @@ def _format_structured_summary_text(
             [
                 "",
                 "Последний черновик ответа:",
-                "Черновик сохранён и проверен. Посмотреть: /pending_1688_reply.",
+                "Черновик сохранён и проверен. Посмотреть: /draft.",
             ]
         )
     lines.extend(["", "Браузер не открывался, ничего не отправлено."])
@@ -737,7 +737,7 @@ def _format_1688_missing_check_context(*, task: Any, task_id: int) -> str:
         f"Поставщик: {_supplier_text(task)}",
         f"Товар 1688: {_offer_id_for_task(task)}",
         "",
-        f"Сначала выполните /check_1688_reply {task_id}.",
+        f"Сначала выполните /check {task_id}.",
         "",
         "Браузер не открывался, ничего не отправлено.",
     ]
@@ -870,7 +870,7 @@ def _latest_followup_action_lines(
     if pending:
         return [
             "Последний черновик ответа:",
-            "Черновик сохранён и проверен. Посмотреть: /pending_1688_reply.",
+            "Черновик сохранён и проверен. Посмотреть: /draft.",
             "Ещё не отправлен.",
         ]
 

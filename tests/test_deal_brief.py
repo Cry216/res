@@ -60,7 +60,7 @@ def test_deal_brief_uses_guarded_read_model_and_exact_approval_command() -> None
     assert "количество товара в коробке" in text
     assert "стоимость доставки по Китаю" in text
     assert outcome.suggested_reply_zh in text
-    assert text.endswith("/send_1688_reply 81")
+    assert text.endswith("/reply 81")
 
 
 def test_deal_brief_degrades_without_fabricating_missing_data() -> None:
@@ -74,7 +74,7 @@ def test_deal_brief_degrades_without_fabricating_missing_data() -> None:
     assert "Неизвестно / нужно дожать:\n- Пока нет данных" in text
     assert "Смысл следующего сообщения:\nПока нет данных" in text
     assert "Сообщение поставщику на китайском:\nПока нет данных" in text
-    assert text.endswith("/send_1688_reply 45")
+    assert text.endswith("/reply 45")
 
 
 def test_exact_supplier_reply_extracts_all_deal_brief_facts_and_minimal_plan() -> None:

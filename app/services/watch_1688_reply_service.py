@@ -843,7 +843,7 @@ def format_watch_1688_auto_paused_notification(
         f"Поставщик: {_supplier_name_for_outcome(outcome)}\n"
         f"Товар 1688: {_offer_id_for_outcome(outcome)}\n\n"
         f"Причина: {_one_line(pause_reason)}\n\n"
-        "Ничего не отправлено. Выполните /check_1688_reply, чтобы получить свежий разбор и черновик."
+        "Ничего не отправлено. Выполните /check, чтобы получить свежий разбор и черновик."
     )
 
 
@@ -888,7 +888,7 @@ def format_watch_1688_needs_manual_review_notification(
         suggested_reply = _summary_pending_reply_text(summary)
     approval = (
         "Ничего не отправлено. Проверьте черновик и отправьте его кнопкой "
-        f"«Отправить» или командой /send_1688_reply {outcome.task_id}."
+        f"«Отправить» или командой /reply {outcome.task_id}."
         if suggested_reply
         else "Ничего не отправлено: надёжного черновика пока нет."
     )

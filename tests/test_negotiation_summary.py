@@ -266,7 +266,7 @@ def test_summary_1688_projects_confirmed_canonical_facts_over_confusing_raw_supp
         assert "refused by supplier" not in text
         assert "Canonical recommendation: review the confirmed quote." in text
         assert "Последний черновик ответа:" in text
-        assert "Черновик сохранён и проверен. Посмотреть: /pending_1688_reply." in text
+        assert "Черновик сохранён и проверен. Посмотреть: /draft." in text
         assert pending_text not in text
         assert "Ещё не отправлен." in text
         assert text.endswith("Браузер не открывался, ничего не отправлено.")
@@ -589,7 +589,7 @@ def test_summary_1688_no_check_context_tells_user_to_run_check_1688_reply(monkey
 
         assert result.status == "no_check_context"
         assert result.canonical_state_available is False
-        assert "Сначала выполните /check_1688_reply 72." in result.telegram_text
+        assert "Сначала выполните /check 72." in result.telegram_text
         assert "данных о переговорах нет" in result.telegram_text
         assert result.telegram_text.endswith("Браузер не открывался, ничего не отправлено.")
 
@@ -725,7 +725,7 @@ def test_negotiation_summary_no_check_context_tells_user_to_run_check(monkeypatc
         result = await NegotiationSummaryService().build_summary(task_id=45, telegram_user_id=42)
 
         assert result.status == "no_check_context"
-        assert "Сначала выполните /check_1688_reply 45." in result.telegram_text
+        assert "Сначала выполните /check 45." in result.telegram_text
 
     asyncio.run(run())
 
@@ -769,7 +769,7 @@ def test_negotiation_summary_exposes_only_validated_pending_presence(monkeypatch
         result = await NegotiationSummaryService().build_summary(task_id=45, telegram_user_id=42)
 
         assert result.latest_pending_suggested_reply == pending
-        assert "Черновик сохранён и проверен. Посмотреть: /pending_1688_reply." in result.telegram_text
+        assert "Черновик сохранён и проверен. Посмотреть: /draft." in result.telegram_text
         assert pending_text not in result.telegram_text
         assert "/negotiation_reply" not in result.telegram_text
         assert "--send" not in result.telegram_text

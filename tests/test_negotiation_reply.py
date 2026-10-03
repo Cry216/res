@@ -1110,9 +1110,9 @@ def test_retired_handler_redirects_legacy_text_and_inert_send(monkeypatch):
         assert len(message.answers) == 1
         text = message.answers[0][0]
         assert "эта команда устарела" in text
-        assert "/check_1688_reply 45" in text
-        assert "/pending_1688_reply 45" in text
-        assert "/send_1688_reply 45" in text
+        assert "/check 45" in text
+        assert "/draft 45" in text
+        assert "/reply 45" in text
         assert "Флаг --send больше не работает" in text
         assert "Draft reply prepared" not in text
         assert "Chinese draft:" not in text
@@ -2502,7 +2502,7 @@ def test_repair_1688_chat_url_product_url_opens_product_and_saves_valid_chat(mon
         assert saved_urls == [{"task_id": 55, "supplier_chat_url": repaired_chat_url}]
         assert text == (
             "Заявка #55: ссылку на чат поставщика восстановил. "
-            "Теперь выполните /check_1688_reply 55. Ничего не отправлено."
+            "Теперь выполните /check 55. Ничего не отправлено."
         )
         assert audit_payloads[-1]["task_id"] == 55
         assert audit_payloads[-1]["offer_id"] == "624940568962"
@@ -2866,7 +2866,7 @@ def test_check_1688_reply_after_stop_remains_read_only_and_does_not_auto_send(mo
         assert owner_log.events[-1]["metadata"]["no_message_sent"] is True
         text = msg.answers[0][0]
         assert "Поставщик ответил — заявка #72" in text
-        assert "/send_1688_reply 72" in text
+        assert "/reply 72" in text
         assert "auto_sent" not in text
 
     asyncio.run(run())
@@ -3737,8 +3737,8 @@ def test_pending_1688_reply_handler_fails_clearly_without_suggested_reply(monkey
         text = msg.answers[0][0]
         assert "Заявка #72" in text
         assert "свежего черновика для отправки нет" in text
-        assert "/send_1688_reply" not in text
-        assert "/check_1688_reply 72" in text
+        assert "/reply" not in text
+        assert "/check 72" in text
         assert "Браузер не открывался, ничего не отправлено." in text
 
     asyncio.run(run())
@@ -4002,7 +4002,7 @@ def test_send_1688_reply_fails_clearly_if_no_saved_suggestion_exists():
         assert outcome.final_result == "no_pending_reply"
         assert "Заявка #72" in text
         assert "свежего черновика нет" in text
-        assert "Сначала выполните /check_1688_reply 72" in text
+        assert "Сначала выполните /check 72" in text
         assert "Ничего не отправлено." in text
 
     asyncio.run(run())

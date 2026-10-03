@@ -811,9 +811,9 @@ def test_help_lists_main_1688_and_label_commands() -> None:
         text = message.answers[0][0]
         assert text == handlers_module.HELP_MESSAGE
         assert "/new — создать новую 1688 задачу" in text
-        assert "/check_1688_reply <id>" in text
-        assert "/pending_1688_reply <id>" in text
-        assert "/send_1688_reply <id>" in text
+        assert "/check <id>" in text
+        assert "/draft <id>" in text
+        assert "/reply <id>" in text
         assert "/watch_1688_status" in text
         assert "/labels — инструкция по сортировке накладных" in text
         assert "/sort_labels 75x120" in text
@@ -3205,7 +3205,7 @@ def test_background_watcher_fails_closed_when_canonical_state_is_unavailable() -
         assert "canonical negotiation state" not in text
         assert "Ничего не отправлено" in text
         assert "STALE_DRAFT_SHOULD_NOT_APPEAR" not in text
-        assert "/send_1688_reply" not in text
+        assert "/reply" not in text
 
     asyncio.run(run())
 
@@ -3243,7 +3243,7 @@ def test_background_watcher_pauses_auto_when_canonical_status_is_invalid() -> No
         assert "canonical negotiation status" not in text
         assert "Ничего не отправлено" in text
         assert "STALE_DRAFT_SHOULD_NOT_APPEAR" not in text
-        assert "/send_1688_reply" not in text
+        assert "/reply" not in text
 
     asyncio.run(run())
 
@@ -3583,7 +3583,7 @@ def test_background_watcher_paused_auto_task_does_not_call_send_service() -> Non
             "Поставщик: SupplierX\n"
             "Товар 1688: 789\n\n"
             "Причина: summary.status=ready_for_user_decision\n\n"
-            "Ничего не отправлено. Выполните /check_1688_reply, чтобы получить свежий разбор и черновик."
+            "Ничего не отправлено. Выполните /check, чтобы получить свежий разбор и черновик."
         )
         assert store.mark_notified_calls == [{"watch_id": 1, "supplier_message_hash": "reply-hash-paused"}]
 

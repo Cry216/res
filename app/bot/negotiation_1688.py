@@ -425,7 +425,7 @@ async def owner_data_1688_handler(message: Message) -> None:
     answer = f"Записал в заявку #{task_id}: {recognized}."
     if unrecognized:
         answer += " Не распознал: " + "; ".join(unrecognized[:5]) + "."
-    answer += f"\nВыполни /check_1688_reply {task_id}, чтобы обновить черновик."
+    answer += f"\nВыполни /check {task_id}, чтобы обновить черновик."
     await message.answer(answer)
 
 
@@ -1518,8 +1518,8 @@ async def negotiation_list_handler(message: Message) -> None:
     if status_filter == "invalid":
         _log_negotiation_list(telegram_id=telegram_id, count=0, status_filter="invalid")
         await message.answer(
-            "Формат: /negotiation_list [sent|needs_review|failed]\n"
-            "Пример: /negotiation_list sent"
+            "Формат: /list [sent|needs_review|failed]\n"
+            "Пример: /list sent"
         )
         return
 
@@ -1690,7 +1690,7 @@ def _format_negotiation_reply_result(outcome) -> str:
     task_id = int(getattr(outcome, "task_id", 0) or 0)
     send_note = (
         "\n\nФлаг --send больше не работает: отправка — только после проверки "
-        "черновика командой /send_1688_reply."
+        "черновика командой /reply."
         if bool(getattr(outcome, "send_requested", False))
         else ""
     )
@@ -1698,9 +1698,9 @@ def _format_negotiation_reply_result(outcome) -> str:
         f"Заявка #{task_id}: эта команда устарела — черновики больше не создаёт "
         "и сообщения не отправляет.\n\n"
         "Актуальный порядок:\n"
-        f"/check_1688_reply {task_id} — проверить ответ поставщика\n"
-        f"/pending_1688_reply {task_id} — посмотреть черновик\n"
-        f"/send_1688_reply {task_id} — отправить черновик"
+        f"/check {task_id} — проверить ответ поставщика\n"
+        f"/draft {task_id} — посмотреть черновик\n"
+        f"/reply {task_id} — отправить черновик"
         f"{send_note}"
     )
 
@@ -1755,7 +1755,7 @@ def format_check_1688_reply_result(outcome: Check1688ReplyOutcome) -> str:
         return (
             f"Заявка #{outcome.task_id}: переговоры только начинаются — "
             "пришлю разбор, когда поставщик ответит.\n\n"
-            f"Свежий разбор: /check_1688_reply {outcome.task_id}\n\n"
+            f"Свежий разбор: /check {outcome.task_id}\n\n"
             "Ничего не отправлено."
         )
 
@@ -1892,7 +1892,7 @@ def format_pending_1688_reply_result(
     if validated_pending is None:
         return (
             f"Заявка #{task_id}: свежего черновика для отправки нет.\n"
-            f"Сначала выполните /check_1688_reply {task_id}.\n\n"
+            f"Сначала выполните /check {task_id}.\n\n"
             "Браузер не открывался, ничего не отправлено."
         )
 
@@ -1917,7 +1917,7 @@ def format_pending_1688_reply_result(
     if canonical_state is None:
         return (
             f"Заявка #{task_id}: черновик пока не готов — данные переговоров ещё собираются.\n"
-            f"Выполните /check_1688_reply {task_id} — после обновления покажу черновик.\n\n"
+            f"Выполните /check {task_id} — после обновления покажу черновик.\n\n"
             "Браузер не открывался, ничего не отправлено."
         )
 
@@ -1960,13 +1960,13 @@ def format_send_1688_reply_result(outcome: Send1688ReplyOutcome) -> str:
     if outcome.final_result == "no_pending_reply":
         return (
             f"Заявка #{outcome.task_id}: свежего черновика нет.\n"
-            f"Сначала выполните /check_1688_reply {outcome.task_id}. Ничего не отправлено."
+            f"Сначала выполните /check {outcome.task_id}. Ничего не отправлено."
         )
 
     if outcome.final_result == "empty_pending_reply":
         return (
             f"Заявка #{outcome.task_id}: черновик сохранился пустым — отправлять нечего.\n"
-            f"Выполните /check_1688_reply {outcome.task_id}, чтобы собрать черновик заново. "
+            f"Выполните /check {outcome.task_id}, чтобы собрать черновик заново. "
             "Ничего не отправлено."
         )
 
@@ -1992,7 +1992,7 @@ def format_send_1688_reply_result(outcome: Send1688ReplyOutcome) -> str:
     if outcome.final_result == "login_required":
         return (
             f"Заявка #{outcome.task_id}: 1688 ждёт входа в аккаунт.\n"
-            "Войдите в 1688 в открытом окне Chrome и повторите /send_1688_reply. "
+            "Войдите в 1688 в открытом окне Chrome и повторите /reply. "
             "Ничего не отправлено."
         )
 
@@ -2141,7 +2141,7 @@ def format_buyer_new_request_result(
             f"Заявка #{task_id} создана.\n"
             "Черновик первого сообщения сохранён, но ничего не было отправлено.\n\n"
             f"Черновик на китайском:\n{getattr(outcome, 'sent_message_zh', None) or ''}\n\n"
-            f"Проверьте текст и подтвердите отправку: /send_1688_initial {task_id}"
+            f"Проверьте текст и подтвердите отправку: /first {task_id}"
         )
 
     if not _buyer_defaults_allowed_for_new_request(outcome):
@@ -2152,14 +2152,14 @@ def format_buyer_new_request_result(
                 f"Заявка #{task_id} создана, но сообщение поставщику пока не отправлено.\n"
                 f"Статус: {status}.\n\n"
                 "Сначала авторизуйтесь в открытом окне 1688, затем повторите отправку:\n"
-                f"/send_1688_initial {task_id}"
+                f"/first {task_id}"
             )
         if not last_error.startswith("planner_"):
             return (
                 f"Заявка #{task_id} создана, но сообщение поставщику пока не отправлено.\n"
                 f"Статус: {status}.\n\n"
                 "После устранения причины повторите отправку:\n"
-                f"/send_1688_initial {task_id}"
+                f"/first {task_id}"
             )
         return (
             f"Заявка #{task_id} создана, но сообщение поставщику пока не отправлено.\n"
@@ -2456,7 +2456,7 @@ def format_repair_1688_chat_url_result(outcome: Repair1688ChatUrlOutcome) -> str
     if outcome.final_result == "repaired":
         return (
             f"Заявка #{outcome.task_id}: ссылку на чат поставщика восстановил. "
-            f"Теперь выполните /check_1688_reply {outcome.task_id}. Ничего не отправлено."
+            f"Теперь выполните /check {outcome.task_id}. Ничего не отправлено."
         )
 
     if outcome.final_result == "already_valid":
@@ -2511,14 +2511,14 @@ def format_send_1688_initial_result(outcome: NegotiationFirstMessageOutcome) -> 
         return (
             f"Заявка #{task_id}: авторизация 1688 ещё не завершена.\n"
             "Войдите в аккаунт в открытом окне Chrome, затем повторите:\n"
-            f"/send_1688_initial {task_id}"
+            f"/first {task_id}"
         )
     if error == "browser_session_died_before_product_open":
         return (
             f"Заявка #{task_id}: сессия Chrome завершилась до открытия товара. "
             "Сообщение точно не отправлено.\n"
             "Закройте открытое окно Chrome и повторите:\n"
-            f"/send_1688_initial {task_id}"
+            f"/first {task_id}"
         )
     status_label = _negotiation_status_label_ru(status)
     return (
@@ -2526,7 +2526,7 @@ def format_send_1688_initial_result(outcome: NegotiationFirstMessageOutcome) -> 
         f"(статус — {status_label}).\n"
         f"Техническая причина: {error or 'send_not_verified'}.\n"
         "После устранения причины повторите:\n"
-        f"/send_1688_initial {task_id}"
+        f"/first {task_id}"
     )
 
 
@@ -2556,7 +2556,7 @@ def format_negotiation_first_message_result(outcome: NegotiationFirstMessageOutc
             f"Заявка #{outcome.task_id}: черновик первого сообщения готов, "
             "но пока ничего не отправлено.\n\n"
             f"Черновик на китайском:\n{outcome.sent_message_zh or ''}\n\n"
-            f"Проверьте текст и подтвердите отправку: /send_1688_initial {outcome.task_id}"
+            f"Проверьте текст и подтвердите отправку: /first {outcome.task_id}"
         )
 
     if outcome.status == "sent":
@@ -2629,13 +2629,13 @@ def format_negotiation_first_message_result(outcome: NegotiationFirstMessageOutc
                 f"Заявка #{outcome.task_id}: автоматическая отправка не прошла — "
                 "нужна ручная проверка.\n"
                 f"Подготовленный текст:\n{outcome.sent_message_zh or ''}\n\n"
-                "Ничего не отправлено. Проверьте заявку и повторите /send_1688_initial."
+                "Ничего не отправлено. Проверьте заявку и повторите /first."
             )
         return (
             f"Заявка #{outcome.task_id}: нужна ручная проверка — сообщение не отправлено.\n"
             f"Подготовленный текст:\n{outcome.sent_message_zh or ''}\n\n"
             f"Статус заявки: {_negotiation_status_label_ru(outcome.status)}. "
-            "Повторите /send_1688_initial после проверки."
+            "Повторите /first после проверки."
         )
 
     status_label = _negotiation_status_label_ru(outcome.status)
