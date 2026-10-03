@@ -2770,6 +2770,12 @@ _BUYER_QUESTION_TOPIC_PATTERNS = {
 }
 _BUYER_QUESTION_PREFIX_RE = r"(?:请问)?(?:你们|贵方)?(?:可以|能否|是否|可不可以)"
 _SHORT_ANSWER_MAX_TOPICS = 3
+
+# 2C-v3: bare yes/no answers close only YES/NO-CLOSABLE topics — the boolean
+# topics the question parser can ask.  WH-question tracks (unit_price,
+# total_price, lead_time, ...) are answered with numbers and must never
+# compete as candidates for a bare yes/no answer.
+_YES_NO_CLOSABLE_TOPICS = frozenset(_BUYER_QUESTION_TOPIC_PATTERNS)
 _ANSWER_GREETING_SHELL_RE = re.compile(r"^(?:您好|你好|亲您好|老板您好|老板你好|哈喽)+")
 
 
@@ -2873,10 +2879,14 @@ def _topic_history_short_answer_target(
     # two trusted phrases asked direct_kazakhstan_shipping, the bare 发不了
     # never closed it).  Topic-level ambiguity is handled by the unchanged
     # single-candidate check below, and every other guard stays strict.
+    # 2C-v3: candidates are YES/NO-CLOSABLE topics only.  WH-question tracks
+    # (unit_price, total_price, lead_time, ...) are answered with numbers and
+    # must never compete as candidates for a bare yes/no answer — a bare
+    # refusal means "no" to the asked yes/no topic, never "no" to a price.
     candidates = [
         semantic_key
         for semantic_key, texts in questions_by_topic.items()
-        if semantic_key in relevant_keys and texts
+        if semantic_key in relevant_keys and texts and semantic_key in _YES_NO_CLOSABLE_TOPICS
     ]
     if len(candidates) != 1:
         return None

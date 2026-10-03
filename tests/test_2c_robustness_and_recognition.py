@@ -1130,6 +1130,143 @@ def test_history_path_ignores_questions_newer_than_the_answer() -> None:
     assert result == ("direct_kazakhstan_shipping", False)
 
 
+# --- 2C-v3: bare yes/no closes only yes/no-askable topics; a WH track
+# --- (unit_price) never competes as a candidate even when it is relevant
+# --- and asked alongside the yes/no topic (live task-7 shape).
+
+def test_history_path_closes_bare_refusal_with_wh_track_open_and_no_snapshot_id() -> None:
+    # The exact live task-7 shape: observations carry NO snapshot id (the
+    # reader cannot build a logical identity for this chat DOM), the unit_price
+    # track is relevant and asked, and the bare refusal 发不了 must close ONLY
+    # the yes/no topic (direct_kazakhstan_shipping) — the WH track never
+    # competes as a candidate.
+    observations = [
+        _obs(
+            actor="buyer",
+            origin="sent_buyer_question",
+            text="您好，我对这个产品感兴趣。请问如果订购20个，价格是多少？请问可以发货到哈萨克斯坦吗？谢谢。",
+            order=1,
+            observed_at="2026-10-02T14:22:05Z",
+            snapshot="snap-1",
+        ),
+        _obs(
+            actor="buyer",
+            origin="sent_buyer_question",
+            text="感谢您的回复。请问可以直接发货到哈萨克斯坦吗？请提供准确单价。谢谢。",
+            order=2,
+            observed_at="2026-10-02T14:38:55Z",
+            snapshot="snap-1",
+        ),
+        _obs(
+            actor="supplier",
+            origin="supplier_reply",
+            text="你好",
+            order=3,
+            observed_at="2026-10-02T14:26:14Z",
+            snapshot="snap-1",
+        ),
+        _obs(
+            actor="supplier",
+            origin="supplier_reply",
+            text="发不了",
+            order=4,
+            observed_at="2026-10-02T19:41:00Z",
+            snapshot="snap-1",
+        ),
+    ]
+    result = _topic_history_short_answer_target(
+        observations,
+        observations[3],
+        relevant_keys={"direct_kazakhstan_shipping", "unit_price"},
+    )
+    assert result == ("direct_kazakhstan_shipping", False)
+
+
+def test_brain_reconcile_closes_direct_kz_wh_unit_price_stays_open() -> None:
+    # Full-chain live shape: snapshot-less observations, both tracks relevant,
+    # bare refusal closes direct_kz and leaves unit_price untouched.
+    observations = [
+        _obs(
+            actor="buyer",
+            origin="sent_buyer_question",
+            text="您好，我对这个产品感兴趣。请问如果订购20个，价格是多少？请问可以发货到哈萨克斯坦吗？谢谢。",
+            observed_at="2026-10-02T14:22:05Z",
+            snapshot="snap-1",
+        ),
+        _obs(
+            actor="supplier",
+            origin="supplier_reply",
+            text="你好",
+            observed_at="2026-10-02T14:26:14Z",
+            snapshot="snap-1",
+        ),
+        _obs(
+            actor="buyer",
+            origin="sent_buyer_question",
+            text="感谢您的回复。请问可以直接发货到哈萨克斯坦吗？请提供准确单价。谢谢。",
+            observed_at="2026-10-02T14:38:55Z",
+            snapshot="snap-1",
+        ),
+        _obs(
+            actor="supplier",
+            origin="supplier_reply",
+            text="发不了",
+            observed_at="2026-10-02T19:41:00Z",
+            snapshot="snap-1",
+        ),
+    ]
+    state = CanonicalNegotiationBrain().ingest(
+        task_id=7, previous_state=None, observations=observations
+    ).state
+    fact = next(
+        item
+        for item in state.supplier_facts
+        if item.semantic_key == "direct_kazakhstan_shipping"
+    )
+    assert fact.normalized_value is False
+    assert fact.status == "confirmed"
+    assert all(
+        item.semantic_key != "unit_price" for item in state.supplier_facts
+    )
+    requirement = next(
+        item
+        for item in state.requirements
+        if item.semantic_key == "direct_kazakhstan_shipping"
+    )
+    assert requirement.status == "confirmed"
+
+
+def test_history_path_refuses_bare_number_answer() -> None:
+    # A bare number answers a WH question, never a yes/no topic — wrong-type
+    # answers must not close the yes/no topic from history.
+    observations = [
+        _obs(
+            actor="buyer",
+            origin="sent_buyer_question",
+            text="请问可以直接发货到哈萨克斯坦吗？",
+            order=1,
+            observed_at="2026-10-02T10:00:00Z",
+            snapshot="snap-1",
+        ),
+        _obs(
+            actor="supplier",
+            origin="supplier_reply",
+            text="50",
+            order=2,
+            observed_at="2026-10-02T11:00:00Z",
+            snapshot="snap-1",
+        ),
+    ]
+    assert (
+        _topic_history_short_answer_target(
+            observations,
+            observations[1],
+            relevant_keys={"direct_kazakhstan_shipping"},
+        )
+        is None
+    )
+
+
 def test_brain_closes_direct_kz_from_bare_refusal_without_adjacency() -> None:
     # Full-chain task-7 battle shape: no usable adjacency (cross-run DOM order
     # is incomparable -> order-less observations), two trusted sent phrases
