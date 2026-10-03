@@ -293,8 +293,8 @@ async def check_1688_reply_handler(message: Message) -> None:
     parsed = _parse_check_1688_reply_payload(_command_payload(message.text))
     if parsed is None:
         await message.answer(
-            "Формат: /check_1688_reply <номер заявки> [force]\n"
-            "Пример: /check_1688_reply 57"
+            "Формат: /check <номер заявки> [force]\n"
+            "Пример: /check 57"
         )
         return
 
@@ -348,8 +348,8 @@ async def pending_1688_reply_handler(message: Message) -> None:
     task_id = _parse_task_id(_command_payload(message.text))
     if task_id is None:
         await message.answer(
-            "Формат: /pending_1688_reply <номер заявки>\n"
-            "Пример: /pending_1688_reply 57"
+            "Формат: /draft <номер заявки>\n"
+            "Пример: /draft 57"
         )
         return
 
@@ -571,8 +571,8 @@ async def send_1688_reply_handler(message: Message) -> None:
     task_id = _parse_task_id(_command_payload(message.text))
     if task_id is None:
         await message.answer(
-            "Формат: /send_1688_reply <номер заявки>\n"
-            "Пример: /send_1688_reply 57"
+            "Формат: /reply <номер заявки>\n"
+            "Пример: /reply 57"
         )
         return
 
@@ -1007,8 +1007,8 @@ async def send_1688_initial_handler(message: Message) -> None:
     task_id = _parse_task_id(_command_payload(message.text))
     if task_id is None:
         await message.answer(
-            "Формат: /send_1688_initial <номер заявки>\n"
-            "Пример: /send_1688_initial 1"
+            "Формат: /first <номер заявки>\n"
+            "Пример: /first 1"
         )
         return
 
@@ -1261,8 +1261,8 @@ async def unwatch_1688_handler(message: Message) -> None:
     task_id = _parse_task_id(_command_payload(message.text))
     if task_id is None:
         await message.answer(
-            "Формат: /unwatch_1688 <номер заявки>\n"
-            "Пример: /unwatch_1688 57"
+            "Формат: /unwatch <номер заявки>\n"
+            "Пример: /unwatch 57"
         )
         return
 
@@ -1351,14 +1351,14 @@ async def summary_1688_handler(message: Message) -> None:
     parsed = _parse_summary_task_id(_command_payload(message.text))
     if parsed[1] == "missing":
         await message.answer(
-            "Формат: /summary_1688 <номер заявки>\n"
-            "Пример: /summary_1688 72"
+            "Формат: /summary <номер заявки>\n"
+            "Пример: /summary 72"
         )
         return
     if parsed[1] == "invalid" or parsed[0] is None:
         await message.answer(
             "Номер заявки — положительное число.\n"
-            "Формат: /summary_1688 <номер заявки>"
+            "Формат: /summary <номер заявки>"
         )
         return
 

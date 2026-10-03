@@ -2269,6 +2269,12 @@ def _supplier_facts_from_observations(
         proposals.extend(_supplier_fact_proposals(observation, relevant_keys=relevant_keys))
         previous = previous_by_id.get(observation.observation_id)
         short_answer = _contextual_short_answer_target(previous, observation)
+        if short_answer is None:
+            short_answer = _topic_history_short_answer_target(
+                observations,
+                observation,
+                relevant_keys=relevant_keys,
+            )
         if short_answer is not None:
             target, positive = short_answer
             if target in relevant_keys:
@@ -2755,20 +2761,143 @@ _CONTEXTUAL_NEGATIVE_ANSWERS = {
 }
 
 
+_BUYER_QUESTION_TOPIC_PATTERNS = {
+    "direct_kazakhstan_shipping": r"(?:直接)?(?:发货?到|送到|运到|运输到)哈萨克斯坦",
+    "protective_packaging": r"(?:加固包装|包装加固)",
+    "china_forwarder_shipping": r"(?:发货?到|送到|运到)(?:货代仓库|转运仓|中国仓库)",
+    "individual_pair_box": r"(?:一双一盒|每双单独盒|每双单独装盒)",
+    "customization_available": r"定制",
+}
+_BUYER_QUESTION_PREFIX_RE = r"(?:请问)?(?:你们|贵方)?(?:可以|能否|是否|可不可以)"
+_SHORT_ANSWER_MAX_TOPICS = 3
+_ANSWER_GREETING_SHELL_RE = re.compile(r"^(?:您好|你好|亲您好|老板您好|老板你好|哈喽)+")
+
+
+def _short_answer_polarity(text: str) -> bool | None:
+    """Polarity of a bare yes/no answer; a greeting shell (你好×N) is stripped."""
+
+    answer = re.sub(r"[\s，。,.!！?？:：;；]+", "", text)
+    answer = _ANSWER_GREETING_SHELL_RE.sub("", answer)
+    if answer in _CONTEXTUAL_AFFIRMATIVE_ANSWERS:
+        return True
+    if answer in _CONTEXTUAL_NEGATIVE_ANSWERS:
+        return False
+    return None
+
+
+def _buyer_message_question_topics(text: str) -> tuple[str, ...]:
+    """Yes/no-closable topics, one per terminal question (max 3 per message).
+
+    Only strict provable shapes close from a short answer; wh-questions
+    (价格是多少) map to requirement tracks but are never yes/no-closable.
+    """
+
+    compact = re.sub(r"\s+", "", text)
+    topics: list[str] = []
+    for segment in re.findall(r"[^?？]*[?？]", compact):
+        body = segment[:-1]
+        greeting = re.match(r"^(?:您好|你好|老板您好|亲您好)[，,。.!！]*", body)
+        if greeting is not None:
+            body = body[greeting.end() :]
+        interest = re.match(r"^我对(?:这个|该)?产品(?:很)?感兴趣[，,。.!！]*", body)
+        if interest is not None:
+            body = body[interest.end() :]
+        for semantic_key, subject in _BUYER_QUESTION_TOPIC_PATTERNS.items():
+            if semantic_key in topics:
+                continue
+            if re.fullmatch(_BUYER_QUESTION_PREFIX_RE + subject + r"吗", body):
+                topics.append(semantic_key)
+                break
+        if len(topics) >= _SHORT_ANSWER_MAX_TOPICS:
+            break
+    return tuple(topics)
+
+
+def _trusted_snapshot_observation(observation: NegotiationObservation) -> bool:
+    return (
+        observation.source_kind == "browser_chat_reader"
+        and observation.source_trust == "owner_validated_conversation_snapshot"
+        and bool(observation.source_scope)
+        and bool(observation.source_snapshot_id)
+    )
+
+
+def _topic_history_short_answer_target(
+    observations: Sequence[NegotiationObservation],
+    supplier: NegotiationObservation,
+    *,
+    relevant_keys: set[str],
+) -> tuple[str, bool] | None:
+    """Close an open topic from sent_buyer_question history without adjacency.
+
+    Strict guards: the answer is a bare yes/no on a trusted snapshot; exactly
+    one distinct trusted sent_buyer_question text asks the topic; the answer
+    carries no other-topic confirmed evidence; and no other supplier message
+    already proves the opposite boolean for the topic (never overrides a
+    confirmed fact).
+    """
+
+    positive = _short_answer_polarity(supplier.normalized_text)
+    if positive is None or not _trusted_snapshot_observation(supplier):
+        return None
+    if supplier.observed_at is None:
+        return None
+    questions_by_topic: dict[str, set[str]] = {}
+    for observation in observations:
+        if (
+            observation.actor != "buyer"
+            or observation.origin != _SENT_QUESTION
+            or observation.validity != "active"
+            or observation.observed_at is None
+            or observation.observed_at > supplier.observed_at
+            or not _trusted_snapshot_observation(observation)
+        ):
+            continue
+        for semantic_key in _buyer_message_question_topics(observation.normalized_text):
+            questions_by_topic.setdefault(semantic_key, set()).add(observation.normalized_text)
+    candidates = [
+        semantic_key
+        for semantic_key, texts in questions_by_topic.items()
+        if semantic_key in relevant_keys and len(texts) == 1
+    ]
+    if len(candidates) != 1:
+        return None
+    target = candidates[0]
+    answer_proposals = _supplier_fact_proposals(supplier, relevant_keys=relevant_keys)
+    if any(
+        proposal.semantic_key != target and proposal.status == "confirmed"
+        for proposal in answer_proposals
+    ):
+        return None
+    for observation in observations:
+        if (
+            observation.actor != "supplier"
+            or observation.observation_id == supplier.observation_id
+        ):
+            continue
+        for proposal in _supplier_fact_proposals(observation, relevant_keys=relevant_keys):
+            if (
+                proposal.semantic_key == target
+                and proposal.status == "confirmed"
+                and isinstance(proposal.normalized_value, bool)
+                and proposal.normalized_value != positive
+            ):
+                return None
+    return target, positive
+
+
 def _contextual_short_answer_target(
     previous: NegotiationObservation | None,
     supplier: NegotiationObservation,
 ) -> tuple[str, bool] | None:
-    """Accept a short yes/no only for the immediately adjacent, provable single question."""
+    """Accept a short yes/no only for the adjacent buyer message with exactly
+    one yes/no topic; multi-question messages map each question to its topic
+    and close only when a single closable topic is provable."""
 
     if previous is None:
         return None
-    answer = re.sub(r"[\s，。,.!！?？:：;；]+", "", supplier.normalized_text)
-    if answer in _CONTEXTUAL_AFFIRMATIVE_ANSWERS:
-        positive = True
-    elif answer in _CONTEXTUAL_NEGATIVE_ANSWERS:
-        positive = False
-    else:
+    positive = _short_answer_polarity(supplier.normalized_text)
+    if positive is None:
         return None
     if (
         previous.actor != "buyer"
@@ -2789,31 +2918,10 @@ def _contextual_short_answer_target(
         or previous.order >= supplier.order
     ):
         return None
-    question = _bounded_contextual_question(previous.normalized_text)
-    if question is None:
+    topics = _buyer_message_question_topics(previous.normalized_text)
+    if len(topics) != 1:
         return None
-    if (
-        not re.match(r"^(?:请问)?(?:你们|贵方)?(?:可以|能否|是否|可不可以)[^，。；;,.!?！？]*吗[?？]$", question)
-        or re.search(r"还是|或者|以及|并且|同时|然后|另外|或是", question)
-        or re.search(r"什么|多久|多长|多少|怎么|如何|哪里|在哪|哪方|哪种", question)
-    ):
-        return None
-    targets = set(_semantic_keys(question))
-    if len(targets) != 1:
-        return None
-    target = next(iter(targets))
-    prefix = r"(?:请问)?(?:你们|贵方)?(?:可以|能否|是否|可不可以)"
-    single_question_patterns = {
-        "direct_kazakhstan_shipping": r"(?:直接)?(?:发货?到|送到|运到|运输到)哈萨克斯坦",
-        "protective_packaging": r"(?:加固包装|包装加固)",
-        "china_forwarder_shipping": r"(?:发货?到|送到|运到)(?:货代仓库|转运仓|中国仓库)",
-        "individual_pair_box": r"(?:一双一盒|每双单独盒|每双单独装盒)",
-        "customization_available": r"定制",
-    }
-    subject = single_question_patterns.get(target)
-    if subject is None or not re.fullmatch(prefix + subject + r"吗[?？]", question):
-        return None
-    return target, positive
+    return topics[0], positive
 
 
 def _bounded_contextual_question(text: str) -> str | None:

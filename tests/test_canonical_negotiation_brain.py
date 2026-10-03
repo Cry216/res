@@ -3960,10 +3960,15 @@ def test_task4_safety_short_yes_does_not_answer_an_unmodeled_question(
     ].status == "unresolved"
 
 
+# Phase 2C: the different-captures case moved to the new contract — a bare
+# yes/no closes a topic whose question is the unique trusted sent_buyer_question
+# text in history, even across snapshots (test_history_path_closes_unique_topic_
+# across_snapshots in test_2c_robustness_and_recognition.py).  Snapshot-less
+# shapes stay fail-closed here.
 @pytest.mark.parametrize(
     ("buyer_snapshot", "seller_snapshot"),
-    ((None, None), (None, "later-capture"), ("older-capture", "later-capture")),
-    ids=("both-missing", "buyer-missing", "different-captures"),
+    ((None, None), (None, "later-capture")),
+    ids=("both-missing", "buyer-missing"),
 )
 def test_task4_safety_short_yes_needs_same_capture_proof(
     buyer_snapshot: str | None, seller_snapshot: str | None

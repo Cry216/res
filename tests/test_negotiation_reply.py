@@ -2666,8 +2666,9 @@ def test_check_1688_reply_missing_task_id_returns_usage():
         msg = FakeMessage("/check_1688_reply")
         await check_1688_reply_handler(msg)
         assert msg.answers
-        assert "Формат: /check_1688_reply <номер заявки> [force]" in msg.answers[0][0]
-        assert "Пример: /check_1688_reply 57" in msg.answers[0][0]
+        # Phase 2C: usage hints name the deployed short alias.
+        assert "Формат: /check <номер заявки> [force]" in msg.answers[0][0]
+        assert "Пример: /check 57" in msg.answers[0][0]
 
     asyncio.run(run())
 

@@ -392,6 +392,10 @@ SAVED_CHAT_READ_TIMEOUT_SECONDS = 30.0
 SAVED_CHAT_READ_RETRY_INTERVAL_SECONDS = 1.0
 READ_ONLY_RECONNECT_STABLE_POLLS = 2
 READ_ONLY_RECONNECT_RECOVERY_TIMEOUT_SECONDS = 10.0
+READ_ONLY_RECONNECT_SETTLE_SECONDS = 20.0
+READ_ONLY_RECONNECT_SETTLE_POLL_SECONDS = 2.0
+READ_ONLY_CONTACT_RECLICK_TIMEOUT_SECONDS = 10.0
+READ_ONLY_CONTACT_RECLICK_REREAD_SECONDS = 10.0
 TOTAL_FIRST_CONTACT_TIMEOUT_SECONDS = 90.0
 FIRST_CONTACT_AUTOMATION_TIMEOUT_ENV = "VISIBLE_1688_AUTOMATION_TIMEOUT_SECONDS"
 SEND_STEP_MIN_TIMEOUT_SECONDS = 40.0
@@ -1767,6 +1771,7 @@ def _sync_read_1688_chat_messages_with_uc(
             timeout_seconds=read_timeout_seconds,
             retry_interval_seconds=read_retry_interval_seconds,
             allow_read_only_reconnect_recovery=True,
+            reconnect_settle_seconds=READ_ONLY_RECONNECT_SETTLE_SECONDS,
         )
         if _read_only_login_ui_detected(driver, messages=messages):
             readiness = replace(readiness, ready=False, reason="login_required")
@@ -1782,6 +1787,38 @@ def _sync_read_1688_chat_messages_with_uc(
                 counts={},
                 readiness=readiness,
             )
+        if (
+            not latest_supplier_messages
+            and not readiness.loading_visible
+            and not readiness.reconnect_visible
+            and _read_only_contact_block_reason(readiness, counts=counts)
+            == "current_contact_not_selected"
+        ):
+            logger.info("hello_1688_read_only_contact_reclick_attempted")
+            reclick_readiness, reclick_selected = _read_only_contact_reclick(
+                driver,
+                requested_offer_id=requested_offer_id,
+                visible_debug=visible_debug,
+            )
+            if reclick_selected:
+                (
+                    messages,
+                    latest_supplier_messages,
+                    counts,
+                    readiness,
+                ) = _read_saved_1688_chat_messages_with_retry(
+                    driver,
+                    requested_offer_id=requested_offer_id,
+                    last_sent_message_zh=last_sent_message_zh,
+                    limit=limit,
+                    timeout_seconds=min(
+                        max(1.0, float(read_timeout_seconds or 0.0)),
+                        READ_ONLY_CONTACT_RECLICK_REREAD_SECONDS,
+                    ),
+                    retry_interval_seconds=read_retry_interval_seconds,
+                    allow_read_only_reconnect_recovery=True,
+                )
+
         retry_attempted = False
         reconnect_recovery_failed_after_click = bool(
             readiness.read_only_reconnect_recovery_attempted
@@ -1833,6 +1870,7 @@ def _sync_read_1688_chat_messages_with_uc(
                         timeout_seconds=read_timeout_seconds,
                         retry_interval_seconds=read_retry_interval_seconds,
                         allow_read_only_reconnect_recovery=True,
+                        reconnect_settle_seconds=READ_ONLY_RECONNECT_SETTLE_SECONDS,
                     )
                 else:
                     readiness = replace(
@@ -12428,6 +12466,7 @@ def _read_saved_1688_chat_messages_with_retry(
     timeout_seconds: float,
     retry_interval_seconds: float,
     allow_read_only_reconnect_recovery: bool = False,
+    reconnect_settle_seconds: float = 0.0,
 ) -> tuple[list[Any], list[Any], dict[str, int], ChatReadinessResult]:
     deadline = time.monotonic() + max(0.0, float(timeout_seconds or 0.0))
     best_messages: list[Any] = []
@@ -12437,6 +12476,7 @@ def _read_saved_1688_chat_messages_with_retry(
     reconnect_clickable_seen_count = 0
     reconnect_frame_path: tuple[int, ...] | None = None
     reconnect_click_execution_used = False
+    reconnect_settle_used = False
     while True:
         readiness = _read_only_chat_conversation_readiness_state(
             driver,
@@ -12668,8 +12708,26 @@ def _read_saved_1688_chat_messages_with_retry(
         best_messages, best_latest, best_counts, best_readiness = messages, latest, counts, readiness
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            if (
+                reconnect_settle_seconds > 0
+                and not reconnect_settle_used
+                and allow_read_only_reconnect_recovery
+                and best_readiness.reconnect_visible
+            ):
+                reconnect_settle_used = True
+                deadline = time.monotonic() + float(reconnect_settle_seconds)
+                logger.info(
+                    "hello_1688_read_only_reconnect_settle_started "
+                    "settle_seconds=%s poll_seconds=%s",
+                    float(reconnect_settle_seconds),
+                    READ_ONLY_RECONNECT_SETTLE_POLL_SECONDS,
+                )
+                continue
             return best_messages, best_latest, best_counts, best_readiness
-        time.sleep(min(max(0.1, float(retry_interval_seconds or 0.1)), remaining))
+        if reconnect_settle_used:
+            time.sleep(min(READ_ONLY_RECONNECT_SETTLE_POLL_SECONDS, remaining))
+        else:
+            time.sleep(min(max(0.1, float(retry_interval_seconds or 0.1)), remaining))
 
 
 def _read_only_reconnect_action_state(
@@ -12716,6 +12774,174 @@ def _read_only_reconnect_action_state(
         "composer_found": bool(raw.get("composerFound")),
         "composer_text": str(raw.get("composerText") or "")[:2000],
     }
+
+
+_READ_ONLY_CONTACT_RECLICK_SCRIPT = r"""
+/* visible_1688_read_only_contact_reclick */
+const requestedOfferId = String(arguments[0] || "");
+const viewportHeight = window.innerHeight || document.documentElement.clientHeight || 1;
+const viewportWidth = window.innerWidth || document.documentElement.clientWidth || 1;
+
+function norm(text) {
+  return String(text || "").replace(/\s+/g, " ").trim();
+}
+
+function visible(el) {
+  if (!el || !el.getBoundingClientRect) return false;
+  const style = window.getComputedStyle(el);
+  const r = el.getBoundingClientRect();
+  return style.display !== "none" &&
+    style.visibility !== "hidden" &&
+    Number(style.opacity || 1) !== 0 &&
+    r.width > 0 &&
+    r.height > 0 &&
+    r.bottom >= 0 &&
+    r.top <= viewportHeight;
+}
+
+function textOf(el) {
+  if (!el) return "";
+  return norm([
+    el.innerText || "",
+    el.textContent || "",
+    el.getAttribute("aria-label") || "",
+    el.getAttribute("title") || "",
+    el.getAttribute("data-title") || "",
+    el.getAttribute("class") || "",
+    el.id || ""
+  ].join(" "));
+}
+
+function contextMarkers() {
+  const markers = [];
+  if (requestedOfferId) markers.push(requestedOfferId);
+  try {
+    const url = new URL(window.location.href);
+    for (const key of ["offerId", "offer_id", "itemId", "item_id", "id", "touid", "toUid", "uid"]) {
+      const value = url.searchParams.get(key);
+      if (value && value.length >= 3) markers.push(value);
+    }
+  } catch (_) {}
+  return Array.from(new Set(markers));
+}
+
+const selectors = [
+  "[aria-selected]",
+  "[class*='selected']",
+  "[class*='active']",
+  "[class*='contact']",
+  "[class*='session']",
+  "[class*='conversation']",
+  "[class*='list-item']",
+  "[class*='item']",
+  "[role='listitem']",
+  "li"
+].join(",");
+const rows = [];
+const seen = new Set();
+for (const el of Array.from(document.querySelectorAll(selectors)).slice(0, 1600)) {
+  if (!visible(el) || seen.has(el)) continue;
+  seen.add(el);
+  const r = el.getBoundingClientRect();
+  if (r.left > viewportWidth * 0.62 || r.width < 40 || r.height < 16) continue;
+  const text = textOf(el);
+  if (!text || text.length > 800) continue;
+  rows.push({el, rect: r, text});
+}
+rows.sort((a, b) => a.rect.top - b.rect.top || a.rect.left - b.rect.left);
+const markers = contextMarkers();
+const matchingRow = markers.length
+  ? rows.find((row) => markers.some((marker) => row.text.includes(marker)))
+  : null;
+if (!matchingRow) {
+  return {rowFound: false, clicked: false, rowText: ""};
+}
+matchingRow.el.click();
+return {rowFound: true, clicked: true, rowText: matchingRow.text.slice(0, 200)};
+"""
+
+
+def _read_only_contact_click_state(
+    driver: Any,
+    *,
+    requested_offer_id: str | None,
+) -> dict[str, Any]:
+    """Click only the sidebar row that names the requested conversation."""
+
+    for frame_path in _chat_readiness_frame_paths(driver):
+        if not _switch_to_frame_path(driver, frame_path):
+            continue
+        try:
+            raw = driver.execute_script(
+                _READ_ONLY_CONTACT_RECLICK_SCRIPT,
+                str(requested_offer_id or ""),
+            )
+        except (NoSuchWindowException, WebDriverException):
+            continue
+        finally:
+            _switch_to_default_content(driver)
+        if not isinstance(raw, dict):
+            continue
+        if raw.get("clicked"):
+            return {
+                "clicked": True,
+                "row_found": True,
+                "row_text": str(raw.get("rowText") or "")[:200],
+            }
+        if raw.get("rowFound"):
+            return {"clicked": False, "row_found": True, "row_text": str(raw.get("rowText") or "")[:200]}
+    return {"clicked": False, "row_found": False, "row_text": ""}
+
+
+def _read_only_contact_reclick(
+    driver: Any,
+    *,
+    requested_offer_id: str | None,
+    visible_debug: bool,
+) -> tuple[ChatReadinessResult, bool]:
+    """One bounded in-tab recovery: re-click the task's contact, wait for selection.
+
+    Clicks only a sidebar row whose text names the requested conversation
+    (offer id / URL identity markers, same guard as the send-path readiness
+    script), then waits bounded for the conversation to become selected.
+    """
+
+    deadline = time.monotonic() + READ_ONLY_CONTACT_RECLICK_TIMEOUT_SECONDS
+    clicked = False
+    row_text = ""
+    last_readiness = ChatReadinessResult(False, reason="contact_reclick_not_attempted")
+    while time.monotonic() <= deadline:
+        click_state = _read_only_contact_click_state(
+            driver,
+            requested_offer_id=requested_offer_id,
+        )
+        if click_state["clicked"] and not clicked:
+            clicked = True
+            row_text = click_state["row_text"]
+            logger.info("hello_1688_read_only_contact_reclick_clicked")
+        last_readiness = _read_only_chat_conversation_readiness_state(
+            driver,
+            requested_offer_id=requested_offer_id,
+        )
+        if (
+            last_readiness.current_contact_selected
+            and not last_readiness.no_contact_visible
+            and not last_readiness.loading_visible
+            and not last_readiness.reconnect_visible
+        ):
+            logger.info("hello_1688_read_only_contact_reclick_selected")
+            _visible_1688_log("contact_reclick_selected=true", enabled=visible_debug)
+            return last_readiness, True
+        if not clicked and not click_state["row_found"]:
+            logger.info("hello_1688_read_only_contact_reclick_no_match")
+            break
+        time.sleep(0.5)
+    logger.info(
+        "hello_1688_read_only_contact_reclick_failed clicked=%s row_text=%s",
+        str(clicked).lower(),
+        _log_value(row_text, 200),
+    )
+    return last_readiness, False
 
 
 def _read_only_reconnect_composer_changed(

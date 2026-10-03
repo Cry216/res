@@ -2517,19 +2517,39 @@ def test_background_watcher_no_new_reply_sends_no_telegram_notification() -> Non
 
 def test_background_watcher_no_contact_selected_transient_does_not_send_no_new_reply_text() -> None:
     async def run() -> None:
+        # 2C failure throttling: the first failure of an episode is
+        # journal-only; the push goes out on the second consecutive failure
+        # and stays silent for the rest of the episode until a successful
+        # check resets the streak.
         store = FakeWatchStore([_watch(notify_empty_every=1)])
-        checker = FakeCheckService([_chat_not_loaded_current_contact_not_selected()])
+        checker = FakeCheckService(
+            [
+                _chat_not_loaded_current_contact_not_selected(),
+                _chat_not_loaded_current_contact_not_selected(),
+            ]
+        )
         bot = FakeBot()
         service = _service(checker, store)
 
-        result = await service.run_once(bot=bot)
+        first = await service.run_once(bot=bot)
 
-        assert result.empty_notification_count == 0
-        assert result.error_notification_count == 1
+        assert first.empty_notification_count == 0
+        assert first.error_notification_count == 0
+        assert bot.messages == []
         assert store.mark_empty_calls == []
         assert store.mark_error_calls == [
-            {"watch_id": 1, "error_key": "chat_not_loaded:current_contact_not_selected"}
+            {"watch_id": 1, "error_key": "chat_not_loaded:current_contact_not_selected|f1"}
         ]
+        assert store.watches[0].consecutive_empty_checks == 0
+
+        second = await service.run_once(bot=bot)
+
+        assert second.empty_notification_count == 0
+        assert second.error_notification_count == 1
+        assert store.mark_error_calls[-1] == {
+            "watch_id": 1,
+            "error_key": "chat_not_loaded:current_contact_not_selected|p2",
+        }
         assert store.watches[0].consecutive_empty_checks == 0
         assert len(bot.messages) == 1
         text = bot.messages[0]["text"]

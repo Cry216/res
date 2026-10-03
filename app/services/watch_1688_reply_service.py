@@ -410,9 +410,32 @@ class Watch1688ReplyService:
                     continue
 
                 if outcome.final_result in WATCH_ERROR_RESULTS:
+                    # 2C failure throttling: the first failure of an episode is
+                    # journal-only; the push goes out on the second consecutive
+                    # failure and stays silent for the rest of the episode.  A
+                    # successful check clears last_error_key, which resets it.
                     error_key = _error_key_for_outcome(outcome)
-                    if error_key == getattr(watch, "last_error_key", None):
-                        await self._mark_checked(watch_id=watch_id)
+                    stored_key, stored_streak, stored_pushed = _parse_watch_failure_state(
+                        getattr(watch, "last_error_key", None)
+                    )
+                    streak = stored_streak + 1
+                    if stored_pushed or streak < 2:
+                        logger.info(
+                            "watch_1688_reply_failure_journaled task_id=%s error_key=%s "
+                            "streak=%s already_pushed=%s",
+                            task_id,
+                            error_key,
+                            streak,
+                            _bool_text(stored_pushed),
+                        )
+                        await self._mark_error(
+                            watch_id=watch_id,
+                            error_key=_encode_watch_failure_state(
+                                error_key,
+                                streak,
+                                pushed=stored_pushed,
+                            ),
+                        )
                         continue
 
                     sent = await self._send_message(
@@ -422,9 +445,24 @@ class Watch1688ReplyService:
                     )
                     if sent:
                         error_notification_count += 1
-                        await self._mark_error(watch_id=watch_id, error_key=error_key)
+                        await self._mark_error(
+                            watch_id=watch_id,
+                            error_key=_encode_watch_failure_state(
+                                error_key,
+                                streak,
+                                pushed=True,
+                            ),
+                        )
                     else:
                         failed_count += 1
+                        await self._mark_error(
+                            watch_id=watch_id,
+                            error_key=_encode_watch_failure_state(
+                                error_key,
+                                streak,
+                                pushed=stored_pushed,
+                            ),
+                        )
                     continue
 
                 await self._mark_checked(watch_id=watch_id)
@@ -949,7 +987,8 @@ def format_watch_1688_status(watches: list[Any]) -> str:
             ]
         )
         if last_error:
-            lines.append(f"Требует внимания (техническая причина): {last_error}")
+            error_text, _, _ = _parse_watch_failure_state(last_error)
+            lines.append(f"Требует внимания (техническая причина): {error_text or last_error}")
     return "\n".join(lines)
 
 
@@ -1197,6 +1236,30 @@ def _one_line(value: Any) -> str:
 def _error_key_for_outcome(outcome: Check1688ReplyOutcome) -> str:
     reason = (outcome.error or outcome.final_result or "unknown").strip()
     return f"{outcome.final_result}:{reason}"[:255]
+
+
+def _parse_watch_failure_state(stored: Any) -> tuple[str, int, bool]:
+    """Decode last_error_key payloads written by _encode_watch_failure_state.
+
+    Legacy/plain keys decode as streak 0, not pushed — the next failure then
+    starts a fresh episode at streak 1 (journal-only), so the throttle turns
+    on gracefully after deploy.
+    """
+
+    raw = str(stored or "")
+    separator = raw.rfind("|")
+    if separator <= 0 or len(raw) - separator < 3:
+        return raw, 0, False
+    flag = raw[separator + 1]
+    digits = raw[separator + 2 :]
+    if flag not in {"f", "p"} or not digits.isdigit():
+        return raw, 0, False
+    return raw[:separator], int(digits), flag == "p"
+
+
+def _encode_watch_failure_state(error_key: str, streak: int, *, pushed: bool) -> str:
+    key = error_key[: 255 - 12]
+    return f"{key}|{'p' if pushed else 'f'}{max(1, int(streak))}"
 
 
 # 3a-1b: client-facing quiet hours.  Watch ticks keep RUNNING inside the
