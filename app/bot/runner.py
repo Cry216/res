@@ -9,6 +9,7 @@ from urllib.parse import urlsplit, urlunsplit
 from aiogram import Bot, Dispatcher
 
 from app.bot.admin_logs import router as admin_logs_router
+from app.bot.command_menu import register_client_command_menu
 from app.bot.diagnostics import router as diagnostics_router
 from app.bot.handlers import router
 from app.bot.hello_1688 import router as hello_1688_router
@@ -77,6 +78,8 @@ async def main() -> None:
     print(f"[TELEGRAM] bot_id={me.id}", flush=True)
     print(f"[TELEGRAM] bot_username={me.username or 'unknown'}", flush=True)
     print(f"[TELEGRAM] bot_first_name={me.first_name or 'unknown'}", flush=True)
+    menu_registered = await register_client_command_menu(bot)
+    print(f"[TELEGRAM] client_command_menu_registered={str(menu_registered).lower()}", flush=True)
     dispatcher = Dispatcher()
     router_names = [
         ("app.bot.diagnostics.router", diagnostics_router),

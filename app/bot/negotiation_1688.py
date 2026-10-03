@@ -215,7 +215,7 @@ USER_1688_AUTH_STATUS_LABELS_RU["auth_link_pending"] = _repair_inserted_text(
 _NEGOTIATE_1688_BROWSER_LOCK = asyncio.Lock()
 
 
-@router.message(Command("connect_1688"))
+@router.message(Command("connect_1688", "connect"))
 async def connect_1688_handler(message: Message) -> None:
     try:
         require_public_1688_auth_base_url()
@@ -288,7 +288,7 @@ async def negotiation_reply_handler(message: Message) -> None:
     )
 
 
-@router.message(Command("check_1688_reply"))
+@router.message(Command("check_1688_reply", "check"))
 async def check_1688_reply_handler(message: Message) -> None:
     parsed = _parse_check_1688_reply_payload(_command_payload(message.text))
     if parsed is None:
@@ -343,7 +343,7 @@ async def check_1688_reply_handler(message: Message) -> None:
         chrome_lease.release()
 
 
-@router.message(Command("pending_1688_reply"))
+@router.message(Command("pending_1688_reply", "draft"))
 async def pending_1688_reply_handler(message: Message) -> None:
     task_id = _parse_task_id(_command_payload(message.text))
     if task_id is None:
@@ -566,7 +566,7 @@ async def _send_latest_pending_reply_core(
     return outcome, None
 
 
-@router.message(Command("send_1688_reply"))
+@router.message(Command("send_1688_reply", "reply"))
 async def send_1688_reply_handler(message: Message) -> None:
     task_id = _parse_task_id(_command_payload(message.text))
     if task_id is None:
@@ -1002,7 +1002,7 @@ async def new_1688_request_handler(message: Message) -> None:
     )
 
 
-@router.message(Command("send_1688_initial"))
+@router.message(Command("send_1688_initial", "first"))
 async def send_1688_initial_handler(message: Message) -> None:
     task_id = _parse_task_id(_command_payload(message.text))
     if task_id is None:
@@ -1256,7 +1256,7 @@ async def watch_1688_handler(message: Message) -> None:
     )
 
 
-@router.message(Command("unwatch_1688"))
+@router.message(Command("unwatch_1688", "unwatch"))
 async def unwatch_1688_handler(message: Message) -> None:
     task_id = _parse_task_id(_command_payload(message.text))
     if task_id is None:
@@ -1346,7 +1346,7 @@ async def negotiation_summary_handler(message: Message) -> None:
     await message.answer(outcome.telegram_text, disable_web_page_preview=True)
 
 
-@router.message(Command("summary_1688"))
+@router.message(Command("summary_1688", "summary"))
 async def summary_1688_handler(message: Message) -> None:
     parsed = _parse_summary_task_id(_command_payload(message.text))
     if parsed[1] == "missing":
@@ -1511,7 +1511,7 @@ async def negotiation_status_handler(message: Message) -> None:
     await message.answer(format_negotiation_status(task), disable_web_page_preview=True)
 
 
-@router.message(Command("negotiation_list"))
+@router.message(Command("negotiation_list", "list"))
 async def negotiation_list_handler(message: Message) -> None:
     telegram_id = _telegram_id(message)
     status_filter = _parse_list_status_filter(_command_payload(message.text))
