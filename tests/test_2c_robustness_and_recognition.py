@@ -1182,6 +1182,288 @@ def test_history_path_closes_bare_refusal_with_wh_track_open_and_no_snapshot_id(
     assert result == ("direct_kazakhstan_shipping", False)
 
 
+from app.browser.controller_1688 import BrowserChatReadResult  # noqa: E402
+
+_2D_CHAT_URL = (
+    "https://air.1688.com/app/ocms-fusion-components-1688/def_cbu_web_im/"
+    "index.html?touid=cnalichn%E8%8B%A5%E4%BC%A6%E7%AE%B1%E5%8C%85%E5%B7%A5%E5%8E%82"
+    "&siteid=cnalichn&offerId=1042153061037"
+)
+
+
+def _2d_message(**overrides):
+    from app.browser.controller_1688 import BrowserChatMessageCandidate
+
+    values = dict(
+        text="发不了",
+        sender_guess="supplier",
+        sender_reason="central_geometry_left_bubble",
+        timestamp="2026-10-02 14:41:29",
+        frame_url=_2D_CHAT_URL,
+        page_url=_2D_CHAT_URL,
+        selector="div.message-list > div.rc-scrollbars-view > div.message-item",
+        candidate_zone="central_chat",
+        message_type="message",
+        dom_order=4,
+        candidate_source="central_row",
+        raw_html='<div class="message-item"><pre class="edit">发不了</pre></div>',
+        frame_role="conversation",
+        owner_kind="conversational_message",
+        owner_selector="div.ww_box > div.ww_message > div.message-list > div.rc-scrollbars-view",
+        owner_class="message-item",
+        owner_message_id=None,
+    )
+    values.update(overrides)
+    return BrowserChatMessageCandidate(**values)
+
+
+# --- 2D round-2: positions collapse same-signature repeats; the brain
+# --- refreshes saved untrusted rows from a fresh authoritative read.
+
+def test_positions_collapse_non_adjacent_same_signature_repeats() -> None:
+    # The reader emits several generations of one physical bubble; the live
+    # task-7 read produced phrase1, 你好, phrase2, 发不了, phrase1 AGAIN (same
+    # bubble time) — the non-adjacent repeat of the identical signature must
+    # collapse instead of failing the whole boundary closed.
+    messages = [
+        _2d_message(
+            text="您好，我对这个产品感兴趣。请问如果订购20个，价格是多少？请问可以发货到哈萨克斯坦吗？谢谢。",
+            timestamp="2026-10-02 14:22:05",
+            dom_order=1,
+        ),
+        _2d_message(text="你好", timestamp="2026-10-02 14:26:14", dom_order=2),
+        _2d_message(
+            text="感谢您的回复。请问可以直接发货到哈萨克斯坦吗？请提供准确单价。谢谢。",
+            timestamp="2026-10-02 14:38:55",
+            dom_order=3,
+        ),
+        _2d_message(text="发不了", timestamp="2026-10-02 14:41:29", dom_order=4),
+        _2d_message(
+            text="您好，我对这个产品感兴趣。请问如果订购20个，价格是多少？请问可以发货到哈萨克斯坦吗？谢谢。",
+            timestamp="2026-10-02 14:22:05",
+            dom_order=9,
+        ),
+    ]
+    read_result = BrowserChatReadResult(
+        success=True,
+        messages=messages,
+        latest_supplier_messages=[messages[3]],
+        strict_chat_url_valid=True,
+        conversation_present=True,
+        current_contact_selected=True,
+        chat_history_loaded=True,
+        central_message_area_found=True,
+        pages_count=1,
+    )
+    from app.services.check_1688_reply_service import (  # noqa: E402
+        _trusted_conversation_logical_positions,
+    )
+
+    positions = _trusted_conversation_logical_positions(
+        read_result=read_result,
+        source_scope="task:7:central_conversation",
+        target_chat_url=_2D_CHAT_URL,
+    )
+    assert positions, "same-signature repeats must collapse, not fail closed"
+    assert all(position.snapshot_id for position in positions.values())
+
+
+def test_positions_treat_same_text_different_time_as_distinct_bubbles() -> None:
+    # Same text at DIFFERENT bubble times = two genuinely distinct messages
+    # (each keeps its own logical key, both trusted) — the chronology
+    # fail-closed contract lives in the adjacency reader, not here.
+    messages = [
+        _2d_message(
+            text="请问可以直接发货到哈萨克斯坦吗？",
+            timestamp="2026-10-02 10:00:00",
+            dom_order=1,
+        ),
+        _2d_message(text="你好", timestamp="2026-10-02 10:05:00", dom_order=2),
+        _2d_message(
+            text="请问可以直接发货到哈萨克斯坦吗？",
+            timestamp="2026-10-02 11:00:00",
+            dom_order=3,
+        ),
+        _2d_message(text="发不了", timestamp="2026-10-02 12:00:00", dom_order=4),
+    ]
+    read_result = BrowserChatReadResult(
+        success=True,
+        messages=messages,
+        latest_supplier_messages=[messages[3]],
+        strict_chat_url_valid=True,
+        conversation_present=True,
+        current_contact_selected=True,
+        chat_history_loaded=True,
+        central_message_area_found=True,
+        pages_count=1,
+    )
+    from app.services.check_1688_reply_service import (  # noqa: E402
+        _trusted_conversation_logical_positions,
+    )
+
+    positions = _trusted_conversation_logical_positions(
+        read_result=read_result,
+        source_scope="task:7:central_conversation",
+        target_chat_url=_2D_CHAT_URL,
+    )
+    assert len(positions) == len(messages)
+    assert all(position.snapshot_id for position in positions.values())
+
+
+def test_brain_refresh_lifts_saved_untrusted_rows_to_trusted() -> None:
+    # Trust refresh: an authoritative re-read of a known message lifts the
+    # saved pre-2D generation (snapshot_id=None) to the fresh trust fields
+    # instead of skipping it as a duplicate.
+    previous_observations = [
+        _obs(
+            actor="buyer",
+            origin="sent_buyer_question",
+            text="请问可以直接发货到哈萨克斯坦吗？",
+            order=None,
+            observed_at="2026-10-02T10:00:00Z",
+            snapshot=None,
+        ),
+        _obs(
+            actor="supplier",
+            origin="supplier_reply",
+            text="发不了",
+            order=None,
+            observed_at="2026-10-02T11:00:00Z",
+            snapshot=None,
+        ),
+    ]
+    current_observations = [
+        _obs(
+            actor="buyer",
+            origin="sent_buyer_question",
+            text="请问可以直接发货到哈萨克斯坦吗？",
+            order=None,
+            observed_at="2026-10-02T12:00:00Z",
+            snapshot="snap-fresh",
+        ),
+        _obs(
+            actor="supplier",
+            origin="supplier_reply",
+            text="发不了",
+            order=None,
+            observed_at="2026-10-02T12:05:00Z",
+            snapshot="snap-fresh",
+        ),
+    ]
+    state = CanonicalNegotiationBrain().ingest(
+        task_id=7,
+        previous_state=None,
+        observations=previous_observations + current_observations,
+    ).state
+    active = [o for o in state.observations if o.validity == "active"]
+    trusted = [o for o in active if o.source_snapshot_id]
+    assert trusted, "refresh must lift saved rows to the fresh trust fields"
+    refreshed_texts = {str(o.raw_text) for o in trusted}
+    assert "请问可以直接发货到哈萨克斯坦吗？" in refreshed_texts
+    assert "发不了" in refreshed_texts
+    fact = next(
+        item
+        for item in state.supplier_facts
+        if item.semantic_key == "direct_kazakhstan_shipping"
+    )
+    assert fact.normalized_value is False
+    assert fact.status == "confirmed"
+
+
+def test_brain_refresh_closes_direct_kz_from_pre_2d_untrusted_history() -> None:
+    # The full task-7 chain: saved buyer questions and the bare refusal are
+    # all pre-2D untrusted rows; a fresh authoritative read re-reads the SAME
+    # messages and the history-based closing fires on the refreshed rows.
+    previous_observations = [
+        _obs(
+            actor="buyer",
+            origin="sent_buyer_question",
+            text="您好，我对这个产品感兴趣。请问如果订购20个，价格是多少？请问可以发货到哈萨克斯坦吗？谢谢。",
+            order=None,
+            observed_at="2026-10-02T14:22:05Z",
+            snapshot=None,
+        ),
+        _obs(
+            actor="supplier",
+            origin="supplier_reply",
+            text="你好",
+            order=None,
+            observed_at="2026-10-02T14:26:14Z",
+            snapshot=None,
+        ),
+        _obs(
+            actor="buyer",
+            origin="sent_buyer_question",
+            text="感谢您的回复。请问可以直接发货到哈萨克斯坦吗？请提供准确单价。谢谢。",
+            order=None,
+            observed_at="2026-10-02T14:38:55Z",
+            snapshot=None,
+        ),
+        _obs(
+            actor="supplier",
+            origin="supplier_reply",
+            text="发不了",
+            order=None,
+            observed_at="2026-10-02T19:41:00Z",
+            snapshot=None,
+        ),
+    ]
+    current_observations = [
+        _obs(
+            actor="buyer",
+            origin="sent_buyer_question",
+            text="您好，我对这个产品感兴趣。请问如果订购20个，价格是多少？请问可以发货到哈萨克斯坦吗？谢谢。",
+            order=None,
+            observed_at="2026-10-02T14:22:05Z",
+            snapshot="snap-fresh",
+        ),
+        _obs(
+            actor="supplier",
+            origin="supplier_reply",
+            text="你好",
+            order=None,
+            observed_at="2026-10-02T14:26:14Z",
+            snapshot="snap-fresh",
+        ),
+        _obs(
+            actor="buyer",
+            origin="sent_buyer_question",
+            text="感谢您的回复。请问可以直接发货到哈萨克斯坦吗？请提供准确单价。谢谢。",
+            order=None,
+            observed_at="2026-10-02T14:38:55Z",
+            snapshot="snap-fresh",
+        ),
+        _obs(
+            actor="supplier",
+            origin="supplier_reply",
+            text="发不了",
+            order=None,
+            observed_at="2026-10-02T19:41:00Z",
+            snapshot="snap-fresh",
+        ),
+    ]
+    state = CanonicalNegotiationBrain().ingest(
+        task_id=7,
+        previous_state=None,
+        observations=previous_observations + current_observations,
+    ).state
+    fact = next(
+        item
+        for item in state.supplier_facts
+        if item.semantic_key == "direct_kazakhstan_shipping"
+    )
+    assert fact.normalized_value is False
+    assert fact.status == "confirmed"
+    assert all(
+        item.semantic_key != "unit_price" for item in state.supplier_facts
+    )
+    assert all(
+        item.semantic_key != "direct_kazakhstan_shipping"
+        for item in state.supplier_facts
+        if item.normalized_value is True
+    )
+
+
 def test_brain_reconcile_closes_direct_kz_wh_unit_price_stays_open() -> None:
     # Full-chain live shape: snapshot-less observations, both tracks relevant,
     # bare refusal closes direct_kz and leaves unit_price untouched.

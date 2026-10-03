@@ -2943,16 +2943,33 @@ def _trusted_conversation_logical_positions(
 
     positions: dict[str, _TrustedConversationPosition] = {}
     for boundary, entries in grouped.items():
-        signatures: dict[str, tuple[str, str]] = {}
+        signatures: dict[str, tuple[str, str, str]] = {}
         logical_orders: dict[str, int] = {}
         last_key: str | None = None
         next_order = 1
         valid = True
         for message, actor, logical_key in entries:
-            signature = (actor, _message_hash(_message_text(message)))
+            # 2D: a repeated read of the SAME physical bubble carries the same
+            # bubble timestamp; two genuinely different messages with the same
+            # text differ in their bubble time (or have none — those keep the
+            # fail-closed behavior).  Non-adjacent repeats of the identical
+            # signature are reader generations of one bubble, not chronology
+            # violations.
+            signature = (
+                actor,
+                _message_hash(_message_text(message)),
+                str(_message_value(message, "timestamp", "") or ""),
+            )
             existing_signature = signatures.get(logical_key)
             if existing_signature is not None:
-                if existing_signature != signature or last_key != logical_key:
+                # 2D: the reader emits several generations of the SAME physical
+                # bubble (central_row + message_dom + text_node passes); a
+                # non-adjacent repeat of the identical signature is one more
+                # generation, not a chronology violation.  A DIFFERENT
+                # signature under the same logical key (different time, actor
+                # or text — e.g. a bot genuinely re-asking the same question)
+                # still fails the whole boundary closed.
+                if existing_signature != signature:
                     valid = False
                     break
                 continue
@@ -3006,7 +3023,7 @@ def _trusted_candidate_conversation_boundary(
         return None
     if (
         (frame.hostname or "").casefold() != "air.1688.com"
-        or "def_cbu_web_im_core" not in (frame.path or "").casefold()
+        or "def_cbu_web_im" not in (frame.path or "").casefold()
     ):
         return None
     target_offer_id, target_seller_id = target_identity
@@ -3194,7 +3211,27 @@ def _seller_identity_resolution_from_chat_url(
         values.add(value)
 
     if len(values) > 1:
-        return _UrlIdentityResolution(value=None, valid=False)
+        # 2D: 1688 writes the seller in two spellings of the SAME identity —
+        # the siteid-prefixed login in touid (cnalichn<nick>) and the bare
+        # nick in sourceValue.targetLoginId.  Collapse the siteid prefix
+        # before declaring a conflict; two genuinely different sellers still
+        # stay invalid.
+        siteids = {
+            str(value).strip().casefold()
+            for value in params.get("siteid", [])
+            if str(value).strip()
+        }
+        stripped = set()
+        for value in values:
+            base = value
+            for prefix in siteids:
+                if base.casefold().startswith(prefix) and len(base) > len(prefix):
+                    base = base[len(prefix) :]
+                    break
+            stripped.add(base)
+        if len(stripped) != 1:
+            return _UrlIdentityResolution(value=None, valid=False)
+        values = stripped
     return _UrlIdentityResolution(
         value=next(iter(values)) if values else None,
         valid=True,

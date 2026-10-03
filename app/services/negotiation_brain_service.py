@@ -839,8 +839,11 @@ class CanonicalNegotiationBrain:
             previous.observations,
             current_observations,
         )
-        all_observations = _merge_observations(
-            [*previous_observations, *_legacy_supplier_observations(previous), *current_observations]
+        all_observations = _refresh_trust_from_current(
+            _merge_observations(
+                [*previous_observations, *_legacy_supplier_observations(previous), *current_observations]
+            ),
+            current_observations,
         )
         active_observations = [
             observation
@@ -1299,6 +1302,52 @@ def _compatible_observation_identity_aliases(
             continue
         aliases[prior.observation_id] = current_observation
     return aliases
+
+
+def _refresh_trust_from_current(
+    merged: list[NegotiationObservation],
+    current: Sequence[NegotiationObservation],
+) -> list[NegotiationObservation]:
+    """2D trust refresh: an authoritative re-read of a known message lifts the
+    saved generation to the fresh trust fields instead of leaving the pre-2D
+    untrusted row (snapshot_id=None) in place forever.
+
+    Matching key: (actor, origin, source_scope, normalized_text) — the same
+    tuple the reader dedup treats as one message; the fresh owner-validated
+    copy (with the current source_snapshot_id) wins.  Genuine duplicates with
+    identical text stay collapsed, which is the documented content+direction
+    identity collision behavior."""
+    fresh_by_key: dict[tuple[str, str, str, str], NegotiationObservation] = {}
+    for observation in current:
+        if (
+            observation.validity == "active"
+            and observation.source_kind == "browser_chat_reader"
+            and observation.source_trust == "owner_validated_conversation_snapshot"
+            and observation.source_snapshot_id
+        ):
+            fresh_by_key.setdefault(
+                (
+                    observation.actor,
+                    observation.origin,
+                    observation.source_scope or "",
+                    observation.normalized_text,
+                ),
+                observation,
+            )
+    if not fresh_by_key:
+        return merged
+    refreshed: list[NegotiationObservation] = []
+    for observation in merged:
+        fresh = fresh_by_key.get(
+            (
+                observation.actor,
+                observation.origin,
+                observation.source_scope or "",
+                observation.normalized_text,
+            )
+        )
+        refreshed.append(fresh if fresh is not None else observation)
+    return _ordered_observations(refreshed)
 
 
 def _reconcile_previous_observations(
