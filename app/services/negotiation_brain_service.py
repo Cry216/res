@@ -2796,7 +2796,14 @@ def _buyer_message_question_topics(text: str) -> tuple[str, ...]:
     topics: list[str] = []
     for segment in re.findall(r"[^?？]*[?？]", compact):
         body = segment[:-1]
-        greeting = re.match(r"^(?:您好|你好|老板您好|亲您好)[，,。.!！]*", body)
+        # 2C-v2: battle task-7 — the composed follow-up opens with a thank-you
+        # shell (感谢您的回复。); without stripping it the terminal question
+        # fails the strict fullmatch and the topic vanishes from question
+        # history.  The strict prefix+subject+吗 fullmatch still applies.
+        greeting = re.match(
+            r"^(?:您好|你好|老板您好|亲您好|感谢您的回复|感谢回复|谢谢您的回复|谢谢回复)[，,。.!！]*",
+            body,
+        )
         if greeting is not None:
             body = body[greeting.end() :]
         interest = re.match(r"^我对(?:这个|该)?产品(?:很)?感兴趣[，,。.!！]*", body)
@@ -2830,11 +2837,15 @@ def _topic_history_short_answer_target(
 ) -> tuple[str, bool] | None:
     """Close an open topic from sent_buyer_question history without adjacency.
 
-    Strict guards: the answer is a bare yes/no on a trusted snapshot; exactly
-    one distinct trusted sent_buyer_question text asks the topic; the answer
-    carries no other-topic confirmed evidence; and no other supplier message
-    already proves the opposite boolean for the topic (never overrides a
-    confirmed fact).
+    Strict guards: the answer is a bare yes/no on a trusted snapshot; at least
+    one distinct trusted sent_buyer_question text asks the topic (the bot
+    legitimately re-asks a topic in composed follow-ups, so several distinct
+    phrases per topic are normal in real negotiations; distinct phrases are
+    counted by normalized text key); the newest question must not be newer
+    than the answer; the answer carries no other-topic confirmed evidence; and
+    no other supplier message already proves the opposite boolean for the
+    topic (never overrides a confirmed fact).  With more than one asked
+    relevant topic the target is ambiguous and the path fails closed.
     """
 
     positive = _short_answer_polarity(supplier.normalized_text)
@@ -2855,10 +2866,17 @@ def _topic_history_short_answer_target(
             continue
         for semantic_key in _buyer_message_question_topics(observation.normalized_text):
             questions_by_topic.setdefault(semantic_key, set()).add(observation.normalized_text)
+    # 2C-v2: count DISTINCT trusted sent phrases per topic (normalized text
+    # key).  The bot re-asks topics in composed follow-ups, so a real topic
+    # normally accumulates several phrases over a negotiation; requiring
+    # exactly one made every re-asked topic un-closable (task-7 battle:
+    # two trusted phrases asked direct_kazakhstan_shipping, the bare 发不了
+    # never closed it).  Topic-level ambiguity is handled by the unchanged
+    # single-candidate check below, and every other guard stays strict.
     candidates = [
         semantic_key
         for semantic_key, texts in questions_by_topic.items()
-        if semantic_key in relevant_keys and len(texts) == 1
+        if semantic_key in relevant_keys and texts
     ]
     if len(candidates) != 1:
         return None

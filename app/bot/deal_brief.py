@@ -317,10 +317,25 @@ def _format_canonical_1688_deal_brief(
             "уточняющий вопрос — без извинений и упоминаний перевода."
         )
     if authoritative_draft_zh:
+        state_pending_for_translation = state.get("pending_draft")
+        pending_russian = ""
+        if isinstance(state_pending_for_translation, Mapping):
+            pending_russian = _text(state_pending_for_translation.get("russian"), limit=900)
+            pending_chinese = _text(state_pending_for_translation.get("chinese"), limit=2000)
+            if (
+                not pending_russian
+                or not pending_chinese
+                or _normalized_supplier_text_key(pending_chinese)
+                != _normalized_supplier_text_key(draft_zh)
+            ):
+                pending_russian = ""
+        translation_line = (
+            f"\n(перевод: «{pending_russian}»)" if pending_russian else ""
+        )
         sections.extend(
             (
                 draft_heading + "\n" + draft_ru,
-                "Следующее сообщение на китайском:\n" + draft_zh,
+                "Следующее сообщение на китайском:\n" + draft_zh + translation_line,
             )
         )
     elif bool(getattr(outcome, "draft_already_sent", False)):

@@ -3,6 +3,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
+import unicodedata
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from os import getenv
@@ -760,9 +763,10 @@ def format_watch_1688_reply_notification(outcome: Check1688ReplyOutcome) -> str:
     translation = outcome.translation_ru or "Перевод недоступен — попробую ещё раз при следующей проверке."
     summary = outcome.summary_ru or "Краткое содержание недоступно."
     suggested_reply = _authoritative_watch_draft_text(outcome.suggested_reply_zh)
+    translation_line = _draft_russian_parenthetical(outcome, suggested_reply)
     draft_section = (
         "Черновик вашего ответа:\n"
-        f"{suggested_reply}\n\n"
+        f"{suggested_reply}{translation_line}\n\n"
         if suggested_reply
         else "Готового черновика пока нет — бот подготовит его после проверки данных заявки.\n\n"
     )
@@ -815,7 +819,7 @@ def format_watch_1688_needs_approval_notification(
             "Ответ поставщика:\n"
             f"{_clean_text(outcome.original_text)}\n\n"
             "Черновик вашего ответа:\n"
-            f"{suggested_reply}\n\n"
+            f"{suggested_reply}{_draft_russian_parenthetical(outcome, suggested_reply)}\n\n"
             "Ничего не отправлено — черновик ждёт подтверждения кнопкой ниже."
         )
     return (
@@ -1167,6 +1171,59 @@ def _summary_pending_reply_text(summary: Any) -> str:
 
 def _authoritative_watch_draft_text(value: object) -> str:
     return value if isinstance(value, str) and value else ""
+
+
+def _draft_normalized_key(text: str) -> str:
+    normalized = unicodedata.normalize("NFKC", text or "")
+    return re.sub(r"\s+", "", normalized)
+
+
+def _pending_draft_mapping(outcome: Check1688ReplyOutcome) -> dict[str, Any]:
+    """Canonical pending_draft as a mapping, from object or dict state."""
+
+    state = getattr(outcome, "canonical_state", None)
+    if state is None:
+        return {}
+    if hasattr(state, "to_dict") and callable(state.to_dict):
+        state = state.to_dict()
+    if isinstance(state, Mapping):
+        pending = state.get("pending_draft")
+    else:
+        pending = getattr(state, "pending_draft", None)
+        if pending is not None and hasattr(pending, "to_dict") and callable(pending.to_dict):
+            pending = pending.to_dict()
+    if isinstance(pending, Mapping):
+        return dict(pending)
+    if pending is None:
+        return {}
+    return {
+        "russian": getattr(pending, "russian", None),
+        "chinese": getattr(pending, "chinese", None),
+    }
+
+
+def _draft_russian_parenthetical(outcome: Check1688ReplyOutcome, draft_zh: str) -> str:
+    """(перевод: «…») from the draft's own russian field, bound to these bytes.
+
+    The canonical pending_draft composes russian together with the chinese
+    template, so its russian translates the draft by construction.  The
+    normalized-key binding refuses a stale russian after the buyer edited the
+    draft text ([Изменить] flow): no parenthetical is safer than a wrong one.
+    """
+
+    draft_zh = draft_zh or ""
+    if not draft_zh:
+        return ""
+    pending = _pending_draft_mapping(outcome)
+    if not pending:
+        return ""
+    russian = _clean_text(pending.get("russian"))
+    chinese = _clean_text(pending.get("chinese"))
+    if not russian or not chinese:
+        return ""
+    if _draft_normalized_key(chinese) != _draft_normalized_key(draft_zh):
+        return ""
+    return f"\n(перевод: «{russian}»)"
 
 
 def _summary_recommendation_text(summary: Any) -> str:

@@ -806,7 +806,11 @@ def test_task6_positive_control_forwarder_marker_unaffected() -> None:
     assert "direct_kazakhstan_shipping" not in facts
 
 
-def test_history_path_requires_unique_question_text_for_the_topic() -> None:
+def test_history_path_closes_topic_with_two_variant_question_texts() -> None:
+    # 2C-v2 (task-7 battle): the bot legitimately re-asks a topic, so several
+    # distinct trusted sent phrases for ONE topic stay closable; ambiguity
+    # only comes from a second ASKED TOPIC
+    # (test_history_path_fails_closed_on_second_asked_topic).
     observations = [
         _obs(
             actor="buyer",
@@ -838,7 +842,7 @@ def test_history_path_requires_unique_question_text_for_the_topic() -> None:
         observations[2],
         relevant_keys={"direct_kazakhstan_shipping"},
     )
-    assert result is None
+    assert result == ("direct_kazakhstan_shipping", False)
 
 
 def test_history_path_never_overrides_confirmed_opposite_value() -> None:
@@ -961,3 +965,212 @@ def test_history_path_closes_unique_topic_across_snapshots() -> None:
         relevant_keys={"direct_kazakhstan_shipping"},
     )
     assert result == ("direct_kazakhstan_shipping", False)
+
+
+def test_history_path_closes_topic_with_multiple_sent_phrases() -> None:
+    # 2C-v2 task-7 battle shape: the bot re-asked the direct-KZ topic in the
+    # composed follow-up (thank-you shell + question), so TWO distinct trusted
+    # sent_buyer_question phrases ask the same topic; the bare refusal must
+    # still close it.  At-least-one unique phrase, ambiguity still fails closed.
+    observations = [
+        _obs(
+            actor="buyer",
+            origin="sent_buyer_question",
+            text="您好，我对这个产品感兴趣。请问如果订购20个，价格是多少？请问可以发货到哈萨克斯坦吗？谢谢。",
+            order=1,
+            observed_at="2026-10-02T14:22:05Z",
+            snapshot="snap-1",
+        ),
+        _obs(
+            actor="buyer",
+            origin="sent_buyer_question",
+            text="感谢您的回复。请问可以直接发货到哈萨克斯坦吗？请提供准确单价。谢谢。",
+            order=2,
+            observed_at="2026-10-02T14:38:55Z",
+            snapshot="snap-1",
+        ),
+        _obs(
+            actor="supplier",
+            origin="supplier_reply",
+            text="发不了",
+            order=3,
+            observed_at="2026-10-02T19:41:00Z",
+            snapshot="snap-2",
+        ),
+    ]
+    result = _topic_history_short_answer_target(
+        observations,
+        observations[2],
+        relevant_keys={"direct_kazakhstan_shipping"},
+    )
+    assert result == ("direct_kazakhstan_shipping", False)
+
+
+def test_history_path_fails_closed_on_second_asked_topic() -> None:
+    # A bare yes/no is only bound when exactly ONE relevant topic is askable
+    # from history; two asked topics stay ambiguous (guard unchanged).
+    observations = [
+        _obs(
+            actor="buyer",
+            origin="sent_buyer_question",
+            text="请问可以直接发货到哈萨克斯坦吗？",
+            order=1,
+            observed_at="2026-10-02T10:00:00Z",
+            snapshot="snap-1",
+        ),
+        _obs(
+            actor="buyer",
+            origin="sent_buyer_question",
+            text="请问可以加固包装吗？",
+            order=2,
+            observed_at="2026-10-02T11:00:00Z",
+            snapshot="snap-1",
+        ),
+        _obs(
+            actor="supplier",
+            origin="supplier_reply",
+            text="发不了",
+            order=3,
+            observed_at="2026-10-02T19:41:00Z",
+            snapshot="snap-2",
+        ),
+    ]
+    assert (
+        _topic_history_short_answer_target(
+            observations,
+            observations[2],
+            relevant_keys={"direct_kazakhstan_shipping", "protective_packaging"},
+        )
+        is None
+    )
+
+
+def test_history_path_refuses_opposite_boolean_from_other_supplier_message() -> None:
+    # Re-asks must not weaken the no-opposite-evidence guard: another supplier
+    # message already confirmed direct shipping True, so the later bare
+    # refusal never overrides the confirmed fact.
+    observations = [
+        _obs(
+            actor="buyer",
+            origin="sent_buyer_question",
+            text="请问可以直接发货到哈萨克斯坦吗？",
+            order=1,
+            observed_at="2026-10-02T10:00:00Z",
+            snapshot="snap-1",
+        ),
+        _obs(
+            actor="buyer",
+            origin="sent_buyer_question",
+            text="感谢您的回复。请问可以直接发货到哈萨克斯坦吗？谢谢。",
+            order=2,
+            observed_at="2026-10-02T11:00:00Z",
+            snapshot="snap-1",
+        ),
+        _obs(
+            actor="supplier",
+            origin="supplier_reply",
+            text="我们可以直接发货到哈萨克斯坦。",
+            order=3,
+            observed_at="2026-10-02T12:00:00Z",
+            snapshot="snap-1",
+        ),
+        _obs(
+            actor="supplier",
+            origin="supplier_reply",
+            text="发不了",
+            order=4,
+            observed_at="2026-10-02T19:41:00Z",
+            snapshot="snap-2",
+        ),
+    ]
+    assert (
+        _topic_history_short_answer_target(
+            observations,
+            observations[3],
+            relevant_keys={"direct_kazakhstan_shipping"},
+        )
+        is None
+    )
+
+
+def test_history_path_ignores_questions_newer_than_the_answer() -> None:
+    # At-least-one semantics: a phrase asked AFTER the bare answer must not
+    # block the closing on the older trusted phrase (and is not used itself).
+    observations = [
+        _obs(
+            actor="buyer",
+            origin="sent_buyer_question",
+            text="请问可以直接发货到哈萨克斯坦吗？",
+            order=1,
+            observed_at="2026-10-02T10:00:00Z",
+            snapshot="snap-1",
+        ),
+        _obs(
+            actor="supplier",
+            origin="supplier_reply",
+            text="发不了",
+            order=2,
+            observed_at="2026-10-02T11:00:00Z",
+            snapshot="snap-1",
+        ),
+        _obs(
+            actor="buyer",
+            origin="sent_buyer_question",
+            text="感谢您的回复。请问可以直接发货到哈萨克斯坦吗？谢谢。",
+            order=3,
+            observed_at="2026-10-02T12:00:00Z",
+            snapshot="snap-2",
+        ),
+    ]
+    result = _topic_history_short_answer_target(
+        observations,
+        observations[1],
+        relevant_keys={"direct_kazakhstan_shipping"},
+    )
+    assert result == ("direct_kazakhstan_shipping", False)
+
+
+def test_brain_closes_direct_kz_from_bare_refusal_without_adjacency() -> None:
+    # Full-chain task-7 battle shape: no usable adjacency (cross-run DOM order
+    # is incomparable -> order-less observations), two trusted sent phrases
+    # ask the same topic, the bare refusal closes it through the history path.
+    observations = [
+        _obs(
+            actor="buyer",
+            origin="sent_buyer_question",
+            text="您好，我对这个产品感兴趣。请问如果订购20个，价格是多少？请问可以发货到哈萨克斯坦吗？谢谢。",
+            observed_at="2026-10-02T14:22:05Z",
+            snapshot="snap-1",
+        ),
+        _obs(
+            actor="supplier",
+            origin="supplier_reply",
+            text="你好",
+            observed_at="2026-10-02T14:26:14Z",
+            snapshot="snap-1",
+        ),
+        _obs(
+            actor="buyer",
+            origin="sent_buyer_question",
+            text="感谢您的回复。请问可以直接发货到哈萨克斯坦吗？请提供准确单价。谢谢。",
+            observed_at="2026-10-02T14:38:55Z",
+            snapshot="snap-1",
+        ),
+        _obs(
+            actor="supplier",
+            origin="supplier_reply",
+            text="发不了",
+            observed_at="2026-10-02T19:41:00Z",
+            snapshot="snap-2",
+        ),
+    ]
+    state = CanonicalNegotiationBrain().ingest(
+        task_id=7, previous_state=None, observations=observations
+    ).state
+    fact = next(
+        item
+        for item in state.supplier_facts
+        if item.semantic_key == "direct_kazakhstan_shipping"
+    )
+    assert fact.normalized_value is False
+    assert fact.status == "confirmed"

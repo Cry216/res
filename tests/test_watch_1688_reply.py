@@ -4754,3 +4754,98 @@ def test_watch_stop_button_disables_watch(monkeypatch) -> None:
         assert owner_log.audits[0]["mode"] == "inline_button"
 
     asyncio.run(run())
+
+
+# --- 2C-v2: the ZH draft carries its own RU translation in parentheses ------
+
+_ZH_DRAFT = "感谢您的回复。请问可以直接发货到哈萨克斯坦吗？请提供准确单价。谢谢。"
+_RU_DRAFT = (
+    "Спасибо за ответ. Возможна ли прямая доставка в Казахстан? "
+    "Уточните, пожалуйста, точную цену."
+)
+
+
+def _outcome_with_pending_draft(**overrides: Any) -> Check1688ReplyOutcome:
+    values: dict[str, Any] = dict(
+        task_id=45,
+        final_result="reply_found",
+        supplier_name="SupplierX",
+        offer_id="789",
+        original_text="发不了",
+        translation_ru="Не смогу.",
+        summary_ru="Поставщик отказал.",
+        suggested_reply_zh=_ZH_DRAFT,
+        newest_incoming_hash="reply-hash-1",
+        suggested_reply_saved=True,
+        browser_started=True,
+        canonical_state={
+            "schema_version": 2,
+            "task_id": 45,
+            "pending_draft": {
+                "chinese": _ZH_DRAFT,
+                "russian": _RU_DRAFT,
+                "addresses_requirement_ids": [
+                    "requirement:sent_buyer_question:direct_kazakhstan_shipping"
+                ],
+                "based_on_state_revision": 1,
+            },
+        },
+    )
+    values.update(overrides)
+    return Check1688ReplyOutcome(**values)
+
+
+def test_reply_notification_appends_draft_russian_translation() -> None:
+    from app.services.watch_1688_reply_service import (
+        format_watch_1688_reply_notification,
+    )
+
+    text = format_watch_1688_reply_notification(_outcome_with_pending_draft())
+
+    assert "Черновик вашего ответа:" in text
+    assert f"{_ZH_DRAFT}\n(перевод: «{_RU_DRAFT}»)" in text
+
+
+def test_needs_approval_notification_appends_draft_russian_translation() -> None:
+    from app.services.watch_1688_reply_service import (
+        format_watch_1688_needs_approval_notification,
+    )
+
+    text = format_watch_1688_needs_approval_notification(
+        _outcome_with_pending_draft(),
+        message=_ZH_DRAFT,
+        reason="automatic sending is disabled",
+    )
+
+    assert f"{_ZH_DRAFT}\n(перевод: «{_RU_DRAFT}»)" in text
+
+
+def test_notifications_skip_translation_after_draft_edit() -> None:
+    # [Изменить] replaced the draft text; the stored russian no longer
+    # translates the new bytes — no parenthetical is safer than a wrong one.
+    from app.services.watch_1688_reply_service import (
+        format_watch_1688_needs_approval_notification,
+    )
+
+    edited = "好的，请问运费多少钱？"
+    text = format_watch_1688_needs_approval_notification(
+        _outcome_with_pending_draft(),
+        message=edited,
+        reason="automatic sending is disabled",
+    )
+
+    assert "(перевод:" not in text
+    assert edited in text
+
+
+def test_notifications_skip_translation_without_pending_draft() -> None:
+    from app.services.watch_1688_reply_service import (
+        format_watch_1688_reply_notification,
+    )
+
+    outcome = _outcome_with_pending_draft()
+    object.__setattr__(outcome, "canonical_state", None)
+    text = format_watch_1688_reply_notification(outcome)
+
+    assert "(перевод:" not in text
+    assert _ZH_DRAFT in text

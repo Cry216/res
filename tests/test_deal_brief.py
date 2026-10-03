@@ -169,3 +169,69 @@ def test_exact_supplier_reply_renders_known_facts_without_repeated_drafts() -> N
     assert f"Сообщение поставщику на китайском:\n{draft_zh}" in text
     assert "размер коробки" not in draft_ru
     assert "每箱" not in draft_zh
+
+
+# --- 2C-v2: the canonical brief draft section carries the RU translation ----
+
+_ZH_DRAFT = "感谢您的回复。请问可以直接发货到哈萨克斯坦吗？请提供准确单价。谢谢。"
+_RU_DRAFT = (
+    "Спасибо за ответ. Возможна ли прямая доставка в Казахстан? "
+    "Уточните, пожалуйста, точную цену."
+)
+
+
+def _brief_state_with_pending_draft(zh: str, ru: str) -> dict:
+    from app.services.negotiation_brain_service import CanonicalNegotiationBrain
+
+    state = CanonicalNegotiationBrain().ingest(
+        task_id=4,
+        previous_state=None,
+        observations=[
+            {
+                "actor": "supplier",
+                "origin": "supplier_reply",
+                "raw_text": "你好，很高兴为您服务。",
+                "translation_ru": "Здравствуйте, рады вам служить.",
+                "translation_source": "test",
+                "translation_status": "accepted",
+                "observed_at": "2026-10-03T10:00:00+00:00",
+                "source_kind": "browser_chat_reader",
+                "source_scope": "task:4:central_conversation",
+                "source_trust": "owner_validated_conversation_snapshot",
+                "source_snapshot_id": "snap-1",
+            }
+        ],
+    ).state.to_dict()
+    state["pending_draft"] = {
+        "chinese": zh,
+        "russian": ru,
+        "addresses_requirement_ids": [
+            "requirement:sent_buyer_question:direct_kazakhstan_shipping"
+        ],
+        "based_on_state_revision": 1,
+    }
+    return state
+
+
+def test_canonical_brief_appends_draft_russian_translation() -> None:
+    outcome = SimpleNamespace(
+        task_id=4,
+        canonical_state=_brief_state_with_pending_draft(_ZH_DRAFT, _RU_DRAFT),
+        suggested_reply_zh=_ZH_DRAFT,
+    )
+
+    brief = format_1688_deal_brief(outcome)
+
+    assert f"Следующее сообщение на китайском:\n{_ZH_DRAFT}\n(перевод: «{_RU_DRAFT}»)" in brief
+
+
+def test_canonical_brief_skips_translation_after_draft_edit() -> None:
+    outcome = SimpleNamespace(
+        task_id=4,
+        canonical_state=_brief_state_with_pending_draft(_ZH_DRAFT, _RU_DRAFT),
+        suggested_reply_zh="你好，请问运费多少钱？",
+    )
+
+    brief = format_1688_deal_brief(outcome)
+
+    assert "(перевод:" not in brief
