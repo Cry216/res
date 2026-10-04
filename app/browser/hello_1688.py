@@ -13289,11 +13289,13 @@ def _read_only_chat_diagnostic_is_central_column(candidate: dict[str, Any]) -> b
     return central_left <= center_x <= central_right
 
 
-def _read_only_chat_diag_log(message: str, *, visible_debug: bool) -> None:
+def _read_only_chat_diag_log(
+    message: str, *, visible_debug: bool, level: int = logging.INFO
+) -> None:
     line = f"[1688_CHAT_READ_DIAG] {message}"
     if visible_debug:
         print(line, flush=True)
-    logger.info(line)
+    logger.log(level, line)
 
 
 def _save_read_only_chat_candidate_diagnostics(
@@ -13430,6 +13432,7 @@ def _save_read_only_chat_candidate_diagnostics(
                 ]
             ),
             visible_debug=visible_debug,
+            level=logging.DEBUG,
         )
     _read_only_chat_diag_log(
         f"task_id={safe_task_id} candidate_count={len(candidates)} json={json_path} screenshot={screenshot_path} screenshot_saved={str(screenshot_saved).lower()}",

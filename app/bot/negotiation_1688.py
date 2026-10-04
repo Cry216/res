@@ -61,6 +61,7 @@ from app.services.heavy_job_guard import chrome_heavy_job_guard
 from app.services.watch_1688_reply_service import (
     format_watch_1688_command_result,
     format_watch_1688_status,
+    local_display_datetime,
     watch_1688_reply_service,
 )
 from app.services.local_owner_log_service import local_owner_log_service
@@ -1106,6 +1107,16 @@ async def buyer_watch_handler(message: Message) -> None:
         telegram_user_id=_telegram_id(message),
         notify_empty=None,
     )
+    await local_owner_log_service.log_audit_from_message(
+        message,
+        event_type="1688_watch_started",
+        feature="automated_1688_negotiation",
+        command="/watch",
+        status=str(getattr(outcome, "status", None) or "unknown"),
+        mode="command",
+        safe_guard_result="not_applicable",
+        metadata={"task_id": task_id},
+    )
     await message.answer(format_buyer_watch_result(outcome), disable_web_page_preview=True)
 
 
@@ -1137,6 +1148,16 @@ async def buyer_stop_handler(message: Message) -> None:
     watch_result = await watch_1688_reply_service.disable_watch(
         task_id=task_id,
         telegram_user_id=_telegram_id(message),
+    )
+    await local_owner_log_service.log_audit_from_message(
+        message,
+        event_type="1688_watch_stopped",
+        feature="automated_1688_negotiation",
+        command="/stop",
+        status=str(getattr(watch_result, "status", None) or "unknown"),
+        mode="command",
+        safe_guard_result="not_applicable",
+        metadata={"task_id": task_id},
     )
     task = await set_1688_auto_mode(
         task_id=task_id,
@@ -1250,6 +1271,16 @@ async def watch_1688_handler(message: Message) -> None:
         telegram_user_id=_telegram_id(message),
         notify_empty=None,
     )
+    await local_owner_log_service.log_audit_from_message(
+        message,
+        event_type="1688_watch_started",
+        feature="automated_1688_negotiation",
+        command="/watch_1688",
+        status=str(getattr(outcome, "status", None) or "unknown"),
+        mode="command",
+        safe_guard_result="not_applicable",
+        metadata={"task_id": task_id},
+    )
     await message.answer(
         format_watch_1688_command_result(outcome),
         disable_web_page_preview=True,
@@ -1269,6 +1300,16 @@ async def unwatch_1688_handler(message: Message) -> None:
     outcome = await watch_1688_reply_service.disable_watch(
         task_id=task_id,
         telegram_user_id=_telegram_id(message),
+    )
+    await local_owner_log_service.log_audit_from_message(
+        message,
+        event_type="1688_watch_stopped",
+        feature="automated_1688_negotiation",
+        command="/unwatch",
+        status=str(getattr(outcome, "status", None) or "unknown"),
+        mode="command",
+        safe_guard_result="not_applicable",
+        metadata={"task_id": task_id},
     )
     await message.answer(
         format_watch_1688_command_result(outcome),
@@ -1796,7 +1837,7 @@ def format_connect_1688_result(session: User1688SessionView) -> str:
             "Ссылка для входа:",
             auth_link,
             "",
-            f"Действует до: {expires_at} UTC",
+            f"Действует до: {expires_at}",
             "Открывайте ссылку там, где доступен адрес сервера (VPS/домен).",
             "Проверить статус: /browser_status_1688",
         )
@@ -2448,7 +2489,7 @@ def _buyer_task_state(task: object | None) -> str:
 
 def _buyer_last_checked_text(value: object | None) -> str:
     if hasattr(value, "strftime"):
-        return value.strftime("%H:%M")
+        return local_display_datetime(value).strftime("%H:%M")
     return "ещё не проверял"
 
 
@@ -2951,14 +2992,14 @@ def _offer_id_for_pending_task(task: object) -> str:
 def _datetime_text(value: object) -> str:
     isoformat = getattr(value, "isoformat", None)
     if callable(isoformat):
-        return str(isoformat())
+        return str(local_display_datetime(value).isoformat())
     return str(value or "")
 
 
 def _datetime_short_text(value: object) -> str:
     strftime = getattr(value, "strftime", None)
     if callable(strftime):
-        return str(strftime("%Y-%m-%d %H:%M"))
+        return str(local_display_datetime(value).strftime("%Y-%m-%d %H:%M"))
     text = _datetime_text(value).replace("T", " ")
     return text[:16] if text else ""
 

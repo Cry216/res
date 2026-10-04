@@ -1359,7 +1359,8 @@ def test_buyer_status_shows_watched_requests_in_buyer_language(monkeypatch) -> N
 
         text = message.answers[0][0]
         assert "Сейчас я слежу за:" in text
-        assert "#81 — ждём ответ поставщика, автоответы включены, последняя проверка: 20:52" in text
+        # 20:52 UTC renders as 01:52 in the server-local (Asia/Almaty) clock
+        assert "#81 — ждём ответ поставщика, автоответы включены, последняя проверка: 01:52" in text
         assert "Действия: /my, /stop 81, /auto 81" in text
         assert "Пустыми проверками не спамлю." in text
         assert "notify_empty" not in text

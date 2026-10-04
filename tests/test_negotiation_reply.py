@@ -3051,7 +3051,8 @@ def test_connect_1688_handler_prepares_personal_session_without_browser_or_send(
         assert "Ваш личный профиль 1688 подготовлен." in text
         assert "Ссылка для входа:" in text
         assert "\nhttps://techno1688.duckdns.org/auth/1688/raw-token-42" in text
-        assert "Действует до: 2026-06-21 10:15 UTC" in text
+        # 10:15 UTC renders as 15:15 in the server-local (Asia/Almaty) clock
+        assert "Действует до: 2026-06-21 15:15" in text
         assert "доступен адрес сервера (VPS/домен)" in text
         assert "Проверить статус: /browser_status_1688" in text
         assert "token_hash" not in text
@@ -3232,7 +3233,8 @@ def test_1688_status_handler_shows_prepared_personal_profile_without_browser(mon
         assert "Профиль: browser_profiles/client_1682256862" in text
         assert "Локальная ссылка работает только на компьютере с запущенным auth-server." in text
 
-        assert "2026-06-21 10:15" in text
+        # 10:15 UTC renders as 15:15 in the server-local (Asia/Almaty) clock
+        assert "2026-06-21 15:15" in text
 
     asyncio.run(run())
 

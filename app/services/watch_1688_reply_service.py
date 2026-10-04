@@ -7,7 +7,7 @@ import re
 import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from os import getenv
 from typing import Any, Protocol
 from urllib.parse import parse_qs, unquote, urlparse
@@ -978,7 +978,9 @@ def format_watch_1688_status(watches: list[Any]) -> str:
         last_error = getattr(watch, "last_error_key", None)
         empty_count = _empty_count_for_watch(watch)
         last_checked_text = (
-            last_checked.strftime("%Y-%m-%d %H:%M") if last_checked else "ещё не проверял"
+            local_display_datetime(last_checked).strftime("%Y-%m-%d %H:%M")
+            if last_checked
+            else "ещё не проверял"
         )
         lines.extend(
             [
@@ -1333,6 +1335,19 @@ def _in_watch_quiet_hours_at(hour: int) -> bool:
 
 def _in_watch_quiet_hours(now: datetime | None = None) -> bool:
     return _in_watch_quiet_hours_at((now or datetime.now()).hour)
+
+
+def local_display_datetime(value: object | None) -> object | None:
+    # burn-in-hf1: client/operator-facing times render in the server-local
+    # clock (Asia/Almaty on deployments) - the same clock the quiet-hours
+    # window above uses. DB columns hold UTC and SQLite hands back naive
+    # datetimes, so a naive value is UTC here, never local. Display-only:
+    # stored values stay untouched.
+    if not hasattr(value, "tzinfo"):
+        return value
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone()
 
 
 def _draft_action_reply_markup(task_id: int) -> InlineKeyboardMarkup:

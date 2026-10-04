@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -891,7 +892,7 @@ def test_read_only_diagnostics_save_task_scoped_candidates_and_screenshot(
     monkeypatch.setattr(
         hello,
         "_read_only_chat_diag_log",
-        lambda message, *, visible_debug: logged.append(message),
+        lambda message, *, visible_debug, level=logging.INFO: logged.append(message),
     )
 
     hello._save_read_only_chat_candidate_diagnostics(
