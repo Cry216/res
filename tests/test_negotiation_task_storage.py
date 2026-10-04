@@ -1004,7 +1004,7 @@ def test_auth_1688_endpoint_consumes_valid_token_once(
             "Отсканируй QR-код приложением 1688 или Taobao на телефоне.",
             "Никому не передавай эту ссылку.",
             "Обновить",
-            "Refresh 1688 QR",
+            "Обновить QR-код",
             "Открыть на весь экран",
             "browser_starting",
         ):
@@ -1072,7 +1072,7 @@ def test_auth_1688_endpoint_returns_failure_pages_and_hides_secrets(
         assert "Вернитесь в Telegram" in revoked_html
         assert "Вернитесь в Telegram" in invalid_html
         for html in (expired_html, revoked_html, invalid_html):
-            assert "This login link expired. Go back to Telegram and run /connect_1688 again." in html
+            assert "Срок действия ссылки входа истёк. Вернись в Telegram и открой /connect ещё раз." in html
             assert "setInterval" not in html
         for html, raw_token, record in (
             (expired_html, expired.raw_token, expired_record),

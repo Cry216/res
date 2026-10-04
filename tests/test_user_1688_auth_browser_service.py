@@ -3341,15 +3341,15 @@ def test_email_otp_public_status_distinguishes_checking_challenge_completed_and_
     }
     payloads = {name: auth_1688_route._status_payload(state) for name, state in states.items()}
 
-    assert "still being checked" in payloads["checking"]["message"]
+    assert "ещё проверяется" in payloads["checking"]["message"]
     assert "CAPTCHA" in payloads["challenge"]["message"]
     assert payloads["phone_binding"]["status"] == "phone_binding_required"
     assert payloads["phone_binding"]["post_otp_reason_code"] == (
         "email_otp_post_submit_phone_binding_required"
     )
     assert payloads["phone_binding"]["message"] == (
-        "Alibaba requires you to bind a mobile phone before login can finish. "
-        "Complete this manually in the open browser, then click Check login now."
+        "Alibaba требует привязать мобильный телефон, прежде чем вход завершится. "
+        "Сделай это вручную в открытом браузере, затем нажми кнопку проверки входа."
     )
     assert payloads["phone_binding_ambiguous"]["status"] == (
         "security_verification_required"
@@ -3358,12 +3358,12 @@ def test_email_otp_public_status_distinguishes_checking_challenge_completed_and_
         "email_otp_post_submit_phone_binding_ambiguous"
     )
     assert payloads["phone_binding_ambiguous"]["message"] == (
-        "Alibaba requires manual security verification, but the phone-binding page "
-        "structure could not be identified safely. Continue only in the open browser; "
-        "no automatic action was taken."
+        "Alibaba требует ручную проверку безопасности, но страница привязки телефона "
+        "не распознана безопасно. Продолжай только в открытом браузере; "
+        "автоматические действия не выполнялись."
     )
     assert payloads["completed"]["status"] == "connected"
-    assert "not confirmed" in payloads["not_confirmed"]["message"]
+    assert "не подтверждён" in payloads["not_confirmed"]["message"]
     for payload in payloads.values():
         encoded = json.dumps(payload)
         assert "739104" not in encoded
@@ -4446,7 +4446,7 @@ def test_email_code_public_reason_is_safe_and_diagnostics_are_not_exposed(reason
     assert payload["error"] == reason_code
     assert payload["status"] == "email_verification_required"
     assert payload["message"] == auth_1688_route._email_otp_error_message(reason_code)
-    assert payload["message"] != "The verification action could not be completed safely."
+    assert payload["message"] != "Действие не удалось выполнить безопасно."
     serialized = json.dumps(payload)
     for secret in (
         "private-internal-exception",
@@ -10470,9 +10470,9 @@ def test_check_workspace_route_uses_read_only_broker_action(monkeypatch) -> None
         assert response.status_code == 200
         assert payload["status"] == "workspace_verification_pending"
         assert payload["message"] == (
-            "1688 opened the Buyer Workspace, but login could not yet be "
-            "confirmed because the page did not finish loading or the "
-            "authenticated controls were unavailable."
+            "1688 открыл кабинет покупателя, но вход пока не подтверждён: "
+            "страница не догрузилась или нужные элементы "
+            "были недоступны."
         )
         assert broker.calls == [session]
 
@@ -10567,7 +10567,7 @@ def test_refresh_qr_route_returns_clear_error_when_runtime_is_inactive(monkeypat
             "error": "auth_browser_runtime_not_active",
             "status": None,
             "recoverable": False,
-            "message": "The auth browser request could not be completed.",
+            "message": "Запрос к браузеру входа не удалось выполнить.",
         }
 
     asyncio.run(run())
@@ -10583,7 +10583,7 @@ def test_auth_browser_html_has_separate_qr_refresh_and_full_screenshot_link() ->
     )
 
     assert "Обновить" in html
-    assert "Refresh 1688 QR" in html
+    assert "Обновить QR-код" in html
     assert "Открыть на весь экран" in html
     assert "safe-token" not in html
     assert "const authBasePath=window.location.pathname" in html
@@ -10593,19 +10593,19 @@ def test_auth_browser_html_has_separate_qr_refresh_and_full_screenshot_link() ->
     assert "const restartUrl=authBasePath+'/restart'" in html
     assert "const checkLoginUrl=authBasePath+'/check-login'" in html
     assert "const checkWorkspaceUrl=authBasePath+'/check-workspace'" in html
-    assert '>Check login now</button>' in html
-    assert "I confirmed login on my phone / Check login now" in html
-    assert "I completed phone binding / Check login now" in html
-    assert "Check verification status" in html
-    assert "Check workspace again" in html
-    assert "Start fresh QR login" in html
+    assert '>Я вошёл — проверить</button>' in html
+    assert "Я подтвердил вход на телефоне — проверить" in html
+    assert "Я привязал телефон — проверить" in html
+    assert "Проверить статус проверки" in html
+    assert "Проверить кабинет ещё раз" in html
+    assert "Начать вход заново (новый QR)" in html
     assert "checkLoginButton.textContent=checkLoginLabel(currentState.status)" in html
     assert "postAction(checkLoginUrl,checkLoginButton)" in html
     assert "workspace_verification_pending'?checkWorkspaceUrl" not in html
-    assert "Restart auth browser" in html
-    assert "Request verification code" in html
-    assert "Enter 6-digit code" in html
-    assert "Confirm code" in html
+    assert "Перезапустить браузер входа" in html
+    assert "Запросить код" in html
+    assert "Введи 6-значный код" in html
+    assert "Подтвердить код" in html
     assert "requestEmailCodeUrl=authBasePath+'/email-verification/request-code'" in html
     assert "submitEmailCodeUrl=authBasePath+'/email-verification/submit-code'" in html
     assert "X-1688-Auth-Action" in html
@@ -10622,11 +10622,11 @@ def test_auth_browser_html_has_separate_qr_refresh_and_full_screenshot_link() ->
     assert "messageNode.textContent=otpActionError||emailVerificationMessage" in html
     assert "messageNode.textContent=otpActionError||currentState.message||phoneBindingRequiredMessage" in html
     assert "messageNode.textContent=otpActionError||securityVerificationMessage" in html
-    assert "messageNode.textContent=otpActionError||'QR scanned. Confirm login on your phone.'" in html
-    assert "Taobao requires an email verification code." in html
+    assert "messageNode.textContent=otpActionError||'QR отсканирован. Подтверди вход на телефоне.'" in html
+    assert "Taobao требует код подтверждения из почты." in html
     assert (
-        "Alibaba requires you to bind a mobile phone before login can finish. "
-        "Complete this manually in the open browser, then click Check login now."
+        "Alibaba требует привязать мобильный телефон, прежде чем вход завершится. "
+        "Сделай это вручную в открытом браузере, затем нажми кнопку проверки входа."
     ) in html
     assert "Browser process IDs" not in html
     assert "runtime_active" not in html
@@ -10641,11 +10641,11 @@ def test_auth_browser_html_has_separate_qr_refresh_and_full_screenshot_link() ->
         screenshot_available=True,
     )
     assert (
-        "1688 opened the Buyer Workspace, but login could not yet be confirmed "
-        "because the page did not finish loading or the authenticated controls "
-        "were unavailable."
+        "1688 открыл кабинет покупателя, но вход пока не подтверждён: "
+        "страница не догрузилась или нужные элементы "
+        "были недоступны."
     ) in pending_html
-    assert '>Check workspace again</button>' in pending_html
+    assert '>Проверить кабинет ещё раз</button>' in pending_html
     assert 'id="start-fresh-qr" type="button" style=""' in pending_html
     assert (
         'id="refresh-qr" type="button" style="display:none"'
@@ -10669,7 +10669,7 @@ def test_auth_browser_html_has_separate_qr_refresh_and_full_screenshot_link() ->
         screenshot_available=True,
         post_otp_reason_code="email_otp_post_submit_phone_binding_required",
     )
-    assert "I completed phone binding / Check login now" in phone_binding_html
+    assert "Я привязал телефон — проверить" in phone_binding_html
     assert 'id="auth-shot"' in phone_binding_html
     assert 'style="display:none"' in phone_binding_html
     assert "buyer@example.com" not in auth_1688_route._auth_browser_page(
@@ -10686,15 +10686,15 @@ def test_auth_browser_html_has_separate_qr_refresh_and_full_screenshot_link() ->
     [
         (
             "waiting_for_phone_confirm",
-            "I confirmed login on my phone / Check login now",
+            "Я подтвердил вход на телефоне — проверить",
         ),
         (
             "phone_binding_required",
-            "I completed phone binding / Check login now",
+            "Я привязал телефон — проверить",
         ),
-        ("security_verification_required", "Check verification status"),
-        ("workspace_verification_pending", "Check workspace again"),
-        ("waiting_for_scan", "Check login now"),
+        ("security_verification_required", "Проверить статус проверки"),
+        ("workspace_verification_pending", "Проверить кабинет ещё раз"),
+        ("waiting_for_scan", "Я вошёл — проверить"),
     ],
 )
 def test_check_login_button_uses_state_specific_public_wording(
@@ -10793,10 +10793,10 @@ def test_failed_session_hides_internal_error_in_status_html_and_screenshot(monke
             "masked_email": None,
             "email_code_request_cooldown_seconds": 0,
             "error": "auth_browser_failed",
-            "message": "The auth browser failed. Restart it or create a new login link.",
+            "message": "Ошибка браузера входа. Перезапусти его или создай новую ссылку.",
         }
         assert failed.last_error not in html
-        assert "Restart auth browser" in html
+        assert "Перезапустить браузер входа" in html
 
     asyncio.run(run())
 
@@ -11182,8 +11182,8 @@ def test_display_failure_public_message_is_safe_and_specific() -> None:
     )
 
     expected = (
-        "The authentication browser display is unavailable. "
-        "Please retry after the service is restored."
+        "Экран браузера входа недоступен. "
+        "Попробуй после восстановления сервиса."
     )
     assert payload["message"] == expected
     assert "last_error" not in payload

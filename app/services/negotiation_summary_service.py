@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -18,12 +19,17 @@ from app.db.repositories import (
 from app.domain.negotiation_memory import (
     CANONICAL_NEGOTIATION_SCHEMA_VERSION,
     NegotiationMemory,
+    NegotiationObservation,
     parse_negotiation_memory,
 )
 from app.services.negotiation_brain_service import (
     build_canonical_draft_guard_plan,
     canonical_supplier_fact_mapping,
+    owner_topic_hint_key,
+    owner_topic_label_ru,
+    supplier_question_topics_waiting_owner_data,
 )
+from app.services.supplier_display import supplier_display_name
 from app.services.security.sanitizer import sanitize_error, sanitize_text
 
 logger = logging.getLogger(__name__)
@@ -94,6 +100,7 @@ class _CanonicalSummaryProjection:
     deferred_fields: tuple[str, ...]
     conflicts: tuple[dict[str, Any], ...]
     compatibility_status: str
+    not_asked_fields: tuple[str, ...] = ()
 
 
 class NegotiationSummaryService:
@@ -174,11 +181,11 @@ class NegotiationSummaryService:
                 task=task,
                 task_id=task_id,
                 status=status,
-                supplier_messages=supplier_messages,
-                known_facts=known_facts,
+                state=projection.state,
                 missing_fields=missing_fields.fields,
                 deferred_fields=deferred_fields.fields,
-                recommended_next_step=recommended_next_step,
+                not_asked_fields=projection.not_asked_fields,
+                known_facts=known_facts,
                 pending=pending,
                 sent_followup=sent_followup,
             ),
@@ -352,6 +359,16 @@ def _canonical_summary_projection(
     guard_plan = build_canonical_draft_guard_plan(state)
     missing_fields = guard_plan.actionable_fields
     deferred_fields = guard_plan.deferred_fields
+    requirements_by_id = {
+        requirement.requirement_id: requirement for requirement in state.requirements
+    }
+    not_asked_fields = tuple(
+        requirements_by_id[requirement_id].semantic_key
+        for requirement_id in guard_plan.actionable_requirement_ids
+        if requirement_id in requirements_by_id
+        and requirements_by_id[requirement_id].origin == "original_buyer_requirement"
+        and requirements_by_id[requirement_id].status == "not_asked"
+    )
     conflicts = tuple(conflict.to_dict() for conflict in state.state_conflicts)
     if state.negotiation_status == "needs_review" or conflicts:
         compatibility_status = STATUS_NEEDS_MANUAL_REVIEW
@@ -382,6 +399,7 @@ def _canonical_summary_projection(
         deferred_fields=deferred_fields,
         conflicts=conflicts,
         compatibility_status=compatibility_status,
+        not_asked_fields=not_asked_fields,
     )
 
 
@@ -749,17 +767,16 @@ def _format_1688_summary_text(
     task: Any,
     task_id: int,
     status: str,
-    supplier_messages: Sequence[str],
-    known_facts: NegotiationKnownFacts,
+    state: NegotiationMemory,
     missing_fields: Sequence[str],
     deferred_fields: Sequence[str],
-    recommended_next_step: str,
+    not_asked_fields: Sequence[str],
+    known_facts: NegotiationKnownFacts,
     pending: dict[str, Any] | None,
     sent_followup: dict[str, Any] | None,
 ) -> str:
     lines = [
-        f"Заявка #{task_id}",
-        f"Статус: {negotiation_status_label_ru(status)}",
+        f"Заявка #{task_id} — {negotiation_status_label_ru(status)}",
         f"Поставщик: {_supplier_text(task)}",
         f"Товар 1688: {_offer_id_for_task(task)}",
     ]
@@ -767,43 +784,340 @@ def _format_1688_summary_text(
     if original_request:
         lines.extend(["", "Исходный запрос:", original_request])
 
-    lines.extend(["", "Что известно:", _known_facts_lines(known_facts)])
-    lines.extend(["", "Не хватает данных:", _human_missing_lines(missing_fields)])
-    lines.extend(["", "Отложено (не срочно):", _human_missing_lines(deferred_fields)])
+    supplier_answers = _supplier_answers_block(state)
+    if supplier_answers:
+        lines.extend(["", "Поставщик ответил:", supplier_answers])
+
+    lines.extend(["", "Что выяснили:", _known_fact_sentences(state)])
+    lines.extend(
+        [
+            "",
+            "Чего ждём:",
+            _waiting_lines(
+                state=state,
+                missing_fields=missing_fields,
+                deferred_fields=deferred_fields,
+                not_asked_fields=not_asked_fields,
+            ),
+        ]
+    )
     lines.extend(["", "Риски:", _risk_note_lines(known_facts.risk_notes)])
-    lines.extend(["", "Рекомендация:", recommended_next_step])
+    owner_topics = supplier_question_topics_waiting_owner_data(state)
+    if owner_topics:
+        owner_lines = "\n".join(
+            f"- {owner_topic_label_ru(key)} — пришли данные: "
+            f"/data {task_id} {owner_topic_hint_key(key)}=<значение>"
+            for key in owner_topics
+        )
+        lines.extend(["", "Поставщик ждёт от тебя:", owner_lines])
+    lines.extend(
+        [
+            "",
+            "Что имеет смысл сделать дальше:",
+            _state_recommendation_ru(
+                status=status,
+                task_id=task_id,
+                state=state,
+                pending=pending,
+                missing_fields=missing_fields,
+                owner_topics=owner_topics,
+            ),
+        ]
+    )
     lines.extend(["", *_latest_followup_action_lines(pending=pending, sent_followup=sent_followup)])
     lines.extend(["", "Браузер не открывался, ничего не отправлено."])
     return _fit_telegram("\n".join(lines))
 
 
-def _known_facts_lines(known_facts: NegotiationKnownFacts) -> str:
+# Client vocabulary for the human summary.  It mirrors app/bot/deal_brief.py
+# (battle-accepted wording); the two stay in sync until a shared display module
+# lands.  burn-in-hf3 keeps every change inside this service per the approved
+# work-order file list, and renders ONLY fields already stored in the canonical
+# state — no new AI/browser reads, no invented facts.
+_FACT_LABELS_RU = {
+    "unit_price": "Цена за единицу",
+    "total_price": "Общая стоимость заказа",
+    "quantity_context": "Количество для расчёта",
+    "payment_terms": "Условия оплаты",
+    "trade_terms": "Условия поставки / Incoterms",
+    "moq": "Минимальный заказ",
+    "discount": "Скидка",
+    "packaging": "Упаковка",
+    "unit_weight": "Вес единицы",
+    "shipping": "Условия доставки",
+    "direct_kazakhstan_shipping": "Прямая отправка в Казахстан",
+    "china_forwarder_shipping": "Отправка на склад/карго в Китае",
+    "domestic_shipping_cost": "Доставка по Китаю",
+    "international_shipping_cost": "Международная доставка",
+    "lead_time": "Срок производства/отправки",
+    "box_dimensions": "Размеры коробки / упаковки",
+    "pieces_per_box": "Количество в коробке",
+    "carton_weight": "Вес брутто",
+    "photos": "Реальные фото/видео",
+    "material": "Материал",
+    "available_sizes": "Доступные размеры",
+    "available_colors": "Доступные цвета",
+    "size_chart": "Таблица размеров",
+    "production_cycle": "Производственный цикл",
+    "individual_pair_box": "Отдельная коробка для каждой пары",
+    "stock_status": "Наличие товара",
+    "customization_available": "Кастомизация",
+    "freight_calculation": "Расчёт стоимости доставки",
+    "protective_packaging": "Защитная упаковка для международной перевозки",
+    "transit_time": "Срок доставки",
+    "shipping_method": "Способ доставки",
+    "packaging_details": "Детали упаковки",
+    "transit_warehouse_logistics": "Доставка через склад/карго в Китае",
+}
+
+_MISSING_LABELS_RU = {
+    **_FACT_LABELS_RU,
+    "price": "точная цена",
+    "currency": "валюта цены",
+    "weight": "вес",
+    "production_time": "срок производства/отправки",
+    "direct_international_shipping": "возможность прямой международной доставки",
+}
+
+_SUMMARY_INTERNAL_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+
+# 1688 renders this exact RU notice as a chat-shaped system bubble for message
+# types the web client cannot display (same key as the canonical brief).
+_CHAT_UI_PLACEHOLDER_TEXT_KEY = "тип сообщения, который временно не поддерживается"
+
+
+def _summary_fact_label(semantic_key: str) -> str:
+    key = str(semantic_key or "").strip()
+    label = _FACT_LABELS_RU.get(key)
+    if label:
+        return label
+    if not key or _SUMMARY_INTERNAL_KEY_RE.fullmatch(key):
+        return "Дополнительный факт"
+    return key
+
+
+def _requirement_label(semantic_key: str) -> str:
+    key = str(semantic_key or "").strip()
+    label = _MISSING_LABELS_RU.get(key)
+    if not label:
+        label = "Дополнительный параметр" if (
+            not key or _SUMMARY_INTERNAL_KEY_RE.fullmatch(key)
+        ) else key
+    return label[:1].upper() + label[1:]
+
+
+def _summary_value_text(value: Any) -> str:
+    if isinstance(value, bool):
+        return "да" if value else "нет"
+    return _shorten(value, limit=220) or "Пока нет данных"
+
+
+def _fact_sentence(semantic_key: str, value: Any, status: str) -> str:
+    if semantic_key == "supplier_to_consolidation_warehouse" and status == "confirmed":
+        return "Продавец отвечает за доставку товара до консолидационного/экспедиторского склада."
+    if semantic_key == "lead_time" and isinstance(value, Mapping):
+        details: list[str] = []
+        if value.get("usual_dispatch") == "same_day":
+            details.append("обычно в день заказа")
+        maximum_hours = value.get("maximum_hours")
+        if maximum_hours is not None:
+            details.append(f"заявленный предел — до {maximum_hours} часов")
+        maximum_days = value.get("maximum_days")
+        if maximum_days is not None:
+            details.append(f"заявленный предел — до {maximum_days} дней")
+        return "Срок отправки: " + ", ".join(details) + "." if details else ""
+    if semantic_key == "unit_price" and isinstance(value, Mapping):
+        amount = value.get("amount")
+        currency = value.get("currency")
+        unit = "за пару" if value.get("unit") == "pair" else "за единицу"
+        quantity = value.get("quantity_context")
+        quantity_note = ""
+        if isinstance(quantity, Mapping) and quantity.get("amount") is not None:
+            quantity_note = f" при объёме {quantity['amount']} пар"
+        return f"Цена: {amount} {currency} {unit}{quantity_note}."
+    if semantic_key == "currency":
+        return f"Валюта: {_summary_value_text(value)}."
+    if semantic_key == "quantity_context" and isinstance(value, Mapping):
+        amount = value.get("amount")
+        unit = value.get("unit")
+        if amount is not None and unit == "pair":
+            return f"Объём расчёта: {amount} пар."
+    if semantic_key == "domestic_shipping_cost" and isinstance(value, Mapping):
+        if value.get("cost") == "free" and value.get("scope") == "china_domestic":
+            destinations = ", ".join(str(item) for item in value.get("destinations", ()))
+            return f"Доставка по Китаю: бесплатно в {destinations}."
+    if semantic_key == "stock_status" and value == "in_stock":
+        return "Наличие товара: товар в наличии."
+    if (
+        status == "partially_answered"
+        and isinstance(value, Mapping)
+        and value.get("state") == "deferred"
+    ):
+        return f"{_summary_fact_label(semantic_key)}: поставщик предоставит данные после упаковки."
+    return f"{_summary_fact_label(semantic_key)}: {_summary_value_text(value)}."
+
+
+def _known_fact_sentences(state: NegotiationMemory) -> str:
     lines: list[str] = []
-    if known_facts.requested_quantity:
-        lines.append(f"* Запрошенное количество: {known_facts.requested_quantity} шт.")
-    if known_facts.exact_unit_price:
-        lines.append(f"* Точная цена за единицу: {known_facts.exact_unit_price}")
-    if known_facts.direct_international_shipping_refused:
-        lines.append("* Прямая международная доставка: поставщик отказал")
-    elif known_facts.direct_international_shipping_available is True:
-        lines.append("* Прямая международная доставка: доступна")
-    if known_facts.china_warehouse_forwarder_available is True:
-        lines.append("* Отправка через склад/карго в Китае: доступна")
-    elif known_facts.china_warehouse_forwarder_available is False:
-        lines.append("* Отправка через склад/карго в Китае: поставщик отказал")
-    if known_facts.china_domestic_shipping_cost:
-        lines.append(f"* Доставка по Китаю: {known_facts.china_domestic_shipping_cost}")
-    if known_facts.shipping_method:
-        lines.append(f"* Способ доставки: {known_facts.shipping_method}")
-    if known_facts.shipping_time_dispatch_time:
-        lines.append(f"* Срок отправки: {known_facts.shipping_time_dispatch_time}")
-    if known_facts.package_weight:
-        lines.append(f"* Вес посылки: {known_facts.package_weight}")
-    if known_facts.package_dimensions:
-        lines.append(f"* Габариты посылки: {known_facts.package_dimensions}")
-    if known_facts.packaging_details:
-        lines.append(f"* Количество в коробке: {known_facts.packaging_details}")
-    return "\n".join(lines) if lines else "* пока нет данных"
+    for fact in state.supplier_facts:
+        if fact.status != "confirmed":
+            continue
+        sentence = _fact_sentence(fact.semantic_key, fact.normalized_value, fact.status)
+        if sentence:
+            lines.append(f"- {sentence}")
+    return "\n".join(lines) if lines else "- Пока нет данных"
+
+
+def _waiting_lines(
+    *,
+    state: NegotiationMemory,
+    missing_fields: Sequence[str],
+    deferred_fields: Sequence[str],
+    not_asked_fields: Sequence[str],
+) -> str:
+    lines: list[str] = []
+    deferred_keys = set(deferred_fields)
+    not_asked_keys = set(not_asked_fields)
+    for fact in state.supplier_facts:
+        if fact.semantic_key not in deferred_keys:
+            continue
+        sentence = _fact_sentence(fact.semantic_key, fact.normalized_value, fact.status)
+        if sentence:
+            lines.append(f"- {sentence}")
+    for key in missing_fields:
+        label = _requirement_label(key)
+        if key in not_asked_keys:
+            lines.append(f"- {label} — ещё не спрашивали у поставщика.")
+        else:
+            lines.append(f"- {label} — спросили у поставщика, ответа пока нет.")
+    for question in state.supplier_questions:
+        text = _shorten(question.translation_ru or question.raw_text, limit=300)
+        if text:
+            lines.append(f"- Вопрос поставщика: «{text}»")
+    if not lines:
+        lines.append("- Открытых вопросов нет.")
+    return "\n".join(lines)
+
+
+def _summary_text_key(text: str) -> str:
+    normalized = unicodedata.normalize("NFKC", text or "")
+    return re.sub(r"\s+", " ", normalized).casefold().strip()
+
+
+def _summary_messages_plural_ru(count: int) -> str:
+    if count % 10 == 1 and count % 100 != 11:
+        return f"{count} сообщение"
+    if count % 10 in {2, 3, 4} and count % 100 not in {12, 13, 14}:
+        return f"{count} сообщения"
+    return f"{count} сообщений"
+
+
+def _supplier_answer_translations(
+    state: NegotiationMemory,
+    originals: Sequence[NegotiationObservation],
+) -> list[str]:
+    fallback_by_original: dict[str, list[str]] = {}
+    for item in state.observations:
+        if (
+            item.actor != "supplier"
+            or item.validity != "active"
+            or item.source_kind != "browser_translation_fallback"
+        ):
+            continue
+        parent_id = str(item.translation_for_observation_id or "").strip()
+        text = _shorten(item.raw_text, limit=1200)
+        if parent_id and text:
+            fallback_by_original.setdefault(parent_id, []).append(text)
+    translations: list[str] = []
+    for original in originals:
+        translated = ""
+        if original.translation_status not in {"unavailable", "failed"}:
+            translated = _shorten(original.translation_ru, limit=1200)
+        if not translated:
+            original_id = str(original.observation_id or "").strip()
+            for fallback in fallback_by_original.get(original_id, []):
+                translated = fallback
+                if translated:
+                    break
+        translations.append(translated)
+    return translations
+
+
+def _supplier_answers_block(state: NegotiationMemory) -> str:
+    originals = [
+        item
+        for item in state.observations
+        if item.actor == "supplier"
+        and item.validity == "active"
+        and item.source_kind != "browser_translation_fallback"
+    ]
+    if not originals:
+        return ""
+    translations = _supplier_answer_translations(state, originals)
+    rows: list[str] = []
+    seen: set[str] = set()
+    untranslated: set[str] = set()
+    for original, translated in zip(originals, translations):
+        text_key = _summary_text_key(original.raw_text)
+        if not text_key or text_key == _CHAT_UI_PLACEHOLDER_TEXT_KEY:
+            continue
+        if text_key in seen:
+            continue
+        if not translated:
+            untranslated.add(text_key)
+            continue
+        seen.add(text_key)
+        rows.append(translated)
+    if not rows:
+        return "Перевод ответов поставщика пока не готов."
+    lines = [f"— {row}" for row in rows[:8]]
+    if untranslated:
+        lines.append(f"Ожидают перевода: {_summary_messages_plural_ru(len(untranslated))}")
+    return "\n".join(lines)
+
+
+def _state_recommendation_ru(
+    *,
+    status: str,
+    task_id: int,
+    state: NegotiationMemory,
+    pending: dict[str, Any] | None,
+    missing_fields: Sequence[str],
+    owner_topics: Sequence[str],
+) -> str:
+    if status == STATUS_NEEDS_MANUAL_REVIEW:
+        conflict_labels = [
+            _requirement_label(conflict.semantic_key).casefold()
+            for conflict in state.state_conflicts
+        ]
+        if conflict_labels:
+            joined = "», «".join(conflict_labels)
+            field_word = "полю" if len(conflict_labels) == 1 else "полям"
+            return (
+                f"Поставщик дал противоречивые данные по {field_word} «{joined}» — "
+                "сверь их с перепиской и реши следующий шаг."
+            )
+        return "Разбор требует твоей проверки — сверь данные выше с перепиской и реши следующий шаг."
+    if status == STATUS_READY_FOR_USER_DECISION:
+        return "Данных по всем вопросам достаточно — сверь цену и условия выше и реши следующий шаг."
+    if status == STATUS_WAITING_SUPPLIER:
+        return f"Ждём ответа поставщика — новых данных пока нет. Проверить чат ещё раз: /check {task_id}."
+    if pending and _pending_suggested_reply_text(pending):
+        return f"Готов черновик ответа поставщику — проверь и отправь: /reply {task_id}."
+    if owner_topics:
+        return "Пришли данные из раздела «Поставщик ждёт от тебя» — после этого продолжу переговоры."
+    if state.buyer_response_required and state.supplier_questions:
+        return (
+            f"Поставщик ждёт твоего ответа на его вопрос — запусти /check {task_id}, "
+            "и я подготовлю черновик ответа."
+        )
+    if missing_fields:
+        labels = ", ".join(_requirement_label(key).casefold() for key in missing_fields[:6])
+        return (
+            f"Дозапроси у поставщика: {labels}. Запусти /check {task_id}, "
+            "и я подготовлю черновик с этими вопросами."
+        )
+    return f"Запусти /check {task_id} — обновлю разбор и подскажу следующий шаг."
 
 
 _STATUS_LABELS_RU = {
@@ -842,20 +1156,10 @@ def missing_field_label_ru(field: str) -> str:
     return _MISSING_FIELD_LABELS_RU.get(text, text)
 
 
-def _human_missing_lines(missing_fields: Sequence[str]) -> str:
-    lines = [_human_missing_field(field) for field in missing_fields]
-    rendered = [line for line in lines if line]
-    return "\n".join(f"* {line}" for line in rendered) if rendered else "* none"
-
-
-def _human_missing_field(field: str) -> str:
-    return missing_field_label_ru(field)
-
-
 def _risk_note_lines(risk_notes: Sequence[str]) -> str:
     if not risk_notes:
-        return "* явных рисков нет"
-    return "\n".join(f"* {_shorten(note, limit=300)}" for note in risk_notes if _shorten(note, limit=300))
+        return "- Явных рисков не видно."
+    return "\n".join(f"- {_shorten(note, limit=300)}" for note in risk_notes if _shorten(note, limit=300))
 
 
 def _latest_pending_reply_line(pending: dict[str, Any] | None) -> str:
@@ -1158,7 +1462,7 @@ def _supplier_text(task: Any) -> str:
     for attr in ("supplier_name", "seller_name", "shop_name"):
         value = sanitize_text(getattr(task, attr, None), max_length=200)
         if value:
-            return value
+            return supplier_display_name(value)
 
     chat_url = str(getattr(task, "supplier_chat_url", None) or "")
     params = parse_qs(urlparse(chat_url).query)
@@ -1167,7 +1471,7 @@ def _supplier_text(task: Any) -> str:
         if values:
             value = sanitize_text(unquote(values[0]), max_length=200)
             if value:
-                return value
+                return supplier_display_name(value)
 
     return _shorten(getattr(task, "supplier_url", None) or chat_url or "unknown", limit=100) or "unknown"
 

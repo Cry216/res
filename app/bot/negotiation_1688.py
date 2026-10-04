@@ -90,6 +90,7 @@ from app.services.negotiation_check_service import (
 from app.services.negotiation_deal_brief_service import build_canonical_deal_brief_view
 from app.services.negotiation_reply_service import negotiation_reply_service
 from app.services.negotiation_summary_service import negotiation_summary_service
+from app.services.supplier_display import supplier_display_name
 from app.services.security.sanitizer import sanitize_text
 from app.services.send_1688_reply_service import (
     Send1688ReplyOutcome,
@@ -1801,7 +1802,7 @@ def format_check_1688_reply_result(outcome: Check1688ReplyOutcome) -> str:
         )
 
     if outcome.final_result == FINAL_PLATFORM_WAIT_NOTICE:
-        supplier_line = f"Поставщик: {outcome.supplier_name}\n" if outcome.supplier_name else ""
+        supplier_line = f"Поставщик: {supplier_display_name(outcome.supplier_name)}\n" if outcome.supplier_name else ""
         offer_line = f"Товар 1688: {outcome.offer_id}\n" if outcome.offer_id else ""
         translation = outcome.translation_ru or PLATFORM_WAIT_NOTICE_EXPLANATION_RU
         return (
@@ -2963,7 +2964,7 @@ def _supplier_text(task: object) -> str:
     for attr in ("supplier_name", "seller_name", "shop_name"):
         value = sanitize_text(getattr(task, attr, None), max_length=200)
         if value:
-            return value
+            return supplier_display_name(value)
 
     chat_url = str(getattr(task, "supplier_chat_url", None) or "")
     params = parse_qs(urlparse(chat_url).query)
@@ -2972,7 +2973,7 @@ def _supplier_text(task: object) -> str:
         if values:
             value = sanitize_text(unquote(values[0]), max_length=200)
             if value:
-                return value
+                return supplier_display_name(value)
 
     return _shorten(getattr(task, "supplier_url", None) or chat_url or "unknown", limit=100) or "unknown"
 

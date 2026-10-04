@@ -520,7 +520,15 @@ _case(
         task=_task(),
         task_id=45,
         status="ready_for_user_decision",
-        supplier_messages=["你好"],
+        state=summary.parse_negotiation_memory(
+            {
+                "schema_version": 2,
+                "task_id": 45,
+                "revision": 1,
+                "negotiation_status": "requirements_confirmed",
+                "recommendation": "проверьте вручную",
+            }
+        ),
         known_facts=SimpleNamespace(
             requested_quantity="20",
             exact_unit_price="1.5",
@@ -538,7 +546,7 @@ _case(
         ),
         missing_fields=["whether supplier can ship to China warehouse/freight forwarder"],
         deferred_fields=[],
-        recommended_next_step="проверьте вручную",
+        not_asked_fields=[],
         pending=None,
         sent_followup=None,
     ),

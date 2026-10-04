@@ -37,6 +37,7 @@ from app.services.check_1688_reply_service import (
 )
 from app.services.auto_1688_safety_service import auto_1688_safety_service
 from app.services.browser_profile_lock import acquire_1688_browser_profile_lock
+from app.services.supplier_display import supplier_display_name
 from app.services.heavy_job_guard import chrome_heavy_job_guard
 from app.services.negotiation_summary_service import (
     STATUS_BLOCKED_BY_SUPPLIER,
@@ -1277,7 +1278,11 @@ def _short_text(value: Any, *, limit: int) -> str:
 
 
 def _supplier_name_for_outcome(outcome: Check1688ReplyOutcome) -> str:
-    return outcome.supplier_name or _supplier_name_for_task(outcome.task) or "unknown"
+    return (
+        supplier_display_name(outcome.supplier_name)
+        or supplier_display_name(_supplier_name_for_task(outcome.task))
+        or "unknown"
+    )
 
 
 def _offer_id_for_outcome(outcome: Check1688ReplyOutcome) -> str:
@@ -1415,14 +1420,14 @@ def _supplier_name_for_task(task: Any | None) -> str | None:
     for attr in ("supplier_name", "supplier_id"):
         value = getattr(task, attr, None)
         if value:
-            return str(value)
+            return supplier_display_name(str(value))
 
     parsed = urlparse(str(getattr(task, "supplier_chat_url", None) or ""))
     params = parse_qs(parsed.query)
     for key in ("targetLoginId", "touid", "loginId"):
         value = params.get(key, [None])[0]
         if value:
-            return unquote(str(value))
+            return supplier_display_name(unquote(str(value)))
     return None
 
 

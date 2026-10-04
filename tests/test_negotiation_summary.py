@@ -261,10 +261,11 @@ def test_summary_1688_projects_confirmed_canonical_facts_over_confusing_raw_supp
         assert "Поставщик: \u745e\u5b89\u7537\u978b\u5b9e\u529b\u5546\u5bb6" in text
         assert "Товар 1688: 857795412573" in text
         assert "Исходный запрос:" in text
-        assert "* Точная цена за единицу: 108 CNY per pair" in text
-        assert "* Прямая международная доставка: доступна" in text
+        assert "- Цена: 108 CNY за пару." in text
+        assert "- Прямая отправка в Казахстан: да." in text
+        assert "Что выяснили:" in text
         assert "refused by supplier" not in text
-        assert "Canonical recommendation: review the confirmed quote." in text
+        assert "Данных по всем вопросам достаточно" in text
         assert "Последний черновик ответа:" in text
         assert "Черновик сохранён и проверен. Посмотреть: /draft." in text
         assert pending_text not in text
@@ -366,9 +367,9 @@ def test_summary_1688_projects_exact_canonical_unresolved_fields_with_sent_follo
         assert "Отправлено после вашего подтверждения." in text
         assert "Latest suggested reply: none saved" not in text
         assert result.missing_fields.fields == ["material"]
-        assert "* материал" in text
+        assert "- Материал — спросили у поставщика, ответа пока нет." in text
         assert "* Exact unit price" not in text
-        assert "Canonical recommendation: ask only for material." in text
+        assert "Дозапроси у поставщика: материал." in text
         assert text.endswith("Браузер не открывался, ничего не отправлено.")
 
     asyncio.run(run())
@@ -457,7 +458,8 @@ def test_summary_1688_platform_wait_notice_keeps_waiting_for_supplier_status(mon
         assert result.supplier_messages_count == 0
         assert result.latest_pending_suggested_reply is None
         assert "ждём ответ поставщика" in text
-        assert "Canonical recommendation: wait for supplier reply." in text
+        assert "Ждём ответа поставщика — новых данных пока нет." in text
+        assert "/check 72" in text
         assert "Пока ничего нет." in text
         assert "Latest suggested reply: none saved" not in text
         assert notice_text not in text
@@ -770,6 +772,7 @@ def test_negotiation_summary_exposes_only_validated_pending_presence(monkeypatch
 
         assert result.latest_pending_suggested_reply == pending
         assert "Черновик сохранён и проверен. Посмотреть: /draft." in result.telegram_text
+        assert "Готов черновик ответа поставщику — проверь и отправь: /reply 45." in result.telegram_text
         assert pending_text not in result.telegram_text
         assert "/negotiation_reply" not in result.telegram_text
         assert "--send" not in result.telegram_text
@@ -841,7 +844,7 @@ def test_negotiation_summary_legacy_helpers_are_unreachable(monkeypatch) -> None
         assert result.status == "ready_for_user_decision"
         assert result.missing_fields.fields == []
         assert "Ready to send the stale draft." not in result.telegram_text
-        assert "Canonical recommendation: review the confirmed quote." in result.telegram_text
+        assert "Данных по всем вопросам достаточно" in result.telegram_text
 
     asyncio.run(run())
 
@@ -869,8 +872,8 @@ def test_negotiation_summary_uses_canonical_actionable_and_deferred_fields(monke
         assert result.status == "needs_more_info"
         assert result.missing_fields.fields == ["direct_kazakhstan_shipping"]
         assert result.deferred_fields.fields == ["box_dimensions"]
-        assert "Box_dimensions" not in result.telegram_text.split("Deferred:", maxsplit=1)[0]
-        assert "Отложено" in result.telegram_text
+        assert "Box_dimensions" not in result.telegram_text
+        assert "поставщик предоставит данные после упаковки" in result.telegram_text
 
     asyncio.run(run())
 
@@ -905,7 +908,7 @@ def test_negotiation_summary_canonical_needs_review_overrides_stale_ready_recomm
         assert result.status == "needs_manual_review"
         assert result.canonical_negotiation_status == "needs_review"
         assert result.canonical_conflicts
-        assert "Canonical recommendation: review the conflict." in result.telegram_text
+        assert "Поставщик дал противоречивые данные по полю «срок производства/отправки»" in result.telegram_text
         assert "Ready to send the stale draft." not in result.telegram_text
 
     asyncio.run(run())

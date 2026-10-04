@@ -37,21 +37,20 @@ router = APIRouter(tags=["1688-auth"])
 
 _HTML_MEDIA_TYPE = "text/html; charset=utf-8"
 _EXPIRED_LINK_MESSAGE = (
-    "This login link expired. Go back to Telegram and run /connect_1688 again."
+    "Срок действия ссылки входа истёк. Вернись в Telegram и открой /connect ещё раз."
 )
 _SECURITY_VERIFICATION_MESSAGE = (
-    "Taobao requires additional security verification. This verification method "
-    "must be completed manually."
+    "Taobao требует дополнительную проверку безопасности. Её нужно пройти вручную."
 )
-_EMAIL_VERIFICATION_MESSAGE = "Taobao requires an email verification code."
+_EMAIL_VERIFICATION_MESSAGE = "Taobao требует код подтверждения из почты."
 _PHONE_BINDING_REQUIRED_MESSAGE = (
-    "Alibaba requires you to bind a mobile phone before login can finish. "
-    "Complete this manually in the open browser, then click Check login now."
+    "Alibaba требует привязать мобильный телефон, прежде чем вход завершится. "
+    "Сделай это вручную в открытом браузере, затем нажми кнопку проверки входа."
 )
 _PHONE_BINDING_AMBIGUOUS_MESSAGE = (
-    "Alibaba requires manual security verification, but the phone-binding page "
-    "structure could not be identified safely. Continue only in the open browser; "
-    "no automatic action was taken."
+    "Alibaba требует ручную проверку безопасности, но страница привязки телефона "
+    "не распознана безопасно. Продолжай только в открытом браузере; "
+    "автоматические действия не выполнялись."
 )
 _EMAIL_OTP_ACTION_HEADER = "x-1688-auth-action"
 _EMAIL_OTP_ACTION_HEADER_VALUE = "email-otp"
@@ -235,7 +234,7 @@ def _novnc_authorization_error() -> HTTPException:
         status_code=403,
         detail={
             "code": "interactive_browser_not_authorized",
-            "message": "This Connect session does not own the interactive browser.",
+            "message": "Эта сессия подключения не владеет интерактивным браузером.",
         },
         headers={"Cache-Control": "no-store"},
     )
@@ -423,7 +422,7 @@ async def request_1688_email_verification_code(
         {
             "ok": True,
             **_status_payload(status),
-            "message": "Verification code requested. Check your email.",
+            "message": "Код запрошен. Проверь почту.",
             "retry_after_seconds": max(
                 1,
                 int(status.email_code_request_cooldown_seconds or 0),
@@ -457,7 +456,7 @@ async def submit_1688_email_verification_code(
             **payload,
             "result": "email_otp_submitted_confirmed",
             "message": payload.get("message")
-            or "Verification submitted. Authentication is still being checked.",
+            or "Код отправлен. Вход ещё проверяется.",
         },
         headers={"Cache-Control": "no-store"},
     )
@@ -473,7 +472,7 @@ async def get_1688_auth_screenshot(raw_token: str) -> Response:
                 "ok": False,
                 **_status_payload(status),
                 "error": "screenshot_unavailable_during_verification",
-                "message": "The browser screenshot is hidden during security verification.",
+                "message": "Скриншот скрыт на время проверки безопасности.",
             },
             status_code=409,
             headers={"Cache-Control": "no-store"},
@@ -507,11 +506,11 @@ async def get_1688_auth_screenshot(raw_token: str) -> Response:
                     else "screenshot_unavailable"
                 ),
                 "message": (
-                    "Auth browser is starting; retry soon."
+                    "Браузер входа запускается — попробуй ещё раз через несколько секунд."
                     if code == 202
                     else _operation_error_message("auth_runtime_missing_profile_busy")
                     if stale_runtime
-                    else "No screenshot is available for the current auth state."
+                    else "Скриншот для текущего состояния недоступен."
                 ),
             },
             status_code=code,
@@ -623,7 +622,7 @@ async def open_1688_auth_link(raw_token: str) -> HTMLResponse:
 
     if str(session.status) == "connected":
         return HTMLResponse(
-            content=_html_page("Login link expired", (_EXPIRED_LINK_MESSAGE,)),
+            content=_html_page("Ссылка истекла", (_EXPIRED_LINK_MESSAGE,)),
             media_type=_HTML_MEDIA_TYPE,
             status_code=410,
             headers={"Cache-Control": "no-store"},
@@ -633,7 +632,7 @@ async def open_1688_auth_link(raw_token: str) -> HTMLResponse:
         broker_status = await user_1688_auth_browser_broker.start(session)
     except ValueError:
         return HTMLResponse(
-            content=_html_page("1688 auth failed", ("The configured browser profile is invalid.",)),
+            content=_html_page("Ошибка подключения 1688", ("Настроенный профиль браузера недействителен.",)),
             media_type=_HTML_MEDIA_TYPE,
             status_code=409,
             headers={"Cache-Control": "no-store"},
@@ -725,13 +724,13 @@ def _require_auth_action_request(request: Request, expected_action: str) -> None
     if request.headers.get(_EMAIL_OTP_ACTION_HEADER, "") != expected_action:
         raise HTTPException(
             status_code=403,
-            detail={"code": "csrf_check_failed", "message": "This action request is not allowed."},
+            detail={"code": "csrf_check_failed", "message": "Это действие запрещено."},
         )
     fetch_site = request.headers.get("sec-fetch-site", "").strip().casefold()
     if fetch_site in {"cross-site", "none"}:
         raise HTTPException(
             status_code=403,
-            detail={"code": "csrf_check_failed", "message": "This action request is not allowed."},
+            detail={"code": "csrf_check_failed", "message": "Это действие запрещено."},
         )
     origin = request.headers.get("origin", "").strip()
     if origin:
@@ -750,7 +749,7 @@ def _require_auth_action_request(request: Request, expected_action: str) -> None
         if supplied_origin is None or supplied_origin != request_origin:
             raise HTTPException(
                 status_code=403,
-                detail={"code": "csrf_check_failed", "message": "This action request is not allowed."},
+                detail={"code": "csrf_check_failed", "message": "Это действие запрещено."},
             )
 
 
@@ -762,7 +761,7 @@ async def _read_email_otp_code(request: Request) -> str:
     if not isinstance(payload, dict):
         raise HTTPException(
             status_code=422,
-            detail={"code": "email_otp_invalid", "message": "Enter exactly six digits."},
+            detail={"code": "email_otp_invalid", "message": "Введи ровно шесть цифр."},
         )
     candidate = payload.pop("code", None)
     payload.clear()
@@ -770,7 +769,7 @@ async def _read_email_otp_code(request: Request) -> str:
         candidate = ""
         raise HTTPException(
             status_code=422,
-            detail={"code": "email_otp_invalid", "message": "Enter exactly six digits."},
+            detail={"code": "email_otp_invalid", "message": "Введи ровно шесть цифр."},
         )
     return candidate
 
@@ -799,104 +798,104 @@ def _email_otp_error_response(exc: AuthBrowserEmailOtpError) -> JSONResponse:
 
 def _email_otp_error_message(code: str) -> str:
     messages = {
-        "email_otp_invalid": "Enter exactly six digits.",
-        "email_code_request_cooldown": "Please wait before requesting another code.",
-        "email_code_cooldown_active": "Please wait before requesting another code.",
+        "email_otp_invalid": "Введи ровно шесть цифр.",
+        "email_code_request_cooldown": "Подожди, прежде чем запросить новый код.",
+        "email_code_cooldown_active": "Подожди, прежде чем запросить новый код.",
         "email_code_challenge_not_current": (
-            "The email challenge is no longer current. Refresh login status and retry only if it is shown again."
+            "Этот запрос кода больше не актуален. Обнови статус входа и повтори, только если он снова появится."
         ),
         "email_code_runtime_mismatch": (
-            "The login browser changed or stopped. Create a new login link and retry."
+            "Браузер входа изменился или остановился. Создай новую ссылку входа и повтори."
         ),
         "email_code_session_not_current": _EXPIRED_LINK_MESSAGE,
-        "email_code_profile_mismatch": "The personal login profile could not be verified.",
+        "email_code_profile_mismatch": "Не удалось подтвердить личный профиль входа.",
         "email_code_control_not_found": (
-            "Taobao's request-code control was not found on the active email challenge."
+            "Кнопка запроса кода не найдена на активной форме подтверждения по почте."
         ),
         "email_code_control_ambiguous": (
-            "Taobao showed more than one request-code control, so nothing was clicked."
+            "Taobao показал несколько кнопок запроса кода — ничего не нажато."
         ),
         "email_code_control_not_visible": (
-            "Taobao's request-code control is not visible, so nothing was clicked."
+            "Кнопка запроса кода не видна — ничего не нажато."
         ),
         "email_code_control_disabled": (
-            "Taobao's request-code control is disabled. Wait for the page to allow another request."
+            "Кнопка запроса кода неактивна. Подожди, пока страница разрешит новый запрос."
         ),
         "email_code_frame_detached": (
-            "Taobao refreshed the verification frame before the request could finish. Refresh status and retry."
+            "Taobao обновил форму подтверждения до завершения запроса. Обнови статус и повтори."
         ),
-        "email_code_click_failed": "Taobao's request-code control could not be clicked safely.",
+        "email_code_click_failed": "Не удалось безопасно нажать кнопку запроса кода.",
         "email_code_click_not_confirmed": (
-            "Taobao did not confirm that a verification code was requested. No success was assumed."
+            "Taobao не подтвердил, что код запрошен. Успех не засчитан."
         ),
         "email_code_captcha_detected": (
-            "Taobao requires a CAPTCHA. Complete it manually in the secure browser."
+            "Taobao требует CAPTCHA — пройди её вручную в защищённом браузере."
         ),
-        "email_code_request_failed": "The verification code could not be requested. Retry once.",
+        "email_code_request_failed": "Не удалось запросить код. Повтори один раз.",
         "email_otp_challenge_not_current": (
-            "The email challenge is no longer current. Refresh login status before retrying."
+            "Эта форма подтверждения больше не актуальна. Обнови статус входа перед повтором."
         ),
         "email_otp_runtime_mismatch": (
-            "The login browser changed or stopped. Create a new login link and retry."
+            "Браузер входа изменился или остановился. Создай новую ссылку входа и повтори."
         ),
         "email_otp_session_not_current": _EXPIRED_LINK_MESSAGE,
-        "email_otp_profile_mismatch": "The personal login profile could not be verified.",
+        "email_otp_profile_mismatch": "Не удалось подтвердить личный профиль входа.",
         "email_otp_captcha_detected": (
-            "Taobao requires a CAPTCHA. Complete it manually in the secure browser."
+            "Taobao требует CAPTCHA — пройди её вручную в защищённом браузере."
         ),
         "email_otp_surface_not_found": (
-            "Taobao changed the email verification page. Manual verification is required."
+            "Taobao изменил страницу подтверждения по почте. Нужна ручная проверка."
         ),
         "email_otp_surface_ambiguous": (
-            "Taobao showed more than one email verification form, so nothing was submitted."
+            "Taobao показал несколько форм подтверждения — ничего не отправлено."
         ),
         "email_otp_input_not_found": (
-            "Taobao's verification-code field was not found. Manual verification is required."
+            "Поле для кода не найдено. Нужна ручная проверка."
         ),
         "email_otp_input_ambiguous": (
-            "Taobao showed more than one verification-code field, so nothing was submitted."
+            "Taobao показал несколько полей для кода — ничего не отправлено."
         ),
         "email_otp_input_not_visible": (
-            "Taobao's verification-code field is not visible. Refresh login status and retry."
+            "Поле для кода не видно. Обнови статус входа и повтори."
         ),
         "email_otp_input_disabled": (
-            "Taobao's verification-code field is unavailable. Refresh login status and retry."
+            "Поле для кода недоступно. Обнови статус входа и повтори."
         ),
         "email_otp_confirm_not_found": (
-            "Taobao's confirmation control was not found. Manual verification is required."
+            "Кнопка подтверждения не найдена. Нужна ручная проверка."
         ),
         "email_otp_confirm_ambiguous": (
-            "Taobao showed more than one confirmation control, so nothing was clicked."
+            "Taobao показал несколько кнопок подтверждения — ничего не нажато."
         ),
         "email_otp_confirm_not_visible": (
-            "Taobao's confirmation control is not visible. Refresh login status and retry."
+            "Кнопка подтверждения не видна. Обнови статус входа и повтори."
         ),
         "email_otp_confirm_disabled": (
-            "Taobao's confirmation control is disabled. Refresh login status and retry."
+            "Кнопка подтверждения неактивна. Обнови статус входа и повтори."
         ),
         "email_otp_frame_detached": (
-            "Taobao refreshed the verification frame. Refresh login status and retry."
+            "Taobao обновил форму подтверждения. Обнови статус входа и повтори."
         ),
-        "email_otp_fill_failed": "The verification code could not be entered safely. Retry once.",
+        "email_otp_fill_failed": "Не удалось безопасно ввести код. Повтори один раз.",
         "email_otp_confirm_click_failed": (
-            "Taobao's confirmation control could not be clicked safely. Retry once."
+            "Не удалось безопасно нажать кнопку подтверждения. Повтори один раз."
         ),
         "email_otp_submit_not_confirmed": (
-            "Taobao did not confirm the verification code. Check the page and retry once."
+            "Taobao не подтвердил отправку кода. Проверь страницу и повтори один раз."
         ),
-        "email_otp_rejected": "The verification code was rejected. Check the code and try again.",
-        "email_otp_expired": "The verification code expired. Request a new code.",
-        "email_otp_requested_again_required": "Taobao requires a new verification code. Request one.",
-        "email_otp_submitted_confirmed": "Verification accepted. Checking login status.",
-        "email_otp_submit_failed": "The verification code could not be submitted. Retry once.",
-        "auth_browser_runtime_not_active": "The login browser is no longer active. Create a new login link.",
+        "email_otp_rejected": "Код отклонён. Проверь код и попробуй снова.",
+        "email_otp_expired": "Срок действия кода истёк. Запроси новый код.",
+        "email_otp_requested_again_required": "Taobao требует новый код подтверждения. Запроси его.",
+        "email_otp_submitted_confirmed": "Код принят. Проверяю статус входа.",
+        "email_otp_submit_failed": "Не удалось отправить код. Повтори один раз.",
+        "auth_browser_runtime_not_active": "Браузер входа больше не активен. Создай новую ссылку входа.",
         "auth_session_not_current": _EXPIRED_LINK_MESSAGE,
-        "auth_session_profile_mismatch": "The personal login profile could not be verified.",
+        "auth_session_profile_mismatch": "Не удалось подтвердить личный профиль входа.",
         "manual_verification_required": (
-            "Taobao requires manual verification. The current challenge cannot be handled safely here."
+            "Taobao требует ручную проверку — этот шаг нельзя безопасно выполнить здесь."
         ),
     }
-    return messages.get(str(code), "The verification action could not be completed safely.")
+    return messages.get(str(code), "Действие не удалось выполнить безопасно.")
 
 
 def _auth_browser_page(
@@ -946,7 +945,8 @@ def _auth_browser_page(
             post_otp_reason_code,
             initial_error_code,
         )
-        or ""
+        or "",
+        ensure_ascii=False,
     )
     initial_challenge = initial_status in {
         "phone_binding_required",
@@ -1012,7 +1012,7 @@ def _auth_browser_page(
         "      <h1>Подключение 1688</h1>\n"
         f"      <p class=\"muted\">Профиль клиента {escape(str(masked_profile).replace('client_', '').replace('****', '••••'))}</p>\n"
         f"{interactive_paragraph}"
-        '      <iframe class="remote-desktop" id="remote-desktop" title="Protected interactive 1688 browser" referrerpolicy="no-referrer" sandbox="allow-scripts allow-same-origin allow-forms allow-pointer-lock"></iframe>\n'
+        '      <iframe class="remote-desktop" id="remote-desktop" title="Защищённый интерактивный браузер 1688" referrerpolicy="no-referrer" sandbox="allow-scripts allow-same-origin allow-forms allow-pointer-lock"></iframe>\n'
         f"      <p>Статус: <strong id=\"auth-status\">{initial_display}</strong></p>\n"
         '      <p id="result-message"></p>\n'
         "      <p>Отсканируй QR-код приложением 1688 или Taobao на телефоне.</p>\n"
@@ -1021,22 +1021,22 @@ def _auth_browser_page(
         f"        <p><strong>{escape(_EMAIL_VERIFICATION_MESSAGE)}</strong></p>\n"
         '        <p class="muted" id="masked-email"></p>\n'
         '        <div class="actions">\n'
-        '          <button id="request-email-code" type="button">Request verification code</button>\n'
+        '          <button id="request-email-code" type="button">Запросить код</button>\n'
         '          <span class="muted" id="request-cooldown"></span>\n'
         '        </div>\n'
-        '        <label for="email-code">Enter 6-digit code</label><br>\n'
-        '        <input id="email-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" aria-label="Enter 6-digit code">\n'
-        '        <div class="actions"><button id="submit-email-code" type="button">Confirm code</button></div>\n'
+        '        <label for="email-code">Введи 6-значный код</label><br>\n'
+        '        <input id="email-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" aria-label="Введи 6-значный код">\n'
+        '        <div class="actions"><button id="submit-email-code" type="button">Подтвердить код</button></div>\n'
         "      </section>\n"
         '      <div class="actions">\n'
         '        <button class="secondary" id="refresh-status" type="button">Обновить</button>\n'
-        f'        <button id="refresh-qr" type="button" style="{refresh_qr_style}">Refresh 1688 QR</button>\n'
+        f'        <button id="refresh-qr" type="button" style="{refresh_qr_style}">Обновить QR-код</button>\n'
         f'        <button class="secondary" id="check-login" type="button">{check_login_label}</button>\n'
-        f'        <button id="start-fresh-qr" type="button" style="{fresh_qr_style}">Start fresh QR login</button>\n'
-        f'        <button class="secondary" id="restart-browser" type="button" style="{restart_style}">Retry with the same profile (Restart auth browser)</button>\n'
+        f'        <button id="start-fresh-qr" type="button" style="{fresh_qr_style}">Начать вход заново (новый QR)</button>\n'
+        f'        <button class="secondary" id="restart-browser" type="button" style="{restart_style}">Перезапустить браузер входа</button>\n'
         f'        <a class="full-link" id="full-screenshot" href="" target="_blank" rel="noopener" style="{screenshot_link_style}">Открыть на весь экран</a>\n'
         "      </div>\n"
-        f'      <img id="auth-shot" alt="VPS Chrome 1688 login QR screenshot" src="{escape(image_src)}" style="{image_style}">\n'
+        f'      <img id="auth-shot" alt="Скриншот QR-кода для входа в 1688" src="{escape(image_src)}" style="{image_style}">\n'
         "    </main>\n"
         "    <script>\n"
         f"      const initialStatus = {initial_status_json};\n"
@@ -1072,24 +1072,24 @@ def _auth_browser_page(
         "      let timer=null;\n"
         "      let cooldownTimer=null;let cooldownUntil=0;let otpBusy=false;let otpActionError='';let actionError='';\n"
         "      function stopPolling(message){if(timer!==null){clearInterval(timer);timer=null;}if(message){messageNode.textContent=message;messageNode.className='warning';}}\n"
-        f"      const securityVerificationMessage = {json.dumps(_SECURITY_VERIFICATION_MESSAGE)};\n"
-        f"      const emailVerificationMessage = {json.dumps(_EMAIL_VERIFICATION_MESSAGE)};\n"
-        f"      const phoneBindingRequiredMessage = {json.dumps(_PHONE_BINDING_REQUIRED_MESSAGE)};\n"
+        f"      const securityVerificationMessage = {json.dumps(_SECURITY_VERIFICATION_MESSAGE, ensure_ascii=False)};\n"
+        f"      const emailVerificationMessage = {json.dumps(_EMAIL_VERIFICATION_MESSAGE, ensure_ascii=False)};\n"
+        f"      const phoneBindingRequiredMessage = {json.dumps(_PHONE_BINDING_REQUIRED_MESSAGE, ensure_ascii=False)};\n"
         "      function publicState(status){if(status==='connected'){return 'authenticated';}return status||initialStatus;}\n"
         "      function statusDisplay(value){const labels={authenticated:'вход выполнен',connected:'вход выполнен',browser_starting:'запускаю браузер',waiting_for_login:'ждём входа в 1688',waiting_for_scan:'ждём сканирования QR',login_required:'нужно войти в 1688',email_verification_required:'нужно подтвердить почту',phone_binding_required:'нужно привязать телефон',waiting_for_phone_confirm:'подтверди вход на телефоне',security_verification_required:'нужна проверка безопасности',verification_in_progress:'проверяю безопасность',verification_still_required:'проверка ещё не пройдена',workspace_verification_pending:'проверяю вход в кабинет',stale_runtime:'браузер входа недоступен',failed:'ошибка входа',expired:'сессия истекла',revoked:'сессия отозвана'};return labels[value]||value;}\n"
-        "      function checkLoginLabel(status){if(status==='workspace_verification_pending'){return 'Check workspace again';}if(status==='waiting_for_phone_confirm'){return 'I confirmed login on my phone / Check login now';}if(status==='phone_binding_required'){return 'I completed phone binding / Check login now';}if(status==='security_verification_required'){return 'Check verification status';}if(status==='verification_still_required'){return 'I completed manual verification / Check safely';}if(status==='verification_in_progress'){return 'Verification check in progress';}if(status==='login_required'){return 'Я вошёл — проверить';}return 'Check login now';}\n"
-        "      function updateCooldown(){const remaining=Math.max(0,Math.ceil((cooldownUntil-Date.now())/1000));cooldownNode.textContent=remaining>0?'Request another code in '+remaining+'s':'';requestEmailButton.disabled=otpBusy||remaining>0;if(remaining<=0&&cooldownTimer!==null){clearInterval(cooldownTimer);cooldownTimer=null;}}\n"
+        "      function checkLoginLabel(status){if(status==='workspace_verification_pending'){return 'Проверить кабинет ещё раз';}if(status==='waiting_for_phone_confirm'){return 'Я подтвердил вход на телефоне — проверить';}if(status==='phone_binding_required'){return 'Я привязал телефон — проверить';}if(status==='security_verification_required'){return 'Проверить статус проверки';}if(status==='verification_still_required'){return 'Я прошёл проверку — проверить снова';}if(status==='verification_in_progress'){return 'Проверка выполняется…';}if(status==='login_required'){return 'Я вошёл — проверить';}return 'Я вошёл — проверить';}\n"
+        "      function updateCooldown(){const remaining=Math.max(0,Math.ceil((cooldownUntil-Date.now())/1000));cooldownNode.textContent=remaining>0?'Новый код можно запросить через '+remaining+' с':'';requestEmailButton.disabled=otpBusy||remaining>0;if(remaining<=0&&cooldownTimer!==null){clearInterval(cooldownTimer);cooldownTimer=null;}}\n"
         "      function startCooldown(seconds){const value=Math.max(0,Number(seconds)||0);if(value<=0){updateCooldown();return;}cooldownUntil=Math.max(cooldownUntil,Date.now()+value*1000);if(cooldownTimer===null){cooldownTimer=setInterval(updateCooldown,250);}updateCooldown();}\n"
         "      function setOtpBusy(value){otpBusy=Boolean(value);submitEmailButton.disabled=otpBusy;otpInput.disabled=otpBusy;updateCooldown();}\n"
-        "      function render(data){const previousStatus=currentState.status;currentState={...currentState,...data};if(actionError&&data.status&&data.status!==previousStatus){actionError='';}const uc=currentState.connect_engine==='raw_chrome';const interactive=uc&&currentState.interactive_access_authorized===true;const email=currentState.status==='email_verification_required'&&!uc;const phoneBinding=currentState.status==='phone_binding_required';const workspacePending=currentState.status==='workspace_verification_pending';const manualChecking=currentState.status==='verification_in_progress';const stillRequired=currentState.status==='verification_still_required';const challenge=email||phoneBinding||currentState.status==='security_verification_required'||manualChecking||stillRequired;statusNode.textContent=statusDisplay(publicState(currentState.status));checkLoginButton.textContent=checkLoginLabel(currentState.status);checkLoginButton.disabled=manualChecking;emailPanel.style.display=email?'block':'none';maskedEmailNode.textContent=currentState.masked_email?'Email: '+currentState.masked_email:'';restartButton.style.display=(currentState.status==='failed'||currentState.status==='stale_runtime'||stillRequired)?'inline-block':'none';refreshQrButton.style.display=(uc||challenge||workspacePending)?'none':'inline-block';freshQrButton.style.display=(!uc&&workspacePending)?'inline-block':'none';fullScreenshotLink.style.display=challenge?'none':'inline';if(interactive){remoteDesktop.style.display='block';if(!remoteDesktop.getAttribute('src')){remoteDesktop.src=desktopUrl;}}else{remoteDesktop.style.display='none';remoteDesktop.removeAttribute('src');}if(currentState.email_code_request_cooldown_seconds&&!uc){startCooldown(currentState.email_code_request_cooldown_seconds);}if(currentState.screenshot_available&&!challenge){shot.style.display='block';shot.src=screenshotUrl+'?v='+Date.now();}else{shot.style.display='none';shot.removeAttribute('src');}if(currentState.status==='connected'){otpActionError='';actionError='';emailPanel.style.display='none';messageNode.textContent='Authenticated after an explicit post-login production verification. Return to Telegram and run /browser_status_1688.';messageNode.className='success';stopPolling();}else if(actionError){messageNode.textContent=actionError;messageNode.className='warning';}else if(manualChecking){messageNode.textContent=currentState.message||'The human-controlled Chrome is closing only because you explicitly requested this check. No automation is operating the verification page.';messageNode.className='warning';}else if(stillRequired){messageNode.textContent=currentState.message||'1688 still requires security verification. Retry in the same persistent profile; no CAPTCHA bypass will be attempted.';messageNode.className='warning';}else if(workspacePending){messageNode.textContent=currentState.message||'Manual authentication evidence was found; the browser must close cleanly and a fresh production verification must still succeed.';messageNode.className='warning';}else if(email){messageNode.textContent=otpActionError||emailVerificationMessage;messageNode.className='warning';}else if(phoneBinding){messageNode.textContent=otpActionError||currentState.message||phoneBindingRequiredMessage;messageNode.className='warning';}else if(currentState.status==='security_verification_required'){messageNode.textContent=otpActionError||securityVerificationMessage;if(!otpActionError&&currentState.message){messageNode.textContent=currentState.message;}messageNode.className='warning';}else if(currentState.status==='login_required'){messageNode.textContent=currentState.message||'Войди в 1688 прямо в этом окне. Если 1688 попросит проверку безопасности — пройди её руками, потом нажми «Я вошёл — проверить».';messageNode.className='warning';}else if(currentState.status==='waiting_for_phone_confirm'){messageNode.textContent=otpActionError||'QR scanned. Confirm login on your phone.';if(!otpActionError&&currentState.message){messageNode.textContent=currentState.message;}messageNode.className='warning';}else if(currentState.status==='stale_runtime'){stopPolling(otpActionError||currentState.message||'The login browser is unavailable. Use Retry with the same profile.');}else if(currentState.status==='failed'){stopPolling(otpActionError||currentState.message||'The auth browser failed. Use Retry with the same profile.');}else if(currentState.message){messageNode.textContent=currentState.message;messageNode.className='warning';}}\n"
-        "      function errorDetail(data){const detail=data&&data.detail;if(detail&&typeof detail==='object'){return detail.message||detail.code;}return detail||data.message||data.error||'Request failed';}\n"
+        "      function render(data){const previousStatus=currentState.status;currentState={...currentState,...data};if(actionError&&data.status&&data.status!==previousStatus){actionError='';}const uc=currentState.connect_engine==='raw_chrome';const interactive=uc&&currentState.interactive_access_authorized===true;const email=currentState.status==='email_verification_required'&&!uc;const phoneBinding=currentState.status==='phone_binding_required';const workspacePending=currentState.status==='workspace_verification_pending';const manualChecking=currentState.status==='verification_in_progress';const stillRequired=currentState.status==='verification_still_required';const challenge=email||phoneBinding||currentState.status==='security_verification_required'||manualChecking||stillRequired;statusNode.textContent=statusDisplay(publicState(currentState.status));checkLoginButton.textContent=checkLoginLabel(currentState.status);checkLoginButton.disabled=manualChecking;emailPanel.style.display=email?'block':'none';maskedEmailNode.textContent=currentState.masked_email?'Email: '+currentState.masked_email:'';restartButton.style.display=(currentState.status==='failed'||currentState.status==='stale_runtime'||stillRequired)?'inline-block':'none';refreshQrButton.style.display=(uc||challenge||workspacePending)?'none':'inline-block';freshQrButton.style.display=(!uc&&workspacePending)?'inline-block':'none';fullScreenshotLink.style.display=challenge?'none':'inline';if(interactive){remoteDesktop.style.display='block';if(!remoteDesktop.getAttribute('src')){remoteDesktop.src=desktopUrl;}}else{remoteDesktop.style.display='none';remoteDesktop.removeAttribute('src');}if(currentState.email_code_request_cooldown_seconds&&!uc){startCooldown(currentState.email_code_request_cooldown_seconds);}if(currentState.screenshot_available&&!challenge){shot.style.display='block';shot.src=screenshotUrl+'?v='+Date.now();}else{shot.style.display='none';shot.removeAttribute('src');}if(currentState.status==='connected'){otpActionError='';actionError='';emailPanel.style.display='none';messageNode.textContent='Вход подтверждён финальной проверкой. Вернись в Telegram и посмотри статус: /status.';messageNode.className='success';stopPolling();}else if(actionError){messageNode.textContent=actionError;messageNode.className='warning';}else if(manualChecking){messageNode.textContent=currentState.message||'Ручной браузер закрывается только потому, что ты сам запросил эту проверку. Страницу проверки никто не автоматизирует.';messageNode.className='warning';}else if(stillRequired){messageNode.textContent=currentState.message||'1688 всё ещё требует проверку безопасности. Повторяем в том же профиле; обход CAPTCHA не выполняется.';messageNode.className='warning';}else if(workspacePending){messageNode.textContent=currentState.message||'Найдены признаки входа; браузер должен закрыться чисто, после чего финальная проверка должна пройти заново.';messageNode.className='warning';}else if(email){messageNode.textContent=otpActionError||emailVerificationMessage;messageNode.className='warning';}else if(phoneBinding){messageNode.textContent=otpActionError||currentState.message||phoneBindingRequiredMessage;messageNode.className='warning';}else if(currentState.status==='security_verification_required'){messageNode.textContent=otpActionError||securityVerificationMessage;if(!otpActionError&&currentState.message){messageNode.textContent=currentState.message;}messageNode.className='warning';}else if(currentState.status==='login_required'){messageNode.textContent=currentState.message||'Войди в 1688 прямо в этом окне. Если 1688 попросит проверку безопасности — пройди её руками, потом нажми «Я вошёл — проверить».';messageNode.className='warning';}else if(currentState.status==='waiting_for_phone_confirm'){messageNode.textContent=otpActionError||'QR отсканирован. Подтверди вход на телефоне.';if(!otpActionError&&currentState.message){messageNode.textContent=currentState.message;}messageNode.className='warning';}else if(currentState.status==='stale_runtime'){stopPolling(otpActionError||currentState.message||'Браузер входа недоступен. Нажми «Перезапустить браузер входа».');}else if(currentState.status==='failed'){stopPolling(otpActionError||currentState.message||'Ошибка браузера входа. Нажми «Перезапустить браузер входа».');}else if(currentState.message){messageNode.textContent=currentState.message;messageNode.className='warning';}}\n"
+        "      function errorDetail(data){const detail=data&&data.detail;if(detail&&typeof detail==='object'){return detail.message||detail.code;}return detail||data.message||data.error||'Запрос не удался';}\n"
         "      async function refreshAuth(){\n"
         "        try {\n"
         "          const response = await fetch(statusUrl, {cache:'no-store'});\n"
         "          const data = await response.json();\n"
         "          if(!response.ok){statusNode.textContent=statusDisplay('expired');stopPolling(errorDetail(data));return;}\n"
         "          render(data);\n"
-        "        } catch (_error) { messageNode.textContent=actionError||'Status request failed. Retry once.';messageNode.className='warning'; }\n"
+        "        } catch (_error) { messageNode.textContent=actionError||'Не удалось обновить статус. Попробуй ещё раз.';messageNode.className='warning'; }\n"
         "      }\n"
         "      async function postAction(url,button,actionHeader=''){\n"
         "        button.disabled=true;\n"
@@ -1098,12 +1098,12 @@ def _auth_browser_page(
         "          const response=await fetch(url,{method:'POST',cache:'no-store',credentials:'same-origin',headers});\n"
         "          const data=await response.json();\n"
         "          if(!response.ok){if(data.status){render(data);}actionError=errorDetail(data);messageNode.textContent=actionError;messageNode.className='warning';return;}\n"
-        "          actionError='';messageNode.textContent=data.restarted?'Auth browser restarted. Waiting for a new screenshot.':(data.fresh_qr_started?'Fresh QR login started.':(url===checkWorkspaceUrl?'Workspace checked.':(url===checkLoginUrl?'Login state checked.':'1688 QR refreshed.')));messageNode.className='success';render(data);if(timer===null&&data.status!=='connected'&&data.status!=='failed'){timer=setInterval(refreshAuth,4000);}\n"
-        "        } catch (_error) { actionError='Request failed. Retry once.';messageNode.textContent=actionError;messageNode.className='warning'; }\n"
+        "          actionError='';messageNode.textContent=data.restarted?'Браузер входа перезапущен. Жду новый скриншот.':(data.fresh_qr_started?'Новый вход по QR запущен.':(url===checkWorkspaceUrl?'Кабинет проверен.':(url===checkLoginUrl?'Вход проверен.':'QR-код обновлён.')));messageNode.className='success';render(data);if(timer===null&&data.status!=='connected'&&data.status!=='failed'){timer=setInterval(refreshAuth,4000);}\n"
+        "        } catch (_error) { actionError='Запрос не удался. Попробуй ещё раз.';messageNode.textContent=actionError;messageNode.className='warning'; }\n"
         "        finally { button.disabled=currentState.status==='verification_in_progress'; }\n"
         "      }\n"
-        "      async function requestEmailCode(){otpActionError='';setOtpBusy(true);try{const response=await fetch(requestEmailCodeUrl,{method:'POST',cache:'no-store',credentials:'same-origin',headers:{'X-1688-Auth-Action':'email-otp'}});const data=await response.json();if(data.retry_after_seconds){startCooldown(data.retry_after_seconds);}if(!response.ok){if(data.status){render(data);}otpActionError=errorDetail(data);messageNode.textContent=otpActionError;messageNode.className='warning';return;}render(data);messageNode.textContent=data.message||'Verification code requested. Check your email.';messageNode.className='success';}catch(_error){otpActionError='Request failed. Retry once.';messageNode.textContent=otpActionError;messageNode.className='warning';}finally{setOtpBusy(false);}}\n"
-        "      async function submitEmailCode(){let code=otpInput.value;if(!/^[0-9]{6}$/.test(code)){messageNode.textContent='Enter exactly six digits.';messageNode.className='warning';return;}otpActionError='';setOtpBusy(true);try{const response=await fetch(submitEmailCodeUrl,{method:'POST',cache:'no-store',credentials:'same-origin',headers:{'Content-Type':'application/json','X-1688-Auth-Action':'email-otp'},body:JSON.stringify({code})});const data=await response.json();if(!response.ok){if(data.status){render(data);}otpActionError=errorDetail(data);messageNode.textContent=otpActionError;messageNode.className='warning';return;}render(data);messageNode.textContent=data.message||'Verification submitted. Checking login status.';messageNode.className='success';if(timer===null&&data.status!=='connected'&&data.status!=='failed'){timer=setInterval(refreshAuth,4000);}await refreshAuth();}catch(_error){otpActionError='Submission failed. Retry once.';messageNode.textContent=otpActionError;messageNode.className='warning';}finally{code='';otpInput.value='';setOtpBusy(false);}}\n"
+        "      async function requestEmailCode(){otpActionError='';setOtpBusy(true);try{const response=await fetch(requestEmailCodeUrl,{method:'POST',cache:'no-store',credentials:'same-origin',headers:{'X-1688-Auth-Action':'email-otp'}});const data=await response.json();if(data.retry_after_seconds){startCooldown(data.retry_after_seconds);}if(!response.ok){if(data.status){render(data);}otpActionError=errorDetail(data);messageNode.textContent=otpActionError;messageNode.className='warning';return;}render(data);messageNode.textContent=data.message||'Код запрошен. Проверь почту.';messageNode.className='success';}catch(_error){otpActionError='Запрос не удался. Попробуй ещё раз.';messageNode.textContent=otpActionError;messageNode.className='warning';}finally{setOtpBusy(false);}}\n"
+        "      async function submitEmailCode(){let code=otpInput.value;if(!/^[0-9]{6}$/.test(code)){messageNode.textContent='Введи ровно шесть цифр.';messageNode.className='warning';return;}otpActionError='';setOtpBusy(true);try{const response=await fetch(submitEmailCodeUrl,{method:'POST',cache:'no-store',credentials:'same-origin',headers:{'Content-Type':'application/json','X-1688-Auth-Action':'email-otp'},body:JSON.stringify({code})});const data=await response.json();if(!response.ok){if(data.status){render(data);}otpActionError=errorDetail(data);messageNode.textContent=otpActionError;messageNode.className='warning';return;}render(data);messageNode.textContent=data.message||'Код отправлен. Проверяю вход.';messageNode.className='success';if(timer===null&&data.status!=='connected'&&data.status!=='failed'){timer=setInterval(refreshAuth,4000);}await refreshAuth();}catch(_error){otpActionError='Не удалось отправить код. Попробуй ещё раз.';messageNode.textContent=otpActionError;messageNode.className='warning';}finally{code='';otpInput.value='';setOtpBusy(false);}}\n"
         "      document.getElementById('refresh-status').addEventListener('click', refreshAuth);\n"
         "      refreshQrButton.addEventListener('click',()=>postAction(refreshQrUrl,refreshQrButton));\n"
         "      checkLoginButton.addEventListener('click',()=>postAction(checkLoginUrl,checkLoginButton));\n"
@@ -1214,20 +1214,20 @@ def _status_display_label(value: object) -> str:
 def _check_login_button_label(status: object) -> str:
     value = str(status or "")
     if value == "workspace_verification_pending":
-        return "Check workspace again"
+        return "Проверить кабинет ещё раз"
     if value == "waiting_for_phone_confirm":
-        return "I confirmed login on my phone / Check login now"
+        return "Я подтвердил вход на телефоне — проверить"
     if value == "phone_binding_required":
-        return "I completed phone binding / Check login now"
+        return "Я привязал телефон — проверить"
     if value == "security_verification_required":
-        return "Check verification status"
+        return "Проверить статус проверки"
     if value == "verification_in_progress":
-        return "Verification check in progress"
+        return "Проверка выполняется…"
     if value == "verification_still_required":
-        return "I completed manual verification / Check safely"
+        return "Я прошёл проверку — проверить снова"
     if value == "login_required":
         return "Я вошёл — проверить"
-    return "Check login now"
+    return "Я вошёл — проверить"
 
 
 def _public_status_message(
@@ -1238,13 +1238,13 @@ def _public_status_message(
     value = str(status or "")
     post_otp_messages = {
         "email_otp_post_submit_waiting": (
-            "Verification submitted. Authentication is still being checked."
+            "Код отправлен. Вход ещё проверяется."
         ),
         "email_otp_post_submit_warm_authenticated": (
-            "Authentication evidence was found. Completing secure verification."
+            "Найдены признаки входа. Завершаю безопасную проверку."
         ),
         "email_otp_post_submit_phone_confirmation": (
-            "Additional Taobao phone confirmation is required. Complete it in the same browser session."
+            "Нужно дополнительное подтверждение входа на телефоне Taobao — в том же окне браузера."
         ),
         "email_otp_post_submit_phone_binding_required": (
             _PHONE_BINDING_REQUIRED_MESSAGE
@@ -1253,40 +1253,40 @@ def _public_status_message(
             _PHONE_BINDING_AMBIGUOUS_MESSAGE
         ),
         "email_otp_post_submit_captcha": (
-            "Additional Taobao CAPTCHA verification is required in the same browser session."
+            "Нужна дополнительная проверка CAPTCHA в том же окне браузера."
         ),
         "email_otp_post_submit_slider": (
-            "Additional Taobao slider verification is required in the same browser session."
+            "Нужна дополнительная проверка-слайдер в том же окне браузера."
         ),
         "email_otp_post_submit_unusual_login": (
-            "Taobao requires unusual-login verification in the same browser session."
+            "Taobao требует проверку необычного входа в том же окне браузера."
         ),
         "email_otp_post_submit_account_selection": (
-            "Taobao requires account selection in the same browser session."
+            "Taobao требует выбрать аккаунт в том же окне браузера."
         ),
         "email_otp_post_submit_consent": (
-            "Taobao requires consent in the same browser session."
+            "Taobao требует подтвердить согласие в том же окне браузера."
         ),
         "email_otp_post_submit_login_page": (
-            "The login page returned after code submission. Authentication was not confirmed."
+            "После отправки кода вернулась страница входа. Вход не подтверждён."
         ),
         "email_otp_post_submit_qr_returned": (
-            "The QR login page returned after code submission. Authentication was not confirmed."
+            "После отправки кода вернулась страница входа по QR. Вход не подтверждён."
         ),
         "email_otp_post_submit_unknown_state": (
-            "Taobao requires additional verification that must be completed manually in the same browser session."
+            "Taobao требует дополнительную проверку, которую нужно пройти вручную в том же окне браузера."
         ),
         "email_otp_post_submit_timeout": (
-            "Verification was submitted, but authentication was not confirmed. The browser remains open for diagnosis."
+            "Код отправлен, но вход не подтверждён. Браузер остаётся открытым для диагностики."
         ),
         "email_otp_post_submit_warm_evidence_not_confirmed": (
-            "Authentication hints appeared, but strong evidence was not confirmed. The browser remains open."
+            "Появились признаки входа, но надёжного подтверждения нет. Браузер остаётся открытым."
         ),
         "email_otp_post_submit_runtime_mismatch": (
-            "The login runtime changed while authentication was checked. Authentication was not confirmed."
+            "Браузер входа изменился во время проверки. Вход не подтверждён."
         ),
         "email_otp_post_submit_session_not_current": (
-            "This login session is no longer current. Authentication was not confirmed."
+            "Эта сессия входа больше не актуальна. Вход не подтверждён."
         ),
     }
     post_otp_message = post_otp_messages.get(str(post_otp_reason_code or ""))
@@ -1300,13 +1300,13 @@ def _public_status_message(
         return _SECURITY_VERIFICATION_MESSAGE
     if value == "verification_in_progress":
         return (
-            "The explicit post-login check is in progress. The manual Chrome was "
-            "not controlled or replaced before this request."
+            "Проверка входа выполняется. Ручной браузер до этого запроса "
+            "не управлялся и не подменялся."
         )
     if value == "verification_still_required":
         return (
-            "1688 still requires manual security verification. Retry with the same "
-            "persistent profile; no CAPTCHA bypass will be attempted."
+            "1688 всё ещё требует ручную проверку безопасности. Повторяем в том же "
+            "профиле; обход CAPTCHA не выполняется."
         )
     if value == "login_required":
         return (
@@ -1315,66 +1315,65 @@ def _public_status_message(
         )
     if value == "workspace_verification_pending":
         return (
-            "1688 opened the Buyer Workspace, but login could not yet be confirmed "
-            "because the page did not finish loading or the authenticated controls "
-            "were unavailable."
+            "1688 открыл кабинет покупателя, но вход пока не подтверждён: "
+            "страница не догрузилась или нужные элементы были недоступны."
         )
     if value == "failed":
         if str(failure_reason or "") == "auth_browser_display_unavailable":
             return (
-                "The authentication browser display is unavailable. "
-                "Please retry after the service is restored."
+                "Экран браузера входа недоступен. "
+                "Попробуй после восстановления сервиса."
             )
-        return "The auth browser failed. Use Restart auth browser or create a new login link."
+        return "Ошибка браузера входа. Нажми «Перезапустить браузер входа» или создай новую ссылку."
     if value == "stale_runtime":
-        return "The login browser is unavailable. Use Restart auth browser."
+        return "Браузер входа недоступен. Нажми «Перезапустить браузер входа»."
     return None
 
 
 def _operation_error_message(code: str) -> str:
     messages = {
         "auth_browser_display_unavailable": (
-            "The authentication browser display is unavailable. "
-            "Please retry after the service is restored."
+            "Экран браузера входа недоступен. "
+            "Попробуй после восстановления сервиса."
         ),
-        "auth_browser_failed": "The auth browser failed. Restart it or create a new login link.",
-        "auth_session_connected": "This auth session is already connected.",
+        "auth_browser_failed": "Ошибка браузера входа. Перезапусти его или создай новую ссылку.",
+        "auth_session_connected": "Этот вход уже выполнен.",
         "auth_session_not_restartable": _EXPIRED_LINK_MESSAGE,
-        "browser_profile_cleanup_failed": "The exact browser profile is still busy. Retry the restart.",
+        "browser_profile_cleanup_failed": "Профиль браузера всё ещё занят. Повтори перезапуск.",
         "auth_runtime_missing_profile_busy": (
-            "The auth runtime is unavailable while the exact-profile browser is still running. "
-            "Use Restart auth browser to recover it."
+            "Рантайм входа недоступен, пока работает браузер этого профиля. "
+            "Нажми «Перезапустить браузер входа», чтобы вернуть его."
         ),
-        "qr_refresh_control_not_found": "The 1688 QR refresh control was not found. Refresh status or restart the auth browser.",
-        "qr_refresh_failed": "The 1688 QR refresh failed. Restart the auth browser and retry.",
+        "qr_refresh_control_not_found": "Кнопка обновления QR не найдена. Обнови статус или перезапусти браузер входа.",
+        "qr_refresh_failed": "Обновление QR не удалось. Перезапусти браузер входа и повтори.",
         "fresh_qr_runtime_not_active": (
-            "The current login browser is no longer active. Start a new login session."
+            "Текущий браузер входа больше не активен. Начни новую сессию входа."
         ),
         "fresh_qr_login_entry_not_approved": (
-            "The configured QR login entry is not approved for safe navigation."
+            "Заданная точка входа для QR не одобрена для безопасной навигации."
         ),
         "auth_session_not_current": _EXPIRED_LINK_MESSAGE,
         "auth_session_profile_mismatch": (
-            "The current login session does not own the expected browser profile."
+            "Текущая сессия входа не владеет ожидаемым профилем браузера."
         ),
         "fresh_qr_navigation_in_progress": (
-            "A fresh QR request is already running. Wait for it to finish."
+            "Запрос нового QR уже выполняется. Подожди его завершения."
         ),
         "fresh_qr_rate_limited": (
-            "A fresh QR request was just made. Wait briefly before retrying."
+            "Запрос нового QR только что был. Подожди немного перед повтором."
         ),
         "fresh_qr_navigation_failed": (
-            "The existing login page could not open the approved QR entry. Retry once."
+            "Не удалось открыть одобренную точку входа QR со страницы входа. Повтори один раз."
         ),
         "fresh_qr_runtime_changed": (
-            "The login runtime changed during navigation. Start a new login session."
+            "Браузер входа изменился во время перехода. Начни новую сессию входа."
         ),
         "security_verification_in_progress": _SECURITY_VERIFICATION_MESSAGE,
         "manual_interaction_required": (
-            "Use the existing protected noVNC browser session for this manual action."
+            "Для этого ручного действия используй уже открытое защищённое окно браузера."
         ),
     }
-    return messages.get(str(code), "The auth browser request could not be completed.")
+    return messages.get(str(code), "Запрос к браузеру входа не удалось выполнить.")
 
 
 def _masked_profile_id(telegram_user_id: int) -> str:
