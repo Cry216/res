@@ -1000,16 +1000,16 @@ def test_auth_1688_endpoint_consumes_valid_token_once(
             user_session = await get_user_1688_session(1682256862, session=session)
 
         for text in (
-            "Connect 1688",
-            "Scan the QR code with 1688/Taobao app.",
-            "Do not share this link.",
-            "Refresh status",
+            "Подключение 1688",
+            "Отсканируй QR-код приложением 1688 или Taobao на телефоне.",
+            "Никому не передавай эту ссылку.",
+            "Обновить",
             "Refresh 1688 QR",
-            "Open full screenshot",
+            "Открыть на весь экран",
             "browser_starting",
         ):
             assert text in success_html
-        assert "Connect 1688" in used_html
+        assert "Подключение 1688" in used_html
         assert len(fake_auth_browser_broker.start_calls) == 2
         assert stored.status == User1688AuthSessionStatus.WAITING_FOR_LOGIN.value
         assert stored.used_at is not None
@@ -1111,8 +1111,8 @@ def test_auth_1688_endpoint_keeps_distinct_personal_sessions(
             first_session = await get_user_1688_session(42, session=session)
             second_session = await get_user_1688_session(77, session=session)
 
-        assert "Connect 1688" in first_html
-        assert "Connect 1688" in second_html
+        assert "Подключение 1688" in first_html
+        assert "Подключение 1688" in second_html
         assert [record.telegram_user_id for record in records] == [42, 77]
         expected_profiles = [resolve_user_1688_profile_dir(42), resolve_user_1688_profile_dir(77)]
         assert [record.profile_dir for record in records] == expected_profiles
@@ -1169,7 +1169,7 @@ def test_auth_1688_endpoint_does_not_import_browser_automation(
             result = await session.execute(select(User1688AuthSession))
             stored = result.scalar_one()
 
-        assert "Connect 1688" in html
+        assert "Подключение 1688" in html
         _assert_auth_1688_page_hides_secrets(html, raw_token=created.raw_token, auth_session=stored)
         assert blocked_imports == []
         await engine.dispose()

@@ -920,7 +920,9 @@ def _auth_browser_page(
     del raw_token  # The capability stays in the request URL, never in returned HTML.
     initial_status_json = json.dumps(str(initial_status))
     initial_display = escape(
-        "authenticated" if str(initial_status) == "connected" else str(initial_status)
+        _status_display_label(
+            "authenticated" if str(initial_status) == "connected" else str(initial_status)
+        )
     )
     initial_qr_expired_json = json.dumps(bool(qr_expired))
     initial_screenshot_json = json.dumps(bool(screenshot_available))
@@ -980,12 +982,8 @@ def _auth_browser_page(
     interactive_style = "" if interactive_connect else "display:none"
     interactive_paragraph = (
         f'      <p class="warning" id="interactive-browser" style="{interactive_style}">'
-        f'The real Google Chrome browser uses protected server display '
-        f'{escape(str(interactive_display or ":99"))}. The session-bound interactive '
-        'surface below is enabled only while this Connect session owns that browser. '
-        'This human-verification browser is not attached to Playwright, Selenium, UC, '
-        'or a DevTools controller. '
-        'No public VNC link or credential is embedded here.</p>\n'
+        'Ниже — живой экран настоящего браузера на нашем сервере. Это не картинка: '
+        'можно нажимать и вводить. Бот не видит и не хранит твой пароль.</p>\n'
         if interactive_connect
         else ""
     )
@@ -995,7 +993,7 @@ def _auth_browser_page(
         "  <head>\n"
         '    <meta charset="utf-8">\n'
         '    <meta name="viewport" content="width=device-width, initial-scale=1">\n'
-        "    <title>Connect 1688</title>\n"
+        "    <title>Подключение 1688</title>\n"
         "    <style>body{font-family:system-ui,sans-serif;max-width:920px;margin:24px auto;padding:0 16px;color:#172033}"
         ".card{border:1px solid #d8dee9;border-radius:12px;padding:20px;box-shadow:0 4px 20px #17203312}"
         "img{display:block;width:100%;height:auto;border:1px solid #d8dee9;border-radius:8px;margin-top:16px}"
@@ -1011,14 +1009,14 @@ def _auth_browser_page(
         "  </head>\n"
         "  <body>\n"
         '    <main class="card">\n'
-        "      <h1>Connect 1688</h1>\n"
-        f"      <p class=\"muted\">Profile: {escape(masked_profile)}</p>\n"
+        "      <h1>Подключение 1688</h1>\n"
+        f"      <p class=\"muted\">Профиль клиента {escape(str(masked_profile).replace('client_', '').replace('****', '••••'))}</p>\n"
         f"{interactive_paragraph}"
         '      <iframe class="remote-desktop" id="remote-desktop" title="Protected interactive 1688 browser" referrerpolicy="no-referrer" sandbox="allow-scripts allow-same-origin allow-forms allow-pointer-lock"></iframe>\n'
-        f"      <p>Status: <strong id=\"auth-status\">{initial_display}</strong></p>\n"
+        f"      <p>Статус: <strong id=\"auth-status\">{initial_display}</strong></p>\n"
         '      <p id="result-message"></p>\n'
-        "      <p>Scan the QR code with 1688/Taobao app.</p>\n"
-        "      <p class=\"warning\">Do not share this link.</p>\n"
+        "      <p>Отсканируй QR-код приложением 1688 или Taobao на телефоне.</p>\n"
+        "      <p class=\"warning\">Никому не передавай эту ссылку.</p>\n"
         f'      <section class="otp-panel" id="email-verification" style="{email_style}">\n'
         f"        <p><strong>{escape(_EMAIL_VERIFICATION_MESSAGE)}</strong></p>\n"
         '        <p class="muted" id="masked-email"></p>\n'
@@ -1031,12 +1029,12 @@ def _auth_browser_page(
         '        <div class="actions"><button id="submit-email-code" type="button">Confirm code</button></div>\n'
         "      </section>\n"
         '      <div class="actions">\n'
-        '        <button class="secondary" id="refresh-status" type="button">Refresh status</button>\n'
+        '        <button class="secondary" id="refresh-status" type="button">Обновить</button>\n'
         f'        <button id="refresh-qr" type="button" style="{refresh_qr_style}">Refresh 1688 QR</button>\n'
         f'        <button class="secondary" id="check-login" type="button">{check_login_label}</button>\n'
         f'        <button id="start-fresh-qr" type="button" style="{fresh_qr_style}">Start fresh QR login</button>\n'
         f'        <button class="secondary" id="restart-browser" type="button" style="{restart_style}">Retry with the same profile (Restart auth browser)</button>\n'
-        f'        <a class="full-link" id="full-screenshot" href="" target="_blank" rel="noopener" style="{screenshot_link_style}">Open full screenshot</a>\n'
+        f'        <a class="full-link" id="full-screenshot" href="" target="_blank" rel="noopener" style="{screenshot_link_style}">Открыть на весь экран</a>\n'
         "      </div>\n"
         f'      <img id="auth-shot" alt="VPS Chrome 1688 login QR screenshot" src="{escape(image_src)}" style="{image_style}">\n'
         "    </main>\n"
@@ -1078,17 +1076,18 @@ def _auth_browser_page(
         f"      const emailVerificationMessage = {json.dumps(_EMAIL_VERIFICATION_MESSAGE)};\n"
         f"      const phoneBindingRequiredMessage = {json.dumps(_PHONE_BINDING_REQUIRED_MESSAGE)};\n"
         "      function publicState(status){if(status==='connected'){return 'authenticated';}return status||initialStatus;}\n"
-        "      function checkLoginLabel(status){if(status==='workspace_verification_pending'){return 'Check workspace again';}if(status==='waiting_for_phone_confirm'){return 'I confirmed login on my phone / Check login now';}if(status==='phone_binding_required'){return 'I completed phone binding / Check login now';}if(status==='security_verification_required'){return 'Check verification status';}if(status==='verification_still_required'){return 'I completed manual verification / Check safely';}if(status==='verification_in_progress'){return 'Verification check in progress';}if(status==='login_required'){return 'I completed login / Check safely';}return 'Check login now';}\n"
+        "      function statusDisplay(value){const labels={authenticated:'вход выполнен',connected:'вход выполнен',browser_starting:'запускаю браузер',waiting_for_login:'ждём входа в 1688',waiting_for_scan:'ждём сканирования QR',login_required:'нужно войти в 1688',email_verification_required:'нужно подтвердить почту',phone_binding_required:'нужно привязать телефон',waiting_for_phone_confirm:'подтверди вход на телефоне',security_verification_required:'нужна проверка безопасности',verification_in_progress:'проверяю безопасность',verification_still_required:'проверка ещё не пройдена',workspace_verification_pending:'проверяю вход в кабинет',stale_runtime:'браузер входа недоступен',failed:'ошибка входа',expired:'сессия истекла',revoked:'сессия отозвана'};return labels[value]||value;}\n"
+        "      function checkLoginLabel(status){if(status==='workspace_verification_pending'){return 'Check workspace again';}if(status==='waiting_for_phone_confirm'){return 'I confirmed login on my phone / Check login now';}if(status==='phone_binding_required'){return 'I completed phone binding / Check login now';}if(status==='security_verification_required'){return 'Check verification status';}if(status==='verification_still_required'){return 'I completed manual verification / Check safely';}if(status==='verification_in_progress'){return 'Verification check in progress';}if(status==='login_required'){return 'Я вошёл — проверить';}return 'Check login now';}\n"
         "      function updateCooldown(){const remaining=Math.max(0,Math.ceil((cooldownUntil-Date.now())/1000));cooldownNode.textContent=remaining>0?'Request another code in '+remaining+'s':'';requestEmailButton.disabled=otpBusy||remaining>0;if(remaining<=0&&cooldownTimer!==null){clearInterval(cooldownTimer);cooldownTimer=null;}}\n"
         "      function startCooldown(seconds){const value=Math.max(0,Number(seconds)||0);if(value<=0){updateCooldown();return;}cooldownUntil=Math.max(cooldownUntil,Date.now()+value*1000);if(cooldownTimer===null){cooldownTimer=setInterval(updateCooldown,250);}updateCooldown();}\n"
         "      function setOtpBusy(value){otpBusy=Boolean(value);submitEmailButton.disabled=otpBusy;otpInput.disabled=otpBusy;updateCooldown();}\n"
-        "      function render(data){const previousStatus=currentState.status;currentState={...currentState,...data};if(actionError&&data.status&&data.status!==previousStatus){actionError='';}const uc=currentState.connect_engine==='raw_chrome';const interactive=uc&&currentState.interactive_access_authorized===true;const email=currentState.status==='email_verification_required'&&!uc;const phoneBinding=currentState.status==='phone_binding_required';const workspacePending=currentState.status==='workspace_verification_pending';const manualChecking=currentState.status==='verification_in_progress';const stillRequired=currentState.status==='verification_still_required';const challenge=email||phoneBinding||currentState.status==='security_verification_required'||manualChecking||stillRequired;statusNode.textContent=publicState(currentState.status);checkLoginButton.textContent=checkLoginLabel(currentState.status);checkLoginButton.disabled=manualChecking;emailPanel.style.display=email?'block':'none';maskedEmailNode.textContent=currentState.masked_email?'Email: '+currentState.masked_email:'';restartButton.style.display=(currentState.status==='failed'||currentState.status==='stale_runtime'||stillRequired)?'inline-block':'none';refreshQrButton.style.display=(uc||challenge||workspacePending)?'none':'inline-block';freshQrButton.style.display=(!uc&&workspacePending)?'inline-block':'none';fullScreenshotLink.style.display=challenge?'none':'inline';if(interactive){remoteDesktop.style.display='block';if(!remoteDesktop.getAttribute('src')){remoteDesktop.src=desktopUrl;}}else{remoteDesktop.style.display='none';remoteDesktop.removeAttribute('src');}if(currentState.email_code_request_cooldown_seconds&&!uc){startCooldown(currentState.email_code_request_cooldown_seconds);}if(currentState.screenshot_available&&!challenge){shot.style.display='block';shot.src=screenshotUrl+'?v='+Date.now();}else{shot.style.display='none';shot.removeAttribute('src');}if(currentState.status==='connected'){otpActionError='';actionError='';emailPanel.style.display='none';messageNode.textContent='Authenticated after an explicit post-login production verification. Return to Telegram and run /browser_status_1688.';messageNode.className='success';stopPolling();}else if(actionError){messageNode.textContent=actionError;messageNode.className='warning';}else if(manualChecking){messageNode.textContent=currentState.message||'The human-controlled Chrome is closing only because you explicitly requested this check. No automation is operating the verification page.';messageNode.className='warning';}else if(stillRequired){messageNode.textContent=currentState.message||'1688 still requires security verification. Retry in the same persistent profile; no CAPTCHA bypass will be attempted.';messageNode.className='warning';}else if(workspacePending){messageNode.textContent=currentState.message||'Manual authentication evidence was found; the browser must close cleanly and a fresh production verification must still succeed.';messageNode.className='warning';}else if(email){messageNode.textContent=otpActionError||emailVerificationMessage;messageNode.className='warning';}else if(phoneBinding){messageNode.textContent=otpActionError||currentState.message||phoneBindingRequiredMessage;messageNode.className='warning';}else if(currentState.status==='security_verification_required'){messageNode.textContent=otpActionError||securityVerificationMessage;if(!otpActionError&&currentState.message){messageNode.textContent=currentState.message;}messageNode.className='warning';}else if(currentState.status==='login_required'){messageNode.textContent=currentState.message||'Complete login manually in the protected Chrome session. If 1688 shows a security check, complete it only by hand, then use the explicit check button.';messageNode.className='warning';}else if(currentState.status==='waiting_for_phone_confirm'){messageNode.textContent=otpActionError||'QR scanned. Confirm login on your phone.';if(!otpActionError&&currentState.message){messageNode.textContent=currentState.message;}messageNode.className='warning';}else if(currentState.status==='stale_runtime'){stopPolling(otpActionError||currentState.message||'The login browser is unavailable. Use Retry with the same profile.');}else if(currentState.status==='failed'){stopPolling(otpActionError||currentState.message||'The auth browser failed. Use Retry with the same profile.');}else if(currentState.message){messageNode.textContent=currentState.message;messageNode.className='warning';}}\n"
+        "      function render(data){const previousStatus=currentState.status;currentState={...currentState,...data};if(actionError&&data.status&&data.status!==previousStatus){actionError='';}const uc=currentState.connect_engine==='raw_chrome';const interactive=uc&&currentState.interactive_access_authorized===true;const email=currentState.status==='email_verification_required'&&!uc;const phoneBinding=currentState.status==='phone_binding_required';const workspacePending=currentState.status==='workspace_verification_pending';const manualChecking=currentState.status==='verification_in_progress';const stillRequired=currentState.status==='verification_still_required';const challenge=email||phoneBinding||currentState.status==='security_verification_required'||manualChecking||stillRequired;statusNode.textContent=statusDisplay(publicState(currentState.status));checkLoginButton.textContent=checkLoginLabel(currentState.status);checkLoginButton.disabled=manualChecking;emailPanel.style.display=email?'block':'none';maskedEmailNode.textContent=currentState.masked_email?'Email: '+currentState.masked_email:'';restartButton.style.display=(currentState.status==='failed'||currentState.status==='stale_runtime'||stillRequired)?'inline-block':'none';refreshQrButton.style.display=(uc||challenge||workspacePending)?'none':'inline-block';freshQrButton.style.display=(!uc&&workspacePending)?'inline-block':'none';fullScreenshotLink.style.display=challenge?'none':'inline';if(interactive){remoteDesktop.style.display='block';if(!remoteDesktop.getAttribute('src')){remoteDesktop.src=desktopUrl;}}else{remoteDesktop.style.display='none';remoteDesktop.removeAttribute('src');}if(currentState.email_code_request_cooldown_seconds&&!uc){startCooldown(currentState.email_code_request_cooldown_seconds);}if(currentState.screenshot_available&&!challenge){shot.style.display='block';shot.src=screenshotUrl+'?v='+Date.now();}else{shot.style.display='none';shot.removeAttribute('src');}if(currentState.status==='connected'){otpActionError='';actionError='';emailPanel.style.display='none';messageNode.textContent='Authenticated after an explicit post-login production verification. Return to Telegram and run /browser_status_1688.';messageNode.className='success';stopPolling();}else if(actionError){messageNode.textContent=actionError;messageNode.className='warning';}else if(manualChecking){messageNode.textContent=currentState.message||'The human-controlled Chrome is closing only because you explicitly requested this check. No automation is operating the verification page.';messageNode.className='warning';}else if(stillRequired){messageNode.textContent=currentState.message||'1688 still requires security verification. Retry in the same persistent profile; no CAPTCHA bypass will be attempted.';messageNode.className='warning';}else if(workspacePending){messageNode.textContent=currentState.message||'Manual authentication evidence was found; the browser must close cleanly and a fresh production verification must still succeed.';messageNode.className='warning';}else if(email){messageNode.textContent=otpActionError||emailVerificationMessage;messageNode.className='warning';}else if(phoneBinding){messageNode.textContent=otpActionError||currentState.message||phoneBindingRequiredMessage;messageNode.className='warning';}else if(currentState.status==='security_verification_required'){messageNode.textContent=otpActionError||securityVerificationMessage;if(!otpActionError&&currentState.message){messageNode.textContent=currentState.message;}messageNode.className='warning';}else if(currentState.status==='login_required'){messageNode.textContent=currentState.message||'Войди в 1688 прямо в этом окне. Если 1688 попросит проверку безопасности — пройди её руками, потом нажми «Я вошёл — проверить».';messageNode.className='warning';}else if(currentState.status==='waiting_for_phone_confirm'){messageNode.textContent=otpActionError||'QR scanned. Confirm login on your phone.';if(!otpActionError&&currentState.message){messageNode.textContent=currentState.message;}messageNode.className='warning';}else if(currentState.status==='stale_runtime'){stopPolling(otpActionError||currentState.message||'The login browser is unavailable. Use Retry with the same profile.');}else if(currentState.status==='failed'){stopPolling(otpActionError||currentState.message||'The auth browser failed. Use Retry with the same profile.');}else if(currentState.message){messageNode.textContent=currentState.message;messageNode.className='warning';}}\n"
         "      function errorDetail(data){const detail=data&&data.detail;if(detail&&typeof detail==='object'){return detail.message||detail.code;}return detail||data.message||data.error||'Request failed';}\n"
         "      async function refreshAuth(){\n"
         "        try {\n"
         "          const response = await fetch(statusUrl, {cache:'no-store'});\n"
         "          const data = await response.json();\n"
-        "          if(!response.ok){statusNode.textContent='expired';stopPolling(errorDetail(data));return;}\n"
+        "          if(!response.ok){statusNode.textContent=statusDisplay('expired');stopPolling(errorDetail(data));return;}\n"
         "          render(data);\n"
         "        } catch (_error) { messageNode.textContent=actionError||'Status request failed. Retry once.';messageNode.className='warning'; }\n"
         "      }\n"
@@ -1186,6 +1185,32 @@ def _public_masked_email(value: object) -> str | None:
     return text
 
 
+_AUTH_STATUS_LABELS_RU = {
+    "authenticated": "вход выполнен",
+    "connected": "вход выполнен",
+    "browser_starting": "запускаю браузер",
+    "waiting_for_login": "ждём входа в 1688",
+    "waiting_for_scan": "ждём сканирования QR",
+    "login_required": "нужно войти в 1688",
+    "email_verification_required": "нужно подтвердить почту",
+    "phone_binding_required": "нужно привязать телефон",
+    "waiting_for_phone_confirm": "подтверди вход на телефоне",
+    "security_verification_required": "нужна проверка безопасности",
+    "verification_in_progress": "проверяю безопасность",
+    "verification_still_required": "проверка ещё не пройдена",
+    "workspace_verification_pending": "проверяю вход в кабинет",
+    "stale_runtime": "браузер входа недоступен",
+    "failed": "ошибка входа",
+    "expired": "сессия истекла",
+    "revoked": "сессия отозвана",
+}
+
+
+def _status_display_label(value: object) -> str:
+    text = str(value or "")
+    return _AUTH_STATUS_LABELS_RU.get(text, text)
+
+
 def _check_login_button_label(status: object) -> str:
     value = str(status or "")
     if value == "workspace_verification_pending":
@@ -1201,7 +1226,7 @@ def _check_login_button_label(status: object) -> str:
     if value == "verification_still_required":
         return "I completed manual verification / Check safely"
     if value == "login_required":
-        return "I completed login / Check safely"
+        return "Я вошёл — проверить"
     return "Check login now"
 
 
@@ -1285,8 +1310,8 @@ def _public_status_message(
         )
     if value == "login_required":
         return (
-            "Complete login manually in the protected Chrome session. If 1688 shows "
-            "a security check, complete it only by hand, then request a safe check."
+            "Войди в 1688 прямо в этом окне. Если 1688 попросит "
+            "проверку безопасности — пройди её руками, потом нажми «Я вошёл — проверить»."
         )
     if value == "workspace_verification_pending":
         return (

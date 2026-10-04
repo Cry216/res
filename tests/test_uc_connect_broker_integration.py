@@ -388,8 +388,8 @@ def test_raw_chrome_connect_page_uses_session_derived_protected_novnc_path() -> 
     assert payload["interactive_browser"] is True
     assert payload["interactive_access_authorized"] is True
     assert payload["remote_desktop_mode"] == "external_protected_novnc"
-    assert "protected server display :99" in html
-    assert "session-bound interactive" in html
+    assert "живой экран настоящего браузера" in html
+    assert "Бот не видит и не хранит твой пароль" in html
     assert "desktop/vnc.html" in html
     assert "novnc-websocket" in html
     assert "do-not-embed-this-token" not in html

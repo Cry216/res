@@ -10582,9 +10582,9 @@ def test_auth_browser_html_has_separate_qr_refresh_and_full_screenshot_link() ->
         qr_expired=True,
     )
 
-    assert "Refresh status" in html
+    assert "Обновить" in html
     assert "Refresh 1688 QR" in html
-    assert "Open full screenshot" in html
+    assert "Открыть на весь экран" in html
     assert "safe-token" not in html
     assert "const authBasePath=window.location.pathname" in html
     assert "const screenshotUrl=authBasePath+'/screenshot'" in html
