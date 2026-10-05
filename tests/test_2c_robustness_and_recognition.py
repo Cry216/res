@@ -416,6 +416,15 @@ def _throttle_service(store: _FakeWatchStore, outcomes: list[Check1688ReplyOutco
     async def disable_missing(**kwargs: Any) -> bool:
         return False
 
+    async def queue_pending_missing(**kwargs: Any) -> bool:
+        return False
+
+    async def list_pending_missing(**kwargs: Any) -> list[Any]:
+        return []
+
+    async def delete_pending_missing(**kwargs: Any) -> int:
+        return 0
+
     service = Watch1688ReplyService(
         check_service=_Checker(outcomes),
         interval_seconds=30,
@@ -434,6 +443,9 @@ def _throttle_service(store: _FakeWatchStore, outcomes: list[Check1688ReplyOutco
         pause_auto_func=None,
         close_browser_after_check=False,
         auto_send_ambiguous_followup=None,
+        queue_pending_notification_func=queue_pending_missing,
+        list_pending_notifications_func=list_pending_missing,
+        delete_pending_notifications_func=delete_pending_missing,
     )
     return service
 

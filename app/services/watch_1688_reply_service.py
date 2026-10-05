@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import re
 import unicodedata
@@ -21,13 +22,16 @@ from app.db.repositories import (
     Watch1688LimitReachedError,
     can_enable_1688_watch,
     clear_1688_reply_watch_error,
+    delete_1688_pending_notifications,
     disable_1688_reply_watch,
     enable_1688_reply_watch,
+    list_1688_pending_notifications,
     list_active_1688_reply_watches,
     mark_1688_reply_watch_checked,
     mark_1688_reply_watch_empty_check,
     mark_1688_reply_watch_error,
     mark_1688_reply_watch_notified,
+    queue_1688_pending_notification,
     reset_1688_reply_watch_empty_count,
     set_1688_auto_pause,
 )
@@ -151,6 +155,7 @@ class Watch1688RunResult:
     transient_busy_count: int = 0
     auto_sent_count: int = 0
     needs_approval_count: int = 0
+    queued_notification_count: int = 0
 
 
 class Watch1688ReplyService:
@@ -176,6 +181,9 @@ class Watch1688ReplyService:
         visible_browser: bool | None = None,
         close_browser_after_check: bool | None = None,
         auto_send_ambiguous_followup: bool | None = None,
+        queue_pending_notification_func=None,
+        list_pending_notifications_func=None,
+        delete_pending_notifications_func=None,
     ) -> None:
         self._check_service = check_service or check_1688_reply_service
         self._auto_safety_service = auto_safety_service or auto_1688_safety_service
@@ -200,6 +208,13 @@ class Watch1688ReplyService:
         self._reset_empty = reset_empty_func
         self._mark_error = mark_error_func
         self._clear_error = clear_error_func
+        self._queue_pending_notification = queue_pending_notification_func or queue_1688_pending_notification
+        self._list_pending_notifications = (
+            list_pending_notifications_func or list_1688_pending_notifications
+        )
+        self._delete_pending_notifications = (
+            delete_pending_notifications_func or delete_1688_pending_notifications
+        )
 
     async def enable_watch(
         self,
@@ -257,6 +272,17 @@ class Watch1688ReplyService:
         transient_busy_count = 0
         auto_sent_count = 0
         needs_approval_count = 0
+        queued_notification_count = 0
+
+        # burnin-hf4: the quiet-hours queue is persisted now.  The first tick
+        # after the window delivers every queued night event as ONE digest
+        # message per user (rows are deleted only after a successful send),
+        # so the morning check's saved_check_context can no longer swallow
+        # night replies.
+        notification_count += await self._deliver_pending_notification_digests(
+            bot=bot,
+            watches=watches,
+        )
 
         for watch in watches:
             watch_id = int(getattr(watch, "id", 0) or 0)
@@ -354,6 +380,34 @@ class Watch1688ReplyService:
                         watch=watch,
                         telegram_user_id=telegram_user_id,
                     )
+                    if _in_watch_quiet_hours():
+                        # burnin-hf4: persist the event instead of relying on
+                        # the untouched notification hash.  The same-tick check
+                        # has already saved this reply into the task context,
+                        # so the first morning tick would otherwise classify
+                        # the chat as no_new_reply and the digest never fires.
+                        await self._queue_pending_notification(
+                            telegram_user_id=telegram_user_id,
+                            task_id=task_id,
+                            notification_hash=notification_hash,
+                            notification_text=notification_text,
+                            notification_metadata_json=json.dumps(
+                                {
+                                    "notification_status": notification_status,
+                                    "has_draft_buttons": outcome.suggested_reply_saved is True,
+                                },
+                                ensure_ascii=False,
+                            ),
+                        )
+                        logger.info(
+                            "watch_1688_reply_notification_queued_quiet_hours task_id=%s telegram_user_id=%s notification_hash=%s",
+                            task_id,
+                            telegram_user_id,
+                            notification_hash,
+                        )
+                        queued_notification_count += 1
+                        await self._reset_empty(watch_id=watch_id)
+                        continue
                     sent = await self._send_message(
                         bot=bot,
                         chat_id=telegram_user_id,
@@ -492,6 +546,7 @@ class Watch1688ReplyService:
             transient_busy_count=transient_busy_count,
             auto_sent_count=auto_sent_count,
             needs_approval_count=needs_approval_count,
+            queued_notification_count=queued_notification_count,
         )
 
     async def run_forever(self, *, bot: WatchBot) -> None:
@@ -538,6 +593,82 @@ class Watch1688ReplyService:
         except Exception as exc:
             logger.warning("watch_1688_reply_telegram_send_failed chat_id=%s error=%s", chat_id, sanitize_error(exc))
             return False
+
+    async def _deliver_pending_notification_digests(
+        self,
+        *,
+        bot: WatchBot,
+        watches: list[Any],
+    ) -> int:
+        # burnin-hf4: deliver every persisted quiet-hours event as ONE digest
+        # message per user, then clear the delivered rows.  Exactly-once: a
+        # failed send keeps the rows for the next tick; rows are deleted only
+        # after send_message returned success.  Restarts can neither lose nor
+        # silently duplicate queued events: the queue lives in the database.
+        if _in_watch_quiet_hours():
+            return 0
+        pending = await self._list_pending_notifications()
+        if not pending:
+            return 0
+
+        grouped: dict[int, list[Any]] = {}
+        for event in pending:
+            grouped.setdefault(int(getattr(event, "telegram_user_id", 0) or 0), []).append(event)
+
+        watch_index = {
+            (int(getattr(watch, "telegram_user_id", 0) or 0), int(getattr(watch, "task_id", 0) or 0)): int(
+                getattr(watch, "id", 0) or 0
+            )
+            for watch in watches
+        }
+
+        delivered_events = 0
+        for telegram_user_id, events in grouped.items():
+            sent = await self._send_message(
+                bot=bot,
+                chat_id=telegram_user_id,
+                text=format_watch_1688_pending_digest_notification(events),
+                reply_markup=_digest_action_reply_markup(events),
+            )
+            if not sent:
+                logger.warning(
+                    "watch_1688_pending_digest_send_failed telegram_user_id=%s events=%s",
+                    telegram_user_id,
+                    len(events),
+                )
+                continue
+            await self._delete_pending_notifications(
+                ids=[
+                    event_id
+                    for event_id in (int(getattr(event, "id", 0) or 0) for event in events)
+                    if event_id
+                ]
+            )
+            delivered_events += len(events)
+            logger.info(
+                "watch_1688_pending_digest_delivered telegram_user_id=%s events=%s",
+                telegram_user_id,
+                len(events),
+            )
+            for event in events:
+                event_hash = str(getattr(event, "notification_hash", "") or "")
+                watch_id = watch_index.get(
+                    (int(getattr(event, "telegram_user_id", 0) or 0), int(getattr(event, "task_id", 0) or 0))
+                )
+                if not event_hash or watch_id is None:
+                    continue
+                try:
+                    await self._mark_notified(
+                        watch_id=watch_id,
+                        supplier_message_hash=event_hash,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "watch_1688_pending_digest_mark_notified_failed watch_id=%s error=%s",
+                        watch_id,
+                        sanitize_error(exc) or exc.__class__.__name__,
+                    )
+        return delivered_events
 
     async def _cleanup_browser_after_check(self, *, task_id: int, telegram_user_id: int) -> None:
         if not self.close_browser_after_check:
@@ -1353,6 +1484,75 @@ def local_display_datetime(value: object | None) -> object | None:
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)
     return value.astimezone()
+
+
+# burnin-hf4: persisted quiet-hours digest.  Night reply events are stored
+# in watch_1688_pending_notifications; the first tick after the window
+# bundles ALL of them into ONE Telegram message per user and clears the
+# delivered rows.  Duplicate info beats lost info: an event the user already
+# consumed via a manual /check still shows up in the morning digest.
+WATCH_1688_DIGEST_SEPARATOR = "———"
+WATCH_1688_DIGEST_MAX_TEXT_LENGTH = 3900
+
+
+def format_watch_1688_pending_digest_notification(events: list[Any]) -> str:
+    blocks = [_clean_text(getattr(event, "notification_text", "")) for event in events]
+    blocks = [block for block in blocks if block] or ["(ночное событие без текста)"]
+    if len(blocks) == 1:
+        header = "Доброе утро! За ночь накопился новый ответ поставщика:"
+    else:
+        header = f"Доброе утро! Новых ответов поставщиков за ночь: {len(blocks)}."
+    block_budget = max(
+        400,
+        (WATCH_1688_DIGEST_MAX_TEXT_LENGTH - len(header)) // len(blocks)
+        - len(WATCH_1688_DIGEST_SEPARATOR)
+        - 4,
+    )
+    blocks = [_clamp_digest_block_text(block, block_budget) for block in blocks]
+    return header + "\n\n" + f"\n\n{WATCH_1688_DIGEST_SEPARATOR}\n\n".join(blocks)
+
+
+def _clamp_digest_block_text(block: str, budget: int) -> str:
+    if len(block) <= budget:
+        return block
+    return block[: max(1, budget - 1)].rstrip() + "…"
+
+
+def _digest_action_reply_markup(events: list[Any]) -> InlineKeyboardMarkup | None:
+    # One keyboard for the whole digest: a row of draft buttons per queued
+    # event that saved a draft.  Callback payloads stay task-scoped and the
+    # send path re-validates the pending draft server-side on every press.
+    draft_events = [
+        event
+        for event in events
+        if _pending_notification_metadata(event).get("has_draft_buttons") is True
+    ]
+    if not draft_events:
+        return None
+    labeled = len(draft_events) > 1
+    inline_keyboard = []
+    for event in draft_events:
+        task_id = int(getattr(event, "task_id", 0) or 0)
+        suffix = f" #{task_id}" if labeled else ""
+        inline_keyboard.append(
+            [
+                InlineKeyboardButton(text=f"Отправить{suffix}", callback_data=f"watch_send:{task_id}"),
+                InlineKeyboardButton(text=f"Изменить{suffix}", callback_data=f"watch_edit:{task_id}"),
+                InlineKeyboardButton(text=f"Стоп{suffix}", callback_data=f"watch_stop:{task_id}"),
+            ]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=inline_keyboard)
+
+
+def _pending_notification_metadata(event: Any) -> dict[str, Any]:
+    raw = getattr(event, "notification_metadata_json", None)
+    if not isinstance(raw, str) or not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def _draft_action_reply_markup(task_id: int) -> InlineKeyboardMarkup:

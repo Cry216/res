@@ -382,6 +382,59 @@ class FakeBot:
         self.messages.append({"chat_id": chat_id, "text": text, "kwargs": kwargs})
 
 
+class FakePendingNotificationStore:
+    def __init__(self) -> None:
+        self.rows: list[Any] = []
+        self.next_id = 1
+        self.deleted_ids: list[list[int]] = []
+
+    async def queue_pending_notification(
+        self,
+        *,
+        telegram_user_id: int,
+        task_id: int,
+        notification_hash: str | None,
+        notification_text: str,
+        notification_metadata_json: str | None = None,
+    ) -> bool:
+        hash_value = (notification_hash or "").strip()
+        if hash_value and any(
+            row.telegram_user_id == telegram_user_id
+            and row.task_id == task_id
+            and row.notification_hash == hash_value
+            for row in self.rows
+        ):
+            return False
+        self.rows.append(
+            SimpleNamespace(
+                id=self.next_id,
+                telegram_user_id=telegram_user_id,
+                task_id=task_id,
+                notification_hash=hash_value or None,
+                notification_text=notification_text,
+                notification_metadata_json=notification_metadata_json,
+            )
+        )
+        self.next_id += 1
+        return True
+
+    async def list_pending_notifications(
+        self,
+        *,
+        telegram_user_id: int | None = None,
+        limit: int = 1000,
+    ) -> list[Any]:
+        rows = self.rows
+        if telegram_user_id is not None:
+            rows = [row for row in rows if row.telegram_user_id == telegram_user_id]
+        return list(rows)[:limit]
+
+    async def delete_pending_notifications(self, *, ids: list[int]) -> int:
+        self.deleted_ids.append(list(ids))
+        self.rows[:] = [row for row in self.rows if row.id not in set(ids)]
+        return len(ids)
+
+
 def _watch(**overrides: Any) -> SimpleNamespace:
     values = {
         "id": 1,
@@ -748,7 +801,10 @@ def _service(
     disable_watch_func: Any | None = None,
     close_browser_after_check: bool = False,
     auto_send_ambiguous_followup: bool | None = None,
+    pending_store: Any | None = None,
 ) -> Watch1688ReplyService:
+    pending_store = pending_store or FakePendingNotificationStore()
+
     async def enable_missing(**kwargs: Any) -> None:
         return None
 
@@ -767,6 +823,9 @@ def _service(
         reset_empty_func=store.reset_empty,
         mark_error_func=store.mark_error,
         clear_error_func=store.clear_error,
+        queue_pending_notification_func=pending_store.queue_pending_notification,
+        list_pending_notifications_func=pending_store.list_pending_notifications,
+        delete_pending_notifications_func=pending_store.delete_pending_notifications,
         auto_safety_service=auto_safety_service,
         send_reply_service=send_reply_service,
         summary_service=summary_service or FakeNegotiationSummaryService(),
@@ -4418,27 +4477,40 @@ def test_background_watcher_defers_reply_push_during_quiet_hours_and_sends_after
 ) -> None:
     async def run() -> None:
         store = FakeWatchStore([_watch()])
+        pending_store = FakePendingNotificationStore()
         checker = FakeCheckService([_reply_found(), _reply_found(hash_value="reply-hash-2")])
-        service = _service(checker, store)
+        service = _service(checker, store, pending_store=pending_store)
         bot = FakeBot()
 
         monkeypatch.setattr(watch_module, "_in_watch_quiet_hours", lambda now=None: True)
         night_result = await service.run_once(bot=bot)
 
-        # Nothing is sent and nothing is marked notified: the reply-hash dedup
-        # keeps the event queued for the first tick after the window.
+        # The event is persisted in the pending queue: nothing is sent and
+        # nothing is marked notified during the night.
         assert night_result.notification_count == 0
+        assert night_result.queued_notification_count == 1
         assert bot.messages == []
         assert store.mark_notified_calls == []
+        assert len(pending_store.rows) == 1
 
+        # Process restart mid-night: a fresh service instance over the same
+        # persisted stores delivers the queued event as the morning digest,
+        # then the same tick's fresh check pushes the new reply-hash-2 reply.
+        morning_checker = FakeCheckService([_reply_found(hash_value="reply-hash-2")])
+        morning_service = _service(morning_checker, store, pending_store=pending_store)
         monkeypatch.setattr(watch_module, "_in_watch_quiet_hours", lambda now=None: False)
-        morning_result = await service.run_once(bot=bot)
+        morning_result = await morning_service.run_once(bot=bot)
 
-        assert morning_result.notification_count == 1
-        assert len(bot.messages) == 1
+        assert morning_result.notification_count == 2
+        assert len(bot.messages) == 2
+        assert "Доброе утро" in bot.messages[0]["text"]
         assert "Пока ничего не отправлено." in bot.messages[0]["text"]
+        assert "Пока ничего не отправлено." in bot.messages[1]["text"]
+        assert pending_store.rows == []
+        assert pending_store.deleted_ids == [[1]]
         assert store.mark_notified_calls == [
-            {"watch_id": 1, "supplier_message_hash": "reply-hash-2"}
+            {"watch_id": 1, "supplier_message_hash": "reply-hash-1"},
+            {"watch_id": 1, "supplier_message_hash": "reply-hash-2"},
         ]
 
     asyncio.run(run())
@@ -4850,3 +4922,170 @@ def test_notifications_skip_translation_without_pending_draft() -> None:
 
     assert "(перевод:" not in text
     assert _ZH_DRAFT in text
+
+
+# --- burnin-hf4: persisted pending-notification queue -----------------------
+
+
+def _no_new_reply(task_id: int = 45) -> Check1688ReplyOutcome:
+    return Check1688ReplyOutcome(
+        task_id=task_id,
+        final_result="no_new_reply",
+        supplier_name="SupplierX",
+        offer_id="789",
+        browser_started=True,
+    )
+
+
+class _FailingBot:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def send_message(self, chat_id: int, text: str, **kwargs: Any) -> None:
+        self.calls += 1
+        raise RuntimeError("telegram down")
+
+
+def test_night_reply_survives_process_restart_and_digest_arrives_exactly_once(monkeypatch) -> None:
+    async def run() -> None:
+        store = FakeWatchStore([_watch()])
+        pending_store = FakePendingNotificationStore()
+        bot = FakeBot()
+
+        monkeypatch.setattr(watch_module, "_in_watch_quiet_hours", lambda now=None: True)
+        night_result = await _service(
+            FakeCheckService([_reply_found()]), store, pending_store=pending_store
+        ).run_once(bot=bot)
+        assert night_result.queued_notification_count == 1
+        assert bot.messages == []
+
+        # Restart mid-night: fresh service instances, same persisted stores.
+        monkeypatch.setattr(watch_module, "_in_watch_quiet_hours", lambda now=None: False)
+        morning_service = _service(FakeCheckService([_no_new_reply()]), store, pending_store=pending_store)
+        first = await morning_service.run_once(bot=bot)
+
+        assert first.notification_count == 1
+        assert len(bot.messages) == 1
+        assert "Доброе утро" in bot.messages[0]["text"]
+        assert "Пока ничего не отправлено." in bot.messages[0]["text"]
+        assert pending_store.rows == []
+        assert pending_store.deleted_ids == [[1]]
+        assert store.mark_notified_calls == [
+            {"watch_id": 1, "supplier_message_hash": "reply-hash-1"}
+        ]
+
+        # Exactly once: the next tick delivers nothing more.
+        second = await morning_service.run_once(bot=bot)
+        assert second.notification_count == 0
+        assert len(bot.messages) == 1
+
+    asyncio.run(run())
+
+
+def test_two_night_replies_deliver_one_bundled_digest_with_button_rows(monkeypatch) -> None:
+    async def run() -> None:
+        store = FakeWatchStore([_watch(), _watch(id=2, task_id=46)])
+        pending_store = FakePendingNotificationStore()
+        bot = FakeBot()
+
+        monkeypatch.setattr(watch_module, "_in_watch_quiet_hours", lambda now=None: True)
+        night_result = await _service(
+            FakeCheckService(
+                [
+                    _reply_found(hash_value="hash-45", suggested_reply_saved=True),
+                    _reply_found(hash_value="hash-46", task_id=46, suggested_reply_saved=True),
+                ]
+            ),
+            store,
+            pending_store=pending_store,
+        ).run_once(bot=bot)
+        assert night_result.queued_notification_count == 2
+        assert bot.messages == []
+
+        monkeypatch.setattr(watch_module, "_in_watch_quiet_hours", lambda now=None: False)
+        morning_result = await _service(
+            FakeCheckService(
+                [
+                    _reply_found(hash_value="hash-45", suggested_reply_saved=True),
+                    _reply_found(hash_value="hash-46", task_id=46, suggested_reply_saved=True),
+                ]
+            ),
+            store,
+            pending_store=pending_store,
+        ).run_once(bot=bot)
+
+        # ONE bundled digest; the same-hash re-detections in the checks are
+        # suppressed by the notification-hash dedup after the digest marks
+        # both watches notified.
+        assert morning_result.notification_count == 2
+        assert len(bot.messages) == 1
+        text = bot.messages[0]["text"]
+        assert "Доброе утро! Новых ответов поставщиков за ночь: 2." in text
+        assert "заявке #45" in text and "заявке #46" in text
+
+        markup = bot.messages[0]["kwargs"]["reply_markup"]
+        rows = markup.inline_keyboard
+        assert [button.text for button in rows[0]] == ["Отправить #45", "Изменить #45", "Стоп #45"]
+        assert [button.callback_data for button in rows[0]] == [
+            "watch_send:45",
+            "watch_edit:45",
+            "watch_stop:45",
+        ]
+        assert [button.text for button in rows[1]] == ["Отправить #46", "Изменить #46", "Стоп #46"]
+
+        assert pending_store.rows == []
+        assert sorted(item["supplier_message_hash"] for item in store.mark_notified_calls) == [
+            "hash-45",
+            "hash-46",
+        ]
+
+    asyncio.run(run())
+
+
+def test_daytime_reply_pushes_immediately_without_queue_row(monkeypatch) -> None:
+    async def run() -> None:
+        store = FakeWatchStore([_watch()])
+        pending_store = FakePendingNotificationStore()
+        service = _service(FakeCheckService([_reply_found()]), store, pending_store=pending_store)
+        bot = FakeBot()
+
+        result = await service.run_once(bot=bot)
+
+        assert result.notification_count == 1
+        assert result.queued_notification_count == 0
+        assert len(bot.messages) == 1
+        assert pending_store.rows == []
+        assert pending_store.deleted_ids == []
+        assert store.mark_notified_calls == [
+            {"watch_id": 1, "supplier_message_hash": "reply-hash-1"}
+        ]
+
+    asyncio.run(run())
+
+
+def test_digest_send_failure_keeps_pending_rows_for_retry(monkeypatch) -> None:
+    async def run() -> None:
+        store = FakeWatchStore([_watch()])
+        pending_store = FakePendingNotificationStore()
+
+        monkeypatch.setattr(watch_module, "_in_watch_quiet_hours", lambda now=None: True)
+        await _service(
+            FakeCheckService([_reply_found()]), store, pending_store=pending_store
+        ).run_once(bot=FakeBot())
+        assert len(pending_store.rows) == 1
+
+        monkeypatch.setattr(watch_module, "_in_watch_quiet_hours", lambda now=None: False)
+        morning_service = _service(FakeCheckService([_no_new_reply()]), store, pending_store=pending_store)
+
+        first = await morning_service.run_once(bot=_FailingBot())
+        assert first.notification_count == 0
+        assert pending_store.deleted_ids == []
+        assert len(pending_store.rows) == 1
+
+        retry_bot = FakeBot()
+        second = await morning_service.run_once(bot=retry_bot)
+        assert second.notification_count == 1
+        assert len(retry_bot.messages) == 1
+        assert pending_store.rows == []
+
+    asyncio.run(run())

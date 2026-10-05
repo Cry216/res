@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from sqlalchemy import and_, desc, exists, func, or_, select, update
+from sqlalchemy import and_, delete, desc, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -34,6 +34,7 @@ from app.db.models import (
     User1688AuthSessionStatus,
     User1688AuthStatus,
     User1688Session,
+    Watch1688PendingNotification,
     Watch1688ReplyTask,
 )
 from app.db.session import AsyncSessionLocal
@@ -3127,6 +3128,138 @@ async def _reset_1688_reply_watch_empty_count(session: AsyncSession, *, watch_id
     watch.last_error_notified_at = None
     watch.last_checked_at = now
     await session.flush()
+
+
+async def queue_1688_pending_notification(
+    *,
+    telegram_user_id: int,
+    task_id: int,
+    notification_hash: str | None,
+    notification_text: str,
+    notification_metadata_json: str | None = None,
+    session: AsyncSession | None = None,
+) -> bool:
+    """Persist one quiet-hours notification event (burnin-hf4).
+
+    Returns False when an identical event is already queued for the same
+    (user, task, hash), so night re-detections can never duplicate a digest
+    block.  Events with an empty hash are always queued.
+    """
+
+    if session is None:
+        async with AsyncSessionLocal() as local_session:
+            queued = await _queue_1688_pending_notification(
+                local_session,
+                telegram_user_id=telegram_user_id,
+                task_id=task_id,
+                notification_hash=notification_hash,
+                notification_text=notification_text,
+                notification_metadata_json=notification_metadata_json,
+            )
+            await local_session.commit()
+            return queued
+
+    return await _queue_1688_pending_notification(
+        session,
+        telegram_user_id=telegram_user_id,
+        task_id=task_id,
+        notification_hash=notification_hash,
+        notification_text=notification_text,
+        notification_metadata_json=notification_metadata_json,
+    )
+
+
+async def _queue_1688_pending_notification(
+    session: AsyncSession,
+    *,
+    telegram_user_id: int,
+    task_id: int,
+    notification_hash: str | None,
+    notification_text: str,
+    notification_metadata_json: str | None,
+) -> bool:
+    hash_value = (notification_hash or "").strip()
+    if hash_value:
+        existing = await session.execute(
+            select(Watch1688PendingNotification.id).where(
+                Watch1688PendingNotification.telegram_user_id == telegram_user_id,
+                Watch1688PendingNotification.task_id == task_id,
+                Watch1688PendingNotification.notification_hash == hash_value,
+            )
+        )
+        if existing.scalar_one_or_none() is not None:
+            return False
+
+    session.add(
+        Watch1688PendingNotification(
+            telegram_user_id=telegram_user_id,
+            task_id=task_id,
+            notification_hash=hash_value or None,
+            notification_text=notification_text,
+            notification_metadata_json=notification_metadata_json,
+        )
+    )
+    await session.flush()
+    return True
+
+
+async def list_1688_pending_notifications(
+    *,
+    telegram_user_id: int | None = None,
+    limit: int = 1000,
+    session: AsyncSession | None = None,
+) -> list[Watch1688PendingNotification]:
+    if session is None:
+        async with AsyncSessionLocal() as local_session:
+            return await _list_1688_pending_notifications(
+                local_session,
+                telegram_user_id=telegram_user_id,
+                limit=limit,
+            )
+
+    return await _list_1688_pending_notifications(
+        session,
+        telegram_user_id=telegram_user_id,
+        limit=limit,
+    )
+
+
+async def _list_1688_pending_notifications(
+    session: AsyncSession,
+    *,
+    telegram_user_id: int | None,
+    limit: int,
+) -> list[Watch1688PendingNotification]:
+    query = select(Watch1688PendingNotification)
+    if telegram_user_id is not None:
+        query = query.where(Watch1688PendingNotification.telegram_user_id == telegram_user_id)
+    query = query.order_by(Watch1688PendingNotification.id.asc()).limit(max(1, limit))
+    result = await session.execute(query)
+    return list(result.scalars().all())
+
+
+async def delete_1688_pending_notifications(
+    *,
+    ids: Sequence[int],
+    session: AsyncSession | None = None,
+) -> int:
+    if not ids:
+        return 0
+    if session is None:
+        async with AsyncSessionLocal() as local_session:
+            deleted = await _delete_1688_pending_notifications(local_session, ids=ids)
+            await local_session.commit()
+            return deleted
+
+    return await _delete_1688_pending_notifications(session, ids=ids)
+
+
+async def _delete_1688_pending_notifications(session: AsyncSession, *, ids: Sequence[int]) -> int:
+    result = await session.execute(
+        delete(Watch1688PendingNotification).where(Watch1688PendingNotification.id.in_(list(ids)))
+    )
+    await session.flush()
+    return int(result.rowcount or 0)
 
 
 async def mark_1688_reply_watch_error(

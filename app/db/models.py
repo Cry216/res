@@ -350,3 +350,22 @@ class Watch1688ReplyTask(Base):
     )
 
     task: Mapped[NegotiationTask] = relationship()
+
+class Watch1688PendingNotification(Base):
+    """burnin-hf4: persisted quiet-hours event queue for the morning digest.
+
+    One row per detected supplier reply that must reach the user in the
+    first post-quiet-hours digest.  Deliberately no FK to negotiation_tasks:
+    queued events survive independent task-table changes and are deleted
+    right after the digest send succeeds (exactly-once).
+    """
+
+    __tablename__ = "watch_1688_pending_notifications"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    telegram_user_id: Mapped[int] = mapped_column(BigInteger, index=True, nullable=False)
+    task_id: Mapped[int] = mapped_column(Integer, index=True, nullable=False)
+    notification_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    notification_text: Mapped[str] = mapped_column(Text, nullable=False)
+    notification_metadata_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
