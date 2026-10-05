@@ -1,0 +1,20 @@
+[Unit]
+Description=__CLIENT_TITLE__ API
+After=network-online.target redis-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__SERVICE_USER__
+Group=__SERVICE_USER__
+WorkingDirectory=/opt/__SLUG__/Research-products-commercial
+Environment=HOME=/home/__SERVICE_USER__
+Environment=DISPLAY=__DISPLAY__
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/etc/__SLUG__/provider.env
+ExecStart=/opt/__SLUG__/Research-products-commercial/.venv/bin/uvicorn app.api.main:app --host 127.0.0.1 --port __API_PORT__ --proxy-headers --forwarded-allow-ips=127.0.0.1
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

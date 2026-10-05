@@ -1,0 +1,15 @@
+[Unit]
+Description=__CLIENT_TITLE__ display stack (Xvfb + x11vnc + websockify)
+After=network.target
+
+[Service]
+Type=simple
+User=__SERVICE_USER__
+Group=__SERVICE_USER__
+Environment=HOME=/home/__SERVICE_USER__
+ExecStart=/usr/local/bin/__SLUG__-display-stack.sh
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

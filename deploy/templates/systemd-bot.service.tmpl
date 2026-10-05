@@ -1,0 +1,24 @@
+[Unit]
+Description=__CLIENT_TITLE__ Telegram Bot
+After=network-online.target redis-server.service __SLUG__-api.service
+Wants=network-online.target redis-server.service
+Requires=__SLUG__-api.service
+
+[Service]
+Type=simple
+User=__SERVICE_USER__
+Group=__SERVICE_USER__
+WorkingDirectory=/opt/__SLUG__/Research-products-commercial
+Environment=HOME=/home/__SERVICE_USER__
+Environment=DISPLAY=__DISPLAY__
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/etc/__SLUG__/provider.env
+ExecStart=/opt/__SLUG__/Research-products-commercial/.venv/bin/python /opt/__SLUG__/Research-products-commercial/src/main.py
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGINT
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

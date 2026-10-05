@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Client display stack for the /connect_1688 noVNC login flow (frozen zone).
+# Process command lines are byte-derived from the production techno1688 VPS
+# (2026-10-05): Xvfb :99 1920x1080x24 -nolisten tcp; x11vnc -localhost
+# -forever -shared -rfbport 5900 -nopw; websockify --web=/usr/share/novnc
+# 127.0.0.1:6080 127.0.0.1:5900.  The production box started these by hand
+# (they do not survive reboot); this script + <slug>-display.service is the
+# only NEW runtime unit added by the cloning kit.  If any process exits,
+# the script exits and systemd restarts the whole trio.
+set -u
+
+XVFB_DISPLAY="__DISPLAY__"
+VNC_PORT="__VNC_PORT__"
+NOVNC_PORT="__NOVNC_PORT__"
+
+DISPLAY_NUM="${XVFB_DISPLAY#:}"
+XSOCK="/tmp/.X11-unix/X${DISPLAY_NUM}"
+XLOCK="/tmp/.X${DISPLAY_NUM}-lock"
+
+rm -f "$XSOCK" "$XLOCK" 2>/dev/null || true
+mkdir -p /tmp/.X11-unix
+chmod 1777 /tmp/.X11-unix
+
+Xvfb "$XVFB_DISPLAY" -screen 0 1920x1080x24 -nolisten tcp &
+XVFB_PID=$!
+
+for _ in $(seq 1 100); do
+    [ -S "$XSOCK" ] && break
+    sleep 0.1
+done
+
+x11vnc -display "$XVFB_DISPLAY" -localhost -forever -shared -rfbport "$VNC_PORT" -nopw &
+VNC_PID=$!
+
+websockify --web=/usr/share/novnc 127.0.0.1:"$NOVNC_PORT" 127.0.0.1:"$VNC_PORT" &
+WS_PID=$!
+
+trap 'kill "$XVFB_PID" "$VNC_PID" "$WS_PID" 2>/dev/null || true' TERM INT
+
+wait -n "$XVFB_PID" "$VNC_PID" "$WS_PID"
+exit 1

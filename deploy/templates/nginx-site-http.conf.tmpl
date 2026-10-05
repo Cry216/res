@@ -1,0 +1,48 @@
+# HTTP-only intermediate nginx site for FIRST-TIME certificate issuance.
+# The bootstrap renders + installs this, reloads nginx, runs
+# `certbot certonly --nginx` (same authenticator as production), then
+# replaces this file with the full nginx-site.conf.tmpl rendering.
+# It is a bootstrap-only stepping stone; nothing on production corresponds
+# to it byte-for-byte.
+
+upstream __SLUG___api {
+    server 127.0.0.1:__API_PORT__;
+    keepalive 16;
+}
+
+upstream __SLUG___novnc {
+    server 127.0.0.1:__NOVNC_PORT__;
+    keepalive 4;
+}
+
+server {
+    listen 80 default_server;
+    server_name _;
+
+    access_log off;
+    error_log /var/log/nginx/__SLUG___error.log crit;
+    return 444;
+}
+
+server {
+    listen 80;
+    server_name __SERVER_NAME__;
+
+    error_log /var/log/nginx/__SLUG___error.log crit;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/letsencrypt;
+        default_type text/plain;
+        try_files $uri =404;
+    }
+
+    location ~ ^/auth/1688/[^/?]+(?:/|$) {
+        access_log off;
+        add_header Cache-Control "no-store" always;
+        return 308 https://__SERVER_NAME__$request_uri;
+    }
+
+    location / {
+        return 308 https://__SERVER_NAME__$request_uri;
+    }
+}
