@@ -360,7 +360,10 @@ SEND_BUTTON_LOCATORS = (
     (By.CSS_SELECTOR, "[class*='Send']"),
 )
 HELLO_MESSAGE = "你好，在吗？"
-_OPEN_MANUAL_AUTH_DRIVERS: list[Any] = []
+# Keep-open manual-auth UC drivers: one (profile_dir, driver) entry per driver.
+# _close_manual_auth_drivers_for_profile() runs before every new UC driver start
+# so at most one live keep-open driver exists per profile.
+_OPEN_MANUAL_AUTH_DRIVERS: list[tuple[str, Any]] = []
 PRODUCT_LOAD_TIMEOUT_SECONDS = 8.0
 PRODUCT_NAVIGATION_COMMIT_GRACE_SECONDS = 6.0
 PRODUCT_USABLE_TIMEOUT_SECONDS = 5.0
@@ -379,12 +382,54 @@ MESSAGE_INSERT_TIMEOUT_SECONDS = 3.0
 SEND_BUTTON_TIMEOUT_SECONDS = 3.0
 
 
+def _manual_auth_profile_dir_key(profile_dir: Any) -> str:
+    try:
+        return os.path.normcase(str(Path(str(profile_dir)).expanduser().resolve(strict=False)))
+    except Exception:
+        return os.path.normcase(str(profile_dir))
+
+
 def _unregister_manual_auth_driver(driver: Any) -> None:
     try:
-        while driver in _OPEN_MANUAL_AUTH_DRIVERS:
-            _OPEN_MANUAL_AUTH_DRIVERS.remove(driver)
+        remaining: list[tuple[str, Any]] = [
+            entry for entry in _OPEN_MANUAL_AUTH_DRIVERS if entry[1] is not driver
+        ]
+        _OPEN_MANUAL_AUTH_DRIVERS[:] = remaining
     except Exception:
         logger.debug("hello_1688_manual_driver_unregister_failed", exc_info=True)
+
+
+def _close_manual_auth_drivers_for_profile(profile_dir: str | Path) -> int:
+    """Quit keep-open manual-auth drivers bound to profile_dir.
+
+    Invoked before a new UC driver is created for the same profile, so at
+    most one live keep-open driver exists per profile. Drivers bound to other
+    profiles are left untouched. Returns the number of drivers reaped.
+    """
+    target_key = _manual_auth_profile_dir_key(profile_dir)
+    matched: list[tuple[str, Any]] = [
+        entry
+        for entry in _OPEN_MANUAL_AUTH_DRIVERS
+        if _manual_auth_profile_dir_key(entry[0]) == target_key
+    ]
+    for entry in matched:
+        matched_profile_dir, matched_driver = entry
+        # Unregister first so the entry is gone even if lifecycle cleanup fails.
+        _unregister_manual_auth_driver(matched_driver)
+        try:
+            _cleanup_1688_browser_lifecycle(
+                matched_driver,
+                matched_profile_dir,
+                cleanup_context="manual_auth_keep_open_reap",
+                visible_debug=False,
+            )
+        except Exception:
+            logger.warning(
+                "hello_1688_manual_auth_keep_open_reap_failed profile_dir=%s",
+                matched_profile_dir,
+                exc_info=True,
+            )
+    return len(matched)
 SEND_VERIFY_TIMEOUT_SECONDS = 12.0
 CHAT_READINESS_TIMEOUT_SECONDS = 8.0
 SAVED_CHAT_OPEN_TIMEOUT_SECONDS = 30.0
@@ -2015,8 +2060,9 @@ def _sync_read_1688_chat_messages_with_uc(
                     visible_debug=visible_debug,
                 )
             else:
-                if driver not in _OPEN_MANUAL_AUTH_DRIVERS:
-                    _OPEN_MANUAL_AUTH_DRIVERS.append(driver)
+                registered_drivers = [entry[1] for entry in _OPEN_MANUAL_AUTH_DRIVERS]
+                if driver not in registered_drivers:
+                    _OPEN_MANUAL_AUTH_DRIVERS.append((str(profile_dir), driver))
                 _visible_1688_log("browser_cleanup_skipped_keep_open=true", enabled=visible_debug)
 
 
@@ -2405,7 +2451,7 @@ def _sync_send_saved_1688_chat_message_with_uc(
             if close_after_send:
                 keep_browser_open = False
             if keep_browser_open:
-                _OPEN_MANUAL_AUTH_DRIVERS.append(driver)
+                _OPEN_MANUAL_AUTH_DRIVERS.append((str(profile_dir), driver))
             else:
                 _cleanup_1688_browser_lifecycle(
                     driver,
@@ -2943,7 +2989,7 @@ def _sync_run_hello_1688(
     finally:
         if driver is not None:
             if keep_browser_open:
-                _OPEN_MANUAL_AUTH_DRIVERS.append(driver)
+                _OPEN_MANUAL_AUTH_DRIVERS.append((str(profile_dir), driver))
             else:
                 _cleanup_1688_browser_lifecycle(
                     driver,
@@ -3267,6 +3313,9 @@ def _start_uc_driver_with_startup_retry(
     startup_context: str,
     profile_identity: BrowserProfileIdentity | None = None,
 ) -> UcStartupResult:
+    # Reap previous keep-open manual-auth drivers of this profile before a new
+    # driver is created: at most one live keep-open driver per profile.
+    _close_manual_auth_drivers_for_profile(profile_dir)
     identity = profile_identity or browser_profile_identity_for_user_data_dir(profile_dir)
     if identity.user_data_dir != Path(profile_dir).expanduser().resolve(strict=False):
         raise ValueError("uc_profile_identity_mismatch")

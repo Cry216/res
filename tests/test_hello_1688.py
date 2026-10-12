@@ -268,7 +268,7 @@ def test_sync_run_hello_1688_leaves_browser_open_for_manual_login(monkeypatch, t
     assert result.browser_left_open is True
     assert result.supplier_chat_url == "https://login.1688.com/"
     assert fake_driver.quit_called is False
-    assert hello_module._OPEN_MANUAL_AUTH_DRIVERS == [fake_driver]
+    assert hello_module._OPEN_MANUAL_AUTH_DRIVERS == [(str(tmp_path / "profile"), fake_driver)]
     hello_module._OPEN_MANUAL_AUTH_DRIVERS.clear()
 
 
@@ -9284,7 +9284,7 @@ def test_read_only_1688_reply_checker_visible_close_after_read_quits_driver(
 
     assert result.success is True
     assert fake_driver.quit_called is True
-    assert fake_driver not in hello_module._OPEN_MANUAL_AUTH_DRIVERS
+    assert fake_driver not in [entry[1] for entry in hello_module._OPEN_MANUAL_AUTH_DRIVERS]
     assert terminated == []
 
 
@@ -9315,7 +9315,7 @@ def test_read_only_1688_reply_checker_keeps_browser_open_when_configured(
 
     assert result.success is True
     assert fake_driver.quit_called is False
-    assert hello_module._OPEN_MANUAL_AUTH_DRIVERS == [fake_driver]
+    assert hello_module._OPEN_MANUAL_AUTH_DRIVERS == [(str(tmp_path / "profile"), fake_driver)]
     hello_module._OPEN_MANUAL_AUTH_DRIVERS.clear()
 
 
