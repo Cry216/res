@@ -69,10 +69,20 @@ BANNED_PATTERNS = [
 
 _BANNED = [re.compile(pattern) for pattern in BANNED_PATTERNS]
 
+# docs/UX_STANDARD.md: технический код разрешён ровно в одном месте — строке
+# «Детали: заявка #N · причина: <код>».  Guardrail проверяет весь текст,
+# КРОМЕ этой санкционированной строки: всё остальное по-прежнему под запретом.
+_DETAILS_LINE_RE = re.compile(r"^Детали:.*$", flags=re.MULTILINE)
+
+
+def _mask_details_line(text: str) -> str:
+    return _DETAILS_LINE_RE.sub("Детали: [sanctioned by UX standard]", text)
+
 
 def _assert_human(name: str, text: str) -> None:
+    checked = _mask_details_line(text or "")
     for pattern, compiled in zip(BANNED_PATTERNS, _BANNED):
-        assert compiled.search(text or "") is None, (
+        assert compiled.search(checked) is None, (
             f"{name}: operator token leaked into client text: {pattern!r}\n---\n{text}"
         )
 

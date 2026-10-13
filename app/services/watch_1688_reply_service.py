@@ -43,6 +43,12 @@ from app.services.auto_1688_safety_service import auto_1688_safety_service
 from app.services.browser_profile_lock import acquire_1688_browser_profile_lock
 from app.services.supplier_display import supplier_display_name
 from app.services.heavy_job_guard import chrome_heavy_job_guard
+from app.services.ux_message_text import (
+    OLD_TRANSLATION_NOTE_RU,
+    contains_chinese,
+    details_line,
+    human_error_pair,
+)
 from app.services.negotiation_summary_service import (
     STATUS_BLOCKED_BY_SUPPLIER,
     STATUS_NEEDS_MANUAL_REVIEW,
@@ -883,36 +889,62 @@ class Watch1688ReplyService:
             task_for_watch.auto_1688_paused_at = getattr(task, "auto_1688_paused_at", None)
 
 
+def _watch_identity_line(outcome: Check1688ReplyOutcome) -> str:
+    """Строка деталей сделки по эталону: 🏪 поставщик · 📦 товар <id>."""
+
+    supplier = (
+        supplier_display_name(outcome.supplier_name)
+        or supplier_display_name(_supplier_name_for_task(outcome.task))
+    )
+    offer_id = outcome.offer_id or _offer_id_for_task(outcome.task) or ""
+    parts: list[str] = []
+    if supplier:
+        parts.append(f"🏪 {supplier}")
+    if offer_id:
+        parts.append(f"📦 товар {offer_id}")
+    return " · ".join(parts)
+
+
 def format_watch_1688_reply_notification(outcome: Check1688ReplyOutcome) -> str:
     """Client-facing (Russian) notification: supplier replied, draft ready.
 
-    The `reason` operator diagnostics stay in the journal; the client sees
-    plain language only.  Buttons are attached by the run loop when a
-    draft is saved.
+    UX-стандарт (docs/UX_STANDARD.md), эталон «Ответ поставщика (watch)»:
+    статус → кто/что → контент с переводом → кратко → черновик с переводом →
+    что делать.  Пустых секций нет; операторская диагностика остаётся в
+    журнале; кнопки добавляет run loop, когда черновик сохранён.
     """
-    supplier = outcome.supplier_name or "неизвестный поставщик"
-    offer_id = outcome.offer_id or "unknown"
-    translation = outcome.translation_ru or "Перевод недоступен — попробую ещё раз при следующей проверке."
-    summary = outcome.summary_ru or "Краткое содержание недоступно."
-    suggested_reply = _authoritative_watch_draft_text(outcome.suggested_reply_zh)
-    translation_line = _draft_russian_parenthetical(outcome, suggested_reply)
-    draft_section = (
-        "Черновик вашего ответа:\n"
-        f"{suggested_reply}{translation_line}\n\n"
-        if suggested_reply
-        else "Готового черновика пока нет — бот подготовит его после проверки данных заявки.\n\n"
-    )
-    return (
-        f"Поставщик ответил по заявке #{outcome.task_id} ({supplier}, товар {offer_id}).\n\n"
-        "Ответ поставщика:\n"
-        f"{outcome.original_text or ''}\n\n"
-        "Перевод:\n"
-        f"{translation}\n\n"
-        "Кратко:\n"
-        f"{summary}\n\n"
-        f"{draft_section}"
-        "Пока ничего не отправлено."
-    )
+    draft_zh = _authoritative_watch_draft_text(outcome.suggested_reply_zh)
+    draft_ru = _watch_draft_russian(outcome, draft_zh)
+    original = _clean_text(outcome.original_text)
+    translation = _clean_text(outcome.translation_ru)
+    summary = _clean_text(outcome.summary_ru)
+
+    sections = [f"🔔 Поставщик ответил — заявка #{outcome.task_id}"]
+    identity = _watch_identity_line(outcome)
+    if identity:
+        sections.append(identity)
+    if original:
+        sections.append("💬 Его сообщение (кит.):\n" + original)
+        if translation:
+            sections.append("🌐 Перевод:\n" + translation)
+        elif contains_chinese(original):
+            sections.append(OLD_TRANSLATION_NOTE_RU)
+    if summary:
+        sections.append("🧠 Кратко: " + summary)
+    if draft_zh:
+        sections.append("✍️ Черновик ответа (кит.):\n" + draft_zh)
+        if draft_ru:
+            sections.append("🌐 Перевод черновика:\n" + draft_ru)
+        elif contains_chinese(draft_zh):
+            sections.append(OLD_TRANSLATION_NOTE_RU)
+        sections.append(
+            "⏸ Пока ничего не отправлено.\n"
+            f"▶️ Отправить: /send_1688_reply {outcome.task_id}"
+        )
+    else:
+        sections.append("✍️ Черновика пока нет — соберу после проверки данных заявки.")
+        sections.append("⏸ Пока ничего не отправлено.")
+    return "\n\n".join(section for section in sections if section)
 
 
 def format_watch_1688_auto_sent_notification(
@@ -920,16 +952,34 @@ def format_watch_1688_auto_sent_notification(
     *,
     message: str,
     reason: str | None = None,
+    sent_translation_ru: str = "",
 ) -> str:
     del reason
-    return (
-        f"Заявка #{outcome.task_id}: я сам отправил ответ поставщику (включён авторежим).\n"
-        f"Поставщик: {_supplier_name_for_outcome(outcome)}\n"
-        f"Товар 1688: {_offer_id_for_outcome(outcome)}\n\n"
-        f"Ответ поставщика: {_clean_text(outcome.original_text)}\n\n"
-        f"Отправленный текст:\n{_clean_text(message)}\n\n"
+    supplier_message = _clean_text(outcome.original_text)
+    sent_text = _clean_text(message)
+    sent_ru = str(sent_translation_ru or "").strip()
+
+    sections = [f"✅ Отправлено поставщику — заявка #{outcome.task_id} (авторежим)"]
+    identity = _watch_identity_line(outcome)
+    if identity:
+        sections.append(identity)
+    if supplier_message:
+        sections.append("💬 Его сообщение (кит.):\n" + supplier_message)
+        translation = _clean_text(outcome.translation_ru)
+        if translation:
+            sections.append("🌐 Перевод:\n" + translation)
+        elif contains_chinese(supplier_message):
+            sections.append(OLD_TRANSLATION_NOTE_RU)
+    if sent_text:
+        sections.append("💬 Отправленное сообщение (кит.):\n" + sent_text)
+        if sent_ru:
+            sections.append("🌐 Перевод:\n" + sent_ru)
+        elif contains_chinese(sent_text):
+            sections.append(OLD_TRANSLATION_NOTE_RU)
+    sections.append(
         "Это безопасный уточняющий вопрос: покупки, оплаты и подтверждения заказов не выполняются."
     )
+    return "\n\n".join(section for section in sections if section)
 
 
 def format_watch_1688_needs_approval_notification(
@@ -943,24 +993,32 @@ def format_watch_1688_needs_approval_notification(
     `reason` is kept for call-site stability (operator diagnostics stay in
     the journal), but is no longer rendered into the client text.
     """
-    suggested_reply = _authoritative_watch_draft_text(message)
-    supplier = _supplier_name_for_outcome(outcome)
-    if suggested_reply:
-        return (
-            f"Поставщик ответил по заявке #{outcome.task_id} ({supplier}).\n\n"
-            "Ответ поставщика:\n"
-            f"{_clean_text(outcome.original_text)}\n\n"
-            "Черновик вашего ответа:\n"
-            f"{suggested_reply}{_draft_russian_parenthetical(outcome, suggested_reply)}\n\n"
-            "Ничего не отправлено — черновик ждёт подтверждения кнопкой ниже."
-        )
-    return (
-        f"Поставщик ответил по заявке #{outcome.task_id} ({supplier}).\n\n"
-        "Ответ поставщика:\n"
-        f"{_clean_text(outcome.original_text)}\n\n"
-        "Готового черновика нет — бот подготовит его при следующей проверке.\n"
-        "Ничего не отправлено."
-    )
+    draft_zh = _authoritative_watch_draft_text(message)
+    draft_ru = _watch_draft_russian(outcome, draft_zh)
+    supplier_message = _clean_text(outcome.original_text)
+    translation = _clean_text(outcome.translation_ru)
+
+    sections = [f"🔔 Поставщик ответил — заявка #{outcome.task_id}"]
+    identity = _watch_identity_line(outcome)
+    if identity:
+        sections.append(identity)
+    if supplier_message:
+        sections.append("💬 Его сообщение (кит.):\n" + supplier_message)
+        if translation:
+            sections.append("🌐 Перевод:\n" + translation)
+        elif contains_chinese(supplier_message):
+            sections.append(OLD_TRANSLATION_NOTE_RU)
+    if draft_zh:
+        sections.append("✍️ Черновик ответа (кит.):\n" + draft_zh)
+        if draft_ru:
+            sections.append("🌐 Перевод черновика:\n" + draft_ru)
+        elif contains_chinese(draft_zh):
+            sections.append(OLD_TRANSLATION_NOTE_RU)
+        sections.append("⏸ Пока ничего не отправлено — черновик ждёт подтверждения кнопкой ниже.")
+    else:
+        sections.append("✍️ Черновика пока нет — соберу при следующей проверке.")
+        sections.append("⏸ Пока ничего не отправлено.")
+    return "\n\n".join(section for section in sections if section)
 
 
 def format_watch_1688_auto_paused_notification(
@@ -970,13 +1028,16 @@ def format_watch_1688_auto_paused_notification(
     negotiation_status: str | None = None,
 ) -> str:
     del negotiation_status
-    return (
-        f"Заявка #{outcome.task_id}: автоотправка поставлена на паузу — нужно ваше решение.\n"
-        f"Поставщик: {_supplier_name_for_outcome(outcome)}\n"
-        f"Товар 1688: {_offer_id_for_outcome(outcome)}\n\n"
-        f"Причина: {_one_line(pause_reason)}\n\n"
-        "Ничего не отправлено. Выполните /check, чтобы получить свежий разбор и черновик."
+    sections = [f"⏸ Автоотправка на паузе — нужно твоё решение. Заявка #{outcome.task_id}"]
+    identity = _watch_identity_line(outcome)
+    if identity:
+        sections.append(identity)
+    sections.append(
+        f"Ничего не отправлено. Запусти проверку: /check {outcome.task_id} — "
+        "пришлю свежий разбор и черновик."
     )
+    sections.append(details_line(outcome.task_id, _one_line(pause_reason)))
+    return "\n\n".join(sections)
 
 
 def format_watch_1688_ready_for_user_decision_notification(
@@ -984,14 +1045,18 @@ def format_watch_1688_ready_for_user_decision_notification(
     *,
     summary: Any,
 ) -> str:
-    return (
-        f"Заявка #{outcome.task_id}: поставщик ответил — переговоры дошли до решения.\n"
-        f"Поставщик: {_supplier_name_for_outcome(outcome)}\n"
-        f"Товар 1688: {_offer_id_for_outcome(outcome)}\n\n"
-        f"{_summary_detail_text(summary, fallback=outcome.summary_ru)}\n\n"
-        f"Рекомендация: {_summary_recommendation_text(summary)}\n\n"
-        "Автоотправка на паузе. Ничего не отправлено — решение за вами."
-    )
+    sections = [
+        f"🔔 Поставщик ответил — заявка #{outcome.task_id}. Переговоры дошли до решения."
+    ]
+    identity = _watch_identity_line(outcome)
+    if identity:
+        sections.append(identity)
+    detail = _summary_detail_text(summary, fallback=outcome.summary_ru)
+    if detail:
+        sections.append(detail)
+    sections.append("Рекомендация: " + _summary_recommendation_text(summary))
+    sections.append("⏸ Автоотправка на паузе, ничего не отправлено — решение за тобой.")
+    return "\n\n".join(section for section in sections if section)
 
 
 def format_watch_1688_blocked_by_supplier_notification(
@@ -999,15 +1064,21 @@ def format_watch_1688_blocked_by_supplier_notification(
     *,
     summary: Any,
 ) -> str:
-    return (
-        f"Заявка #{outcome.task_id}: поставщик отказал — этот вариант поставки не подошёл.\n"
-        f"Поставщик: {_supplier_name_for_outcome(outcome)}\n"
-        f"Товар 1688: {_offer_id_for_outcome(outcome)}\n\n"
-        f"Причина: {_blocked_supplier_reason(summary)}\n\n"
-        f"{_summary_detail_text(summary, fallback=outcome.summary_ru)}\n\n"
-        "Автоотправка на паузе, ничего не отправлено. "
+    sections = [
+        f"⚠️ Поставщик отказал — этот вариант поставки не подошёл. Заявка #{outcome.task_id}"
+    ]
+    identity = _watch_identity_line(outcome)
+    if identity:
+        sections.append(identity)
+    sections.append("Причина: " + _blocked_supplier_reason(summary))
+    detail = _summary_detail_text(summary, fallback=outcome.summary_ru)
+    if detail:
+        sections.append(detail)
+    sections.append(
+        "⏸ Автоотправка на паузе, ничего не отправлено. "
         "Можно поискать другого поставщика или продолжить вручную."
     )
+    return "\n\n".join(section for section in sections if section)
 
 
 def format_watch_1688_needs_manual_review_notification(
@@ -1015,23 +1086,36 @@ def format_watch_1688_needs_manual_review_notification(
     *,
     summary: Any,
 ) -> str:
-    suggested_reply = _authoritative_watch_draft_text(outcome.suggested_reply_zh)
-    if not suggested_reply:
-        suggested_reply = _summary_pending_reply_text(summary)
-    approval = (
-        "Ничего не отправлено. Проверьте черновик и отправьте его кнопкой "
-        f"«Отправить» или командой /reply {outcome.task_id}."
-        if suggested_reply
-        else "Ничего не отправлено: надёжного черновика пока нет."
-    )
-    return (
-        f"Заявка #{outcome.task_id}: переговоры требуют вашего участия.\n"
-        f"Поставщик: {_supplier_name_for_outcome(outcome)}\n"
-        f"Товар 1688: {_offer_id_for_outcome(outcome)}\n\n"
-        f"Ответ поставщика: {_clean_text(outcome.original_text)}\n\n"
-        f"Черновик ответа:\n{suggested_reply or 'пока нет'}\n\n"
-        f"{approval}"
-    )
+    draft_zh = _authoritative_watch_draft_text(outcome.suggested_reply_zh)
+    if not draft_zh:
+        draft_zh = _summary_pending_reply_text(summary)
+    draft_ru = _watch_draft_russian(outcome, draft_zh) if draft_zh else ""
+    supplier_message = _clean_text(outcome.original_text)
+    translation = _clean_text(outcome.translation_ru)
+
+    sections = [f"⚠️ Переговоры требуют твоего участия — заявка #{outcome.task_id}"]
+    identity = _watch_identity_line(outcome)
+    if identity:
+        sections.append(identity)
+    if supplier_message:
+        sections.append("💬 Его сообщение (кит.):\n" + supplier_message)
+        if translation:
+            sections.append("🌐 Перевод:\n" + translation)
+        elif contains_chinese(supplier_message):
+            sections.append(OLD_TRANSLATION_NOTE_RU)
+    if draft_zh:
+        sections.append("✍️ Черновик ответа (кит.):\n" + draft_zh)
+        if draft_ru:
+            sections.append("🌐 Перевод черновика:\n" + draft_ru)
+        elif contains_chinese(draft_zh):
+            sections.append(OLD_TRANSLATION_NOTE_RU)
+        sections.append(
+            "⏸ Ничего не отправлено. Проверь черновик и отправь его кнопкой "
+            f"«Отправить» или командой /reply {outcome.task_id}."
+        )
+    else:
+        sections.append("⏸ Ничего не отправлено: надёжного черновика пока нет.")
+    return "\n\n".join(section for section in sections if section)
 
 
 def format_watch_1688_waiting_supplier_notification(
@@ -1039,31 +1123,32 @@ def format_watch_1688_waiting_supplier_notification(
     *,
     summary: Any,
 ) -> str:
-    return (
-        f"Заявка #{outcome.task_id}: жду ответа поставщика.\n"
-        f"Поставщик: {_supplier_name_for_outcome(outcome)}\n"
-        f"Товар 1688: {_offer_id_for_outcome(outcome)}\n\n"
-        f"{_summary_detail_text(summary, fallback=outcome.summary_ru)}\n\n"
-        "Поставщику ничего не отправлял."
-    )
+    sections = [f"⏸ Жду ответа поставщика — заявка #{outcome.task_id}"]
+    identity = _watch_identity_line(outcome)
+    if identity:
+        sections.append(identity)
+    detail = _summary_detail_text(summary, fallback=outcome.summary_ru)
+    if detail:
+        sections.append(detail)
+    sections.append("Поставщику ничего не отправлял.")
+    return "\n\n".join(section for section in sections if section)
 
 
 def format_watch_1688_error_notification(outcome: Check1688ReplyOutcome) -> str:
-    supplier_line = f"Поставщик: {outcome.supplier_name}\n" if outcome.supplier_name else ""
-    offer_line = f"Товар 1688: {outcome.offer_id}\n" if outcome.offer_id else ""
-    return (
-        f"Заявка #{outcome.task_id}: не смог проверить чат поставщика в этот раз.\n"
-        f"{supplier_line}"
-        f"{offer_line}\n"
-        "Ничего не отправлено — попробую снова при следующей проверке.\n"
-        f"Техническая причина: {outcome.error or outcome.final_result}"
-    )
+    reason = str(outcome.error or outcome.final_result or "unknown").strip()
+    sections = ["⚠️ Не получилось: не смог проверить чат поставщика в этот раз."]
+    identity = _watch_identity_line(outcome)
+    if identity:
+        sections.append(identity)
+    sections.append("🔄 Ничего не отправлено — попробую снова при следующей проверке.")
+    sections.append(details_line(outcome.task_id, reason))
+    return "\n\n".join(section for section in sections if section)
 
 
 def format_watch_1688_empty_notification(*, task_id: int, notify_empty: int) -> str:
     return (
-        f"Заявка #{task_id}: поставщик ещё не ответил (проверил {notify_empty} раз).\n\n"
-        "Ничего не отправлено."
+        f"⏸ Поставщик ещё не ответил — заявка #{task_id}.\n\n"
+        f"Проверил {notify_empty} раз. Пока ничего не отправлено."
     )
 
 
@@ -1072,7 +1157,7 @@ def format_watch_1688_command_result(result: Watch1688CommandResult) -> str:
         return (
             f"Заявка #{result.task_id}: слежение включено.\n"
             "Буду проверять ответ поставщика и напишу, когда будет что показать. "
-            "Отправки без вашего подтверждения не будет."
+            "Отправки без твоего подтверждения не будет."
         )
 
     if result.status == "already_watched":
@@ -1126,7 +1211,9 @@ def format_watch_1688_status(watches: list[Any]) -> str:
         )
         if last_error:
             error_text, _, _ = _parse_watch_failure_state(last_error)
-            lines.append(f"Требует внимания (техническая причина): {error_text or last_error}")
+            mapped = human_error_pair(error_text or last_error)
+            reason_text = mapped[0] if mapped else (error_text or last_error)
+            lines.append(f"⚠️ Требует внимания: {reason_text}")
     return "\n".join(lines)
 
 
@@ -1257,7 +1344,8 @@ def _summary_detail_text(summary: Any, *, fallback: str | None = None) -> str:
         fallback_text = _clean_text(fallback)
         if fallback_text:
             lines.append(f"* {fallback_text}")
-    return "\n".join(lines) if lines else "* Пока нет сохранённых данных."
+    # UX-стандарт: пустых секций нет — без данных возвращаем пустую строку.
+    return "\n".join(lines)
 
 
 def _append_fact_line(lines: list[str], label: str, value: Any) -> None:
@@ -1336,13 +1424,27 @@ def _pending_draft_mapping(outcome: Check1688ReplyOutcome) -> dict[str, Any]:
     }
 
 
-def _draft_russian_parenthetical(outcome: Check1688ReplyOutcome, draft_zh: str) -> str:
-    """(перевод: «…») from the draft's own russian field, bound to these bytes.
+def _watch_draft_russian(outcome: Check1688ReplyOutcome, draft_zh: str) -> str:
+    """Сохранённый русский перевод черновика (UX-стандарт).
+
+    Приоритет: перевод, сделанный при создании черновика и сохранённый в
+    negotiation_messages.message_ru (приходит в outcome.draft_message_ru);
+    затем — bound pending_draft.russian из канонического состояния.
+    """
+
+    stored = str(getattr(outcome, "draft_message_ru", "") or "").strip()
+    if stored:
+        return stored
+    return _bound_draft_russian(outcome, draft_zh)
+
+
+def _bound_draft_russian(outcome: Check1688ReplyOutcome, draft_zh: str) -> str:
+    """Русский текст из канонического pending_draft, привязанный к этим байтам.
 
     The canonical pending_draft composes russian together with the chinese
     template, so its russian translates the draft by construction.  The
     normalized-key binding refuses a stale russian after the buyer edited the
-    draft text ([Изменить] flow): no parenthetical is safer than a wrong one.
+    draft text ([Изменить] flow): no translation is safer than a wrong one.
     """
 
     draft_zh = draft_zh or ""
@@ -1357,7 +1459,14 @@ def _draft_russian_parenthetical(outcome: Check1688ReplyOutcome, draft_zh: str) 
         return ""
     if _draft_normalized_key(chinese) != _draft_normalized_key(draft_zh):
         return ""
-    return f"\n(перевод: «{russian}»)"
+    return russian
+
+
+def _draft_russian_parenthetical(outcome: Check1688ReplyOutcome, draft_zh: str) -> str:
+    """Совместимый обёртка: «(перевод: «…»)» поверх _bound_draft_russian."""
+
+    russian = _bound_draft_russian(outcome, draft_zh)
+    return f"\n(перевод: «{russian}»)" if russian else ""
 
 
 def _summary_recommendation_text(summary: Any) -> str:

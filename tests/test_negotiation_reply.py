@@ -1983,7 +1983,7 @@ def test_negotiate_1688_handler_blocks_concurrent_browser_runs(monkeypatch):
         assert "Сейчас уже выполняется другая заявка" in second.answers[0][0]
         assert any(event.get("safe_guard_result") == "negotiation_already_running" for event in owner_log.events)
         assert first.answers
-        assert "сообщение отправлено поставщику" in first.answers[0][0]
+        assert "Отправлено поставщику" in first.answers[0][0]
 
     asyncio.run(run())
 
@@ -2228,7 +2228,13 @@ def test_format_negotiation_first_message_profile_busy_exact_text():
         )
     )
 
-    assert text == BROWSER_PROFILE_BUSY_MESSAGE
+    assert text == (
+        "⚠️ Не получилось: Браузер сейчас занят другой задачей.\n"
+        "\n"
+        "Подожди минуту и повтори.\n"
+        "\n"
+        "Детали: заявка #55 · причина: browser_profile_busy"
+    )
 
 
 def test_negotiation_check_handler_still_exists():
@@ -2721,7 +2727,7 @@ def test_check_1688_reply_handler_passes_force_modes(monkeypatch, command: str):
             }
         ]
         assert msg.answers
-        assert "переговоры только начинаются" in msg.answers[0][0]
+        assert "переговоры по заявке #72 только начинаются" in msg.answers[0][0]
         assert owner_log.events[-1]["metadata"]["force_reanalyze"] is True
         assert owner_log.events[-1]["metadata"]["no_message_sent"] is True
 
@@ -4002,10 +4008,10 @@ def test_send_1688_reply_fails_clearly_if_no_saved_suggestion_exists():
         text = format_send_1688_reply_result(outcome)
 
         assert outcome.final_result == "no_pending_reply"
-        assert "Заявка #72" in text
-        assert "свежего черновика нет" in text
-        assert "Сначала выполните /check 72" in text
-        assert "Ничего не отправлено." in text
+        assert "заявке #72" in text
+        assert "свежего черновика" in text
+        assert "Собери черновик: /check 72" in text
+        assert "Пока ничего не отправлено" in text
 
     asyncio.run(run())
 
@@ -4033,9 +4039,9 @@ def test_send_1688_reply_fails_clearly_if_suggestion_is_already_sent():
 
         assert outcome.final_result == "already_sent"
         assert outcome.sent_at == "2026-06-19T08:10:00+00:00"
-        assert "этот текст уже отправлен" in text
-        assert "этот текст уже отправлен" in text
-        assert "Ничего не отправлено." in text
+        assert "Этот текст по заявке #72 уже отправлен" in text
+        assert "повтор не делал" in text
+        assert "Пока ничего нового не отправлено." in text
 
     asyncio.run(run())
 
@@ -4061,7 +4067,7 @@ def test_send_1688_reply_fails_clearly_if_suggestion_is_empty():
         assert outcome.final_result == "empty_pending_reply"
         assert "сохранился пустым" in text
         assert "сохранился пустым" in text
-        assert "Ничего не отправлено." in text
+        assert "Собери черновик заново: /check 72" in text
 
     asyncio.run(run())
 
@@ -4243,8 +4249,8 @@ def test_send_1688_reply_handler_uses_saved_reply_without_generation_or_force(mo
         assert msg.answers
         text = msg.answers[0][0]
         assert "Заявка #72" in text
-        assert "сообщение отправлено поставщику" in text
-        assert "Отправленный текст:\napproved saved draft" in text
+        assert "Отправлено поставщику" in text
+        assert "💬 Сообщение (кит.):\napproved saved draft" in text
         assert owner_log.events[-1]["metadata"]["send_clicked"] is True
         assert owner_log.events[-1]["metadata"]["send_verified_by"] == "new_outgoing_contains_planned_message"
         assert owner_log.events[-1]["metadata"]["final_result"] == "sent"
@@ -4413,8 +4419,8 @@ def test_send_1688_reply_handler_allows_manual_send_while_auto_paused(monkeypatc
         assert msg.answers
         text = msg.answers[0][0]
         assert "Заявка #72" in text
-        assert "сообщение отправлено поставщику" in text
-        assert "Отправленный текст:\nmanual approved draft" in text
+        assert "Отправлено поставщику" in text
+        assert "💬 Сообщение (кит.):\nmanual approved draft" in text
         assert owner_log.events[-1]["safe_guard_result"] == "human_approved_send"
 
     asyncio.run(run())
@@ -4593,7 +4599,13 @@ def test_check_1688_reply_missing_supplier_chat_url(monkeypatch):
 
         assert outcome.final_result == "supplier_chat_url_missing"
         assert browser.read_calls == []
-        assert text == INVALID_SAVED_CHAT_URL_MESSAGE
+        assert text == (
+            "⚠️ Не получилось: У этой заявки ещё нет чата с поставщиком.\n"
+            "\n"
+            "Сначала отправь первое сообщение: /send_1688_initial <id>\n"
+            "\n"
+            "Детали: заявка #45 · причина: supplier_chat_url_missing"
+        )
         assert audit_payloads[-1]["supplier_chat_url"] is None
         assert audit_payloads[-1]["supplier_chat_url_raw_for_navigation"] is None
         assert audit_payloads[-1]["current_url_raw_host"] is None
@@ -4625,7 +4637,13 @@ def test_check_1688_reply_product_supplier_chat_url_is_rejected_before_browser(m
         assert outcome.final_result == "supplier_chat_url_invalid"
         assert outcome.error == "product_url"
         assert browser.read_calls == []
-        assert text == INVALID_SAVED_CHAT_URL_MESSAGE
+        assert text == (
+            "⚠️ Не получилось: Ссылка на чат с поставщиком не работает.\n"
+            "\n"
+            "Запусти восстановление ссылки: /repair_1688_chat_url <id>\n"
+            "\n"
+            "Детали: заявка #55 · причина: supplier_chat_url_invalid"
+        )
         assert audit_payloads[-1]["supplier_chat_url"] == product_url
         assert audit_payloads[-1]["supplier_chat_url_raw_for_navigation"] == product_url
         assert audit_payloads[-1]["current_url_raw_host"] == "detail.1688.com"
@@ -4675,7 +4693,13 @@ def test_check_1688_reply_profile_busy_maps_exact_result_and_audit(monkeypatch):
         assert outcome.profile_dir_lock_files == ("browser_profiles\\client_42\\lockfile",)
         assert outcome.matching_profile_process_count == 1
         assert outcome.browser_profile_busy is True
-        assert text == BROWSER_PROFILE_BUSY_MESSAGE
+        assert text == (
+            "⚠️ Не получилось: Браузер сейчас занят другой задачей.\n"
+            "\n"
+            "Подожди минуту и повтори.\n"
+            "\n"
+            "Детали: заявка #45 · причина: browser_profile_busy"
+        )
         assert len(browser.read_calls) == 1
         assert audit_payloads[-1]["final_result"] == "browser_profile_busy"
         assert audit_payloads[-1]["reason"] == "profile_already_open"
@@ -4782,9 +4806,9 @@ def test_check_1688_reply_valid_shell_without_contact_is_chat_not_loaded(monkeyp
         text = format_check_1688_reply_result(outcome)
 
         assert outcome.final_result == "chat_not_loaded"
-        assert "переписка ещё не догрузилась" in text
-        assert "переписка ещё не догрузилась" in text
-        assert "попробуйте ещё раз через минуту" in text
+        assert "Чат не открылся с первого раза." in text
+        assert "Попробуй ещё раз через пару минут." in text
+        assert "причина: chat_not_loaded" in text
         assert audit_payloads[-1]["final_result"] == "chat_not_loaded"
         assert audit_payloads[-1]["read_only_result"] == "chat_not_loaded"
         assert audit_payloads[-1]["strict_chat_url_valid"] is True
@@ -5907,7 +5931,8 @@ def test_check_1688_reply_feedback_rating_widget_alone_is_no_new_reply(monkeypat
 
         assert outcome.final_result == "no_new_reply"
         assert outcome.original_text is None
-        assert "переговоры только начинаются" in text
+        assert "переговоры по заявке #" in text
+        assert "только начинаются" in text
         assert marker not in text
         assert audit_payloads[-1]["incoming_candidates_count"] == 0
         assert audit_payloads[-1]["read_only_real_supplier_message_count"] == 0

@@ -526,7 +526,7 @@ async def test_watcher_never_calls_send_service_even_when_legacy_auto_flag_is_se
         )
         assert status == "needs_approval"
         # 3a-1b: client-facing RU text replaced the English service wording.
-        assert "Ничего не отправлено" in text
+        assert "Пока ничего не отправлено" in text
 
 
 @_run_async
@@ -987,7 +987,7 @@ async def test_verified_initial_send_handler_uses_real_outcome_without_private_a
     await bot_module.send_1688_initial_handler(FakeMessage())  # type: ignore[arg-type]
 
     assert lease.released is True
-    assert answers and "сообщение отправлено поставщику" in answers[-1]
+    assert answers and "Отправлено поставщику" in answers[-1]
     assert "private-chat" not in answers[-1]
     audit_text = repr(audit_calls[-1])
     for secret in (

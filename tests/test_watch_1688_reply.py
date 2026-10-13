@@ -1833,10 +1833,10 @@ def test_guard_blocked_send_result_formats_safe_user_message() -> None:
 
     text = bot_module.format_send_1688_reply_result(outcome)
 
-    assert "Заявка #45" in text
-    assert "отправка отменена" in text
-    assert "заявка уже остановлена или автоответы выключены." in text
+    assert "⏸ Отправка отменена — заявка уже остановлена или автоответы выключены." in text
+    assert "заявка #45" in text
     assert "Ничего не отправлено." in text
+    assert "причина: stopped_before_send" in text
 
 
 def test_max_active_1688_watch_per_user_defaults_to_3(monkeypatch) -> None:
@@ -2434,7 +2434,8 @@ def test_watch_profile_lock_blocks_manual_send_without_starting_browser() -> Non
         assert outcome.error == "profile_lock_busy"
         assert outcome.browser_profile_busy is True
         assert sender.calls == []
-        assert "Бот сейчас проверяет этого поставщика. Попробуй ещё раз через минуту." in text
+        assert "Бот сейчас проверяет этого поставщика." in text
+        assert "Подожди минуту и повтори." in text
 
         checker.release.set()
         await watch_task
@@ -2613,8 +2614,8 @@ def test_background_watcher_no_contact_selected_transient_does_not_send_no_new_r
         assert store.watches[0].consecutive_empty_checks == 0
         assert len(bot.messages) == 1
         text = bot.messages[0]["text"]
-        assert "не смог проверить чат поставщика" in text
-        assert "Техническая причина: current_contact_not_selected" in text
+        assert "Не получилось: не смог проверить чат поставщика в этот раз." in text
+        assert "причина: current_contact_not_selected" in text
         assert "No new supplier reply yet" not in text
         assert "Ничего не отправлено — попробую снова при следующей проверке." in text
 
@@ -3072,11 +3073,12 @@ def test_background_watcher_reply_found_sends_one_telegram_notification() -> Non
         assert result.notification_count == 1
         assert len(bot.messages) == 1
         text = bot.messages[0]["text"]
-        assert "Поставщик ответил по заявке #45 (SupplierX, товар 789)." in text
-        assert "Ответ поставщика:" in text
-        assert "Перевод:" in text
-        assert "Кратко:" in text
-        assert "Черновик вашего ответа:" in text
+        assert "🔔 Поставщик ответил — заявка #45" in text
+        assert "🏪 SupplierX · 📦 товар 789" in text
+        assert "💬 Его сообщение (кит.):" in text
+        assert "🌐 Перевод:" in text
+        assert "🧠 Кратко:" in text
+        assert "✍️ Черновик ответа (кит.):" in text
         assert "Пока ничего не отправлено." in text
         assert store.mark_notified_calls == [{"watch_id": 1, "supplier_message_hash": "reply-hash-1"}]
         assert store.watches[0].consecutive_empty_checks == 0
@@ -3122,8 +3124,8 @@ def test_background_watcher_reply_found_can_save_suggested_reply_without_supplie
             }
         ]
         assert len(bot.messages) == 1
-        assert "Черновик вашего ответа:" in bot.messages[0]["text"]
-        assert "Ничего не отправлено" in bot.messages[0]["text"]
+        assert "✍️ Черновик ответа (кит.):" in bot.messages[0]["text"]
+        assert "Пока ничего не отправлено" in bot.messages[0]["text"]
 
     asyncio.run(run())
 
@@ -3226,8 +3228,8 @@ def test_background_watcher_auto_disabled_reply_found_keeps_existing_draft_behav
         assert result.needs_approval_count == 0
         assert checker.calls == [_check_call()]
         assert len(bot.messages) == 1
-        assert "Черновик вашего ответа:" in bot.messages[0]["text"]
-        assert "Ничего не отправлено" in bot.messages[0]["text"]
+        assert "✍️ Черновик ответа (кит.):" in bot.messages[0]["text"]
+        assert "Пока ничего не отправлено" in bot.messages[0]["text"]
         assert store.mark_notified_calls == [{"watch_id": 1, "supplier_message_hash": "reply-hash-1"}]
 
     asyncio.run(run())
@@ -3263,7 +3265,7 @@ def test_background_watcher_fails_closed_when_canonical_state_is_unavailable() -
         assert pause_calls[0]["negotiation_status"] == "canonical_state_unavailable"
         text = bot.messages[0]["text"]
         assert "canonical negotiation state" not in text
-        assert "Ничего не отправлено" in text
+        assert "Пока ничего не отправлено" in text
         assert "STALE_DRAFT_SHOULD_NOT_APPEAR" not in text
         assert "/reply" not in text
 
@@ -3301,7 +3303,7 @@ def test_background_watcher_pauses_auto_when_canonical_status_is_invalid() -> No
         assert pause_calls[0]["negotiation_status"] == "canonical_status_invalid"
         text = bot.messages[0]["text"]
         assert "canonical negotiation status" not in text
-        assert "Ничего не отправлено" in text
+        assert "Пока ничего не отправлено" in text
         assert "STALE_DRAFT_SHOULD_NOT_APPEAR" not in text
         assert "/reply" not in text
 
@@ -3339,7 +3341,7 @@ def test_background_watcher_uses_canonical_conflict_and_deferred_operational_out
 
         assert conflict_result.needs_approval_count == 1
         assert pause_calls[0]["negotiation_status"] == "canonical_conflict"
-        assert "требуют вашего участия" in conflict_bot.messages[0]["text"]
+        assert "требуют твоего участия" in conflict_bot.messages[0]["text"]
 
         deferred_store = FakeWatchStore([_watch()])
         deferred_summary = FakeNegotiationSummaryService(
@@ -3362,7 +3364,7 @@ def test_background_watcher_uses_canonical_conflict_and_deferred_operational_out
         deferred_result = await deferred_service.run_once(bot=deferred_bot)
 
         assert deferred_result.needs_approval_count == 0
-        assert "жду ответа поставщика" in deferred_bot.messages[0]["text"]
+        assert "Жду ответа поставщика" in deferred_bot.messages[0]["text"]
         assert "Поставщику ничего не отправлял." in deferred_bot.messages[0]["text"]
 
         actionable_store = FakeWatchStore([_watch()])
@@ -3421,7 +3423,7 @@ def test_background_watcher_needs_review_with_aggressive_flag_still_does_not_sen
         assert result.auto_sent_count == 0
         assert result.needs_approval_count == 1
         assert pause_calls == []
-        assert "Ничего не отправлено — черновик ждёт подтверждения кнопкой ниже." in bot.messages[0]["text"]
+        assert "Пока ничего не отправлено — черновик ждёт подтверждения кнопкой ниже." in bot.messages[0]["text"]
 
     asyncio.run(run())
 
@@ -3639,11 +3641,10 @@ def test_background_watcher_paused_auto_task_does_not_call_send_service() -> Non
         assert sender.calls == []
         assert len(bot.messages) == 1
         assert bot.messages[0]["text"] == (
-            "Заявка #45: автоотправка поставлена на паузу — нужно ваше решение.\n"
-            "Поставщик: SupplierX\n"
-            "Товар 1688: 789\n\n"
-            "Причина: summary.status=ready_for_user_decision\n\n"
-            "Ничего не отправлено. Выполните /check, чтобы получить свежий разбор и черновик."
+            "⏸ Автоотправка на паузе — нужно твоё решение. Заявка #45\n\n"
+            "🏪 SupplierX · 📦 товар 789\n\n"
+            "Ничего не отправлено. Запусти проверку: /check 45 — пришлю свежий разбор и черновик.\n\n"
+            "Детали: заявка #45 · причина: summary.status=ready_for_user_decision"
         )
         assert store.mark_notified_calls == [{"watch_id": 1, "supplier_message_hash": "reply-hash-paused"}]
 
@@ -4875,8 +4876,8 @@ def test_reply_notification_appends_draft_russian_translation() -> None:
 
     text = format_watch_1688_reply_notification(_outcome_with_pending_draft())
 
-    assert "Черновик вашего ответа:" in text
-    assert f"{_ZH_DRAFT}\n(перевод: «{_RU_DRAFT}»)" in text
+    assert "✍️ Черновик ответа (кит.):" in text
+    assert f"✍️ Черновик ответа (кит.):\n{_ZH_DRAFT}\n\n🌐 Перевод черновика:\n{_RU_DRAFT}" in text
 
 
 def test_needs_approval_notification_appends_draft_russian_translation() -> None:
@@ -4890,7 +4891,7 @@ def test_needs_approval_notification_appends_draft_russian_translation() -> None
         reason="automatic sending is disabled",
     )
 
-    assert f"{_ZH_DRAFT}\n(перевод: «{_RU_DRAFT}»)" in text
+    assert f"✍️ Черновик ответа (кит.):\n{_ZH_DRAFT}\n\n🌐 Перевод черновика:\n{_RU_DRAFT}" in text
 
 
 def test_notifications_skip_translation_after_draft_edit() -> None:
@@ -5021,7 +5022,7 @@ def test_two_night_replies_deliver_one_bundled_digest_with_button_rows(monkeypat
         assert len(bot.messages) == 1
         text = bot.messages[0]["text"]
         assert "Доброе утро! Новых ответов поставщиков за ночь: 2." in text
-        assert "заявке #45" in text and "заявке #46" in text
+        assert "заявка #45" in text and "заявка #46" in text
 
         markup = bot.messages[0]["kwargs"]["reply_markup"]
         rows = markup.inline_keyboard

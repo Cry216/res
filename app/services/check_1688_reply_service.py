@@ -27,6 +27,7 @@ from app.db.repositories import (
     get_pending_1688_reply_suggestion,
     save_negotiation_check_context,
     save_negotiation_memory,
+    save_negotiation_message,
     save_pending_1688_reply_suggestion,
     validate_pending_1688_reply_suggestion,
 )
@@ -324,6 +325,8 @@ class Check1688ReplyOutcome:
     canonical_state: NegotiationMemory | None = None
     read_only_note: str | None = None
     draft_already_sent: bool = False
+    # UX-стандарт: русский перевод черновика ответа (снимок на момент создания).
+    draft_message_ru: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -932,8 +935,9 @@ class Check1688ReplyService:
                     suggested_reply_zh = draft_selection.suggested_reply_zh
                     draft_explanation_ru = draft_selection.draft_preview_ru
                     suggested_reply_saved = False
+                    draft_message_ru = ""
                     if (brain_result.semantic_changed or draft_refresh_needed) and suggested_reply_zh:
-                        suggested_reply_saved = await self._save_pending_suggested_reply(
+                        suggested_reply_saved, draft_message_ru = await self._save_pending_suggested_reply(
                             task=task,
                             task_id=task_id,
                             telegram_user_id=telegram_user_id,
@@ -1035,6 +1039,7 @@ class Check1688ReplyService:
                         suggested_reply_failed=draft_selection.suggested_reply_failed,
                         check_context_saved=check_context_saved,
                         suggested_reply_saved=suggested_reply_saved,
+                        draft_message_ru=draft_message_ru or None,
                         draft_already_sent=draft_selection.draft_already_sent,
                         browser_started=bool(getattr(read_result, "browser_started", False)),
                         force_reanalyze=force_reanalyze,
@@ -1135,8 +1140,9 @@ class Check1688ReplyService:
             )
             supplier_messages_payload = _supplier_messages_payload(incoming_candidates)
             suggested_reply_saved = False
+            draft_message_ru = ""
             if draft_selection.suggested_reply_zh:
-                suggested_reply_saved = await self._save_pending_suggested_reply(
+                suggested_reply_saved, draft_message_ru = await self._save_pending_suggested_reply(
                     task=task,
                     task_id=task_id,
                     telegram_user_id=telegram_user_id,
@@ -1242,6 +1248,7 @@ class Check1688ReplyService:
                 suggested_reply_failed=suggested_reply_failed,
                 check_context_saved=check_context_saved,
                 suggested_reply_saved=suggested_reply_saved,
+                draft_message_ru=draft_message_ru or None,
                 draft_already_sent=draft_selection.draft_already_sent,
                 browser_started=bool(getattr(read_result, "browser_started", False)),
                 force_reanalyze=force_reanalyze,
@@ -2008,7 +2015,7 @@ class Check1688ReplyService:
         saver = self._suggested_reply_saver
         if saver is None:
             if not isinstance(task, NegotiationTask):
-                return False
+                return False, ""
             saver = save_pending_1688_reply_suggestion
 
         source_provenance = _pending_source_provenance(task)
@@ -2033,8 +2040,62 @@ class Check1688ReplyService:
             payload = await saver(**save_kwargs)
         except Exception as exc:
             logger.warning("check_1688_reply_pending_suggestion_save_failed task_id=%s error=%s", task_id, sanitize_error(exc))
-            return False
-        return bool(payload)
+            return False, ""
+        if not payload:
+            return False, ""
+        draft_message_ru = await self._translate_and_store_draft_ru(
+            task_id=task_id,
+            telegram_user_id=telegram_user_id,
+            draft_zh=suggested_reply_text,
+        )
+        return True, draft_message_ru
+
+    async def _translate_and_store_draft_ru(
+        self,
+        *,
+        task_id: int,
+        telegram_user_id: int,
+        draft_zh: str,
+    ) -> str:
+        """UX-стандарт: перевод черновика один раз при создании (TranslationService).
+
+        Результат сохраняется в negotiation_messages.message_ru; если перевод
+        не удался — возвращается пустая строка, секцию перевода форматтер не
+        показывает. Неудача хранения перевода не ломает уже сохранённый черновик.
+        """
+
+        draft_text = str(draft_zh or "").strip()
+        if not draft_text:
+            return ""
+        try:
+            translated = await self._translation.translate_supplier_message_async(draft_text)
+        except Exception as exc:
+            logger.warning(
+                "check_1688_reply_draft_translation_failed task_id=%s error=%s",
+                task_id,
+                sanitize_error(exc),
+            )
+            return ""
+        draft_ru = str(getattr(translated, "translated_text", None) or "").strip() if translated is not None else ""
+        if not draft_ru:
+            return ""
+        try:
+            await save_negotiation_message(
+                task_id=task_id,
+                telegram_user_id=telegram_user_id,
+                direction="outgoing",
+                message_type="draft_reply",
+                message_zh=draft_text,
+                message_ru=draft_ru,
+                status="draft",
+            )
+        except Exception as exc:
+            logger.warning(
+                "check_1688_reply_draft_translation_store_failed task_id=%s error=%s",
+                task_id,
+                sanitize_error(exc),
+            )
+        return draft_ru
 
     async def _load_valid_pending_suggested_reply_text(
         self,

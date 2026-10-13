@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -30,9 +31,13 @@ from app.services.check_1688_reply_service import (
     _text_matches_any_sent_outbound,
 )
 from app.services.negotiation_send_policy import evaluate_1688_send_policy
+from app.services.security.sanitizer import sanitize_error
+from app.services.supplier_chat.translation_service import TranslationService
 from app.services.supplier_message_planner import parse_strict_1688_product_identity
 from app.services.user_1688_session_service import is_production_uc_verified
 
+
+logger = logging.getLogger(__name__)
 
 _EXACT_OUTGOING_VERIFICATION_METHOD = "new_outgoing_contains_planned_message"
 
@@ -60,6 +65,9 @@ class Send1688ReplyOutcome:
     profile_dir_lock_files: tuple[str, ...] = ()
     matching_profile_process_count: int = 0
     browser_profile_busy: bool = False
+    # UX-стандарт: русский перевод отправленного текста, сделанный один раз
+    # при подтверждении отправки. Пустая строка — секцию перевода не показывать.
+    sent_translation_ru: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,7 +145,9 @@ class Send1688ReplyService:
         reconciliation_marker: Any | None = None,
         profile_lock_acquirer: Any | None = None,
         profile_lock_wait_seconds: float = 1.0,
+        translation_service: TranslationService | None = None,
     ) -> None:
+        self._translation = translation_service or TranslationService()
         self._pending_loader = pending_loader or get_pending_1688_reply_suggestion
         self._sender = sender or UcSaved1688ReplySender()
         self._sent_marker = sent_marker or mark_pending_1688_reply_sent
@@ -515,6 +525,7 @@ class Send1688ReplyService:
                 final_result="sent",
                 sent=True,
                 message=pending_reply_text,
+                sent_translation_ru=await self._sent_reply_translation_ru(pending_reply_text),
                 sent_at=str(marked.get("sent_at") or sent_at.isoformat()),
                 pending_reply_text=pending_reply_text,
                 pending_reply_hash=pending_reply_hash,
@@ -547,6 +558,27 @@ class Send1688ReplyService:
         finally:
             if profile_lock is not None:
                 profile_lock.release()
+
+    async def _sent_reply_translation_ru(self, sent_text: str) -> str:
+        """UX-стандарт: перевод отправленного текста один раз при подтверждении отправки.
+
+        Перевод кладётся в outcome.sent_translation_ru; пустая строка означает,
+        что секцию перевода показывать не нужно. Перевод не может сорвать
+        подтверждённую отправку — любые ошибки глушатся с журналом.
+        """
+
+        clean_text = str(sent_text or "").strip()
+        if not clean_text:
+            return ""
+        try:
+            translated = await self._translation.translate_supplier_message_async(clean_text)
+        except Exception as exc:
+            logger.warning(
+                "send_1688_reply_translation_failed error=%s",
+                sanitize_error(exc),
+            )
+            return ""
+        return str(getattr(translated, "translated_text", None) or "").strip() if translated is not None else ""
 
     async def preflight_latest_pending_reply(
         self,

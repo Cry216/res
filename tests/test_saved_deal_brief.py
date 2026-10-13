@@ -359,11 +359,11 @@ def test_no_new_reply_without_canonical_state_fails_closed_without_writes() -> N
 
     text = format_check_1688_reply_result(outcome)
 
-    assert "переговоры только начинаются" in text
+    assert "переговоры по заявке #2 только начинаются" in text
     assert STALE_DRAFT not in text
     assert "/reply" not in text
     assert task.__dict__ == before
-    assert "Ничего не отправлено." in text
+    assert "Пока ничего не отправлено" in text
 
 
 def test_no_new_reply_without_saved_context_keeps_existing_fallback() -> None:
@@ -382,6 +382,6 @@ def test_no_new_reply_without_saved_context_keeps_existing_fallback() -> None:
 
     text = format_check_1688_reply_result(outcome)
 
-    assert "переговоры только начинаются" in text
+    assert "переговоры по заявке #2 только начинаются" in text
     assert "/check 2" in text
     assert "/reply" not in text

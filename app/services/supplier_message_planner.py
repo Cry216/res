@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
@@ -39,6 +39,11 @@ class SupplierMessagePlan:
     reasoning_summary: str
     messages_to_send: list[str]
     warnings: list[str]
+    # UX-стандарт: статический русский перевод сообщений из messages_to_send
+    # (docs/UX_STANDARD.md: «шаблоны планировщика известны → статический русский
+    # перевод шаблона»). Собирается тем же планировщиком без API; пуст, если
+    # китайского шаблона нет.
+    messages_to_send_ru: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -50,6 +55,7 @@ class SupplierMessagePlan:
             "reasoning_summary": self.reasoning_summary,
             "messages_to_send": list(self.messages_to_send),
             "warnings": list(self.warnings),
+            "messages_to_send_ru": list(self.messages_to_send_ru),
         }
 
 
@@ -96,6 +102,7 @@ class SupplierMessagePlanner:
                 duplicate_risk=duplicate_risk,
                 reasoning_summary="The instruction asks for a risky action or uses aggressive wording.",
                 messages_to_send=[draft],
+                messages_to_send_ru=[_generic_product_availability_message_ru()],
                 warnings=warnings + ["Planner requires human review before contacting the supplier."],
             )
 
@@ -109,6 +116,7 @@ class SupplierMessagePlanner:
                 duplicate_risk=duplicate_risk,
                 reasoning_summary="The instruction is unclear, so the planner prepared a safe draft only.",
                 messages_to_send=[draft],
+                messages_to_send_ru=[_generic_product_availability_message_ru()],
                 warnings=warnings + ["Instruction is unclear; browser sending was not started."],
             )
 
@@ -122,6 +130,7 @@ class SupplierMessagePlanner:
                 duplicate_risk=duplicate_risk,
                 reasoning_summary="Greeting-only first contact should still ask one useful availability question.",
                 messages_to_send=[message],
+                messages_to_send_ru=[_generic_product_availability_message_ru()],
                 warnings=warnings,
             )
 
@@ -140,6 +149,7 @@ class SupplierMessagePlanner:
                 duplicate_risk=duplicate_risk,
                 reasoning_summary="No clear supplier questions were detected, so this is a draft only.",
                 messages_to_send=[message],
+                messages_to_send_ru=[_generic_product_availability_message_ru()],
                 warnings=warnings + ["No clear business question detected."],
             )
 
@@ -165,6 +175,7 @@ class SupplierMessagePlanner:
             reasoning = "First supplier contact; related questions are combined into one concise Chinese message."
 
         messages = _limit_messages(messages)
+        messages_ru = _limit_messages(_build_plan_messages_ru(topics, quantity, strategy))
         return SupplierMessagePlan(
             send_allowed=True,
             message_strategy=strategy,
@@ -174,6 +185,7 @@ class SupplierMessagePlanner:
             reasoning_summary=reasoning,
             messages_to_send=messages,
             warnings=warnings,
+            messages_to_send_ru=messages_ru,
         )
 
 
@@ -818,3 +830,216 @@ def _unique_texts(values: list[str]) -> list[str]:
 
 def _limit_messages(messages: list[str]) -> list[str]:
     return [message for message in messages if message][:2]
+
+
+def _build_plan_messages_ru(
+    topics: list[Topic],
+    quantity: str | None,
+    strategy: MessageStrategy,
+) -> list[str]:
+    """Русский зеркальный сборщик для сообщений из plan_first_contact."""
+
+    if strategy == "two_step_message":
+        return _split_into_two_messages_ru(topics, quantity)
+    return [_build_single_message_ru(topics, quantity)]
+
+
+def _generic_product_availability_message_ru() -> str:
+    return "Здравствуйте, этот товар ещё можно заказать?"
+
+
+def _build_single_message_ru(topics: list[Topic], quantity: str | None) -> str:
+    """Дословное русское зеркало _build_single_message (те же ветки и порядок)."""
+
+    clauses: list[str] = ["Здравствуйте, я заинтересовался этим товаром."]
+
+    pricing_questions: list[str] = []
+    if "price" in topics:
+        if quantity:
+            pricing_questions.append(f"сколько будет стоить заказ из {quantity} шт.")
+        else:
+            pricing_questions.append("сколько стоит товар")
+    if "moq" in topics:
+        pricing_questions.append("какой минимальный заказ")
+    if "discount" in topics:
+        pricing_questions.append("возможна ли скидка при долгосрочном сотрудничестве")
+    if pricing_questions:
+        clauses.append("Подскажите, " + ", ".join(pricing_questions) + ".")
+
+    info_items: list[str] = []
+    if "photos_video" in topics:
+        info_items.append("реальные фото/видео")
+    if "carton_dimensions" in topics:
+        info_items.append("размеры упаковки")
+    if "carton_weight" in topics:
+        info_items.append("вес брутто")
+    if "pieces_per_carton" in topics:
+        info_items.append("количество штук в коробке")
+    if "carton" in topics and not any(
+        topic in topics for topic in ("carton_dimensions", "carton_weight", "pieces_per_carton")
+    ):
+        info_items.append("состояние внешней коробки")
+    if "material" in topics:
+        info_items.append("материал")
+    if "weight" in topics and "carton_weight" not in topics:
+        info_items.append("вес одной штуки")
+    if "colors_sizes" in topics:
+        info_items.append("доступные цвета/размеры")
+    if "certificates" in topics:
+        info_items.append("сертификаты и протоколы проверки качества")
+    if info_items:
+        clauses.append(f"Можете предоставить {_join_ru_items(info_items)}?")
+
+    final_questions: list[str] = []
+    if "sample" in topics:
+        final_questions.append("можно ли сначала купить образец")
+    if "custom_logo" in topics:
+        final_questions.append("делаете ли вы товары с логотипом на заказ")
+    if "neutral_packaging" in topics:
+        final_questions.append("возможна ли нейтральная упаковка")
+    if "production_time" in topics:
+        final_questions.append("какой срок производства")
+    if "shipping" in topics:
+        final_questions.append("опишите способы доставки, примерные сроки и стоимость доставки")
+    if "warranty" in topics:
+        final_questions.append("как решаются вопросы с качеством")
+    if final_questions:
+        clauses.append("Кроме того, " + ", ".join(final_questions) + ".")
+
+    if "shipping_to_kazakhstan" in topics:
+        clauses.append("Можете ли вы отправить товар в Казахстан?")
+    if "shipping_method" in topics:
+        if "shipping_to_kazakhstan" in topics:
+            clauses.append("Если да — какой способ доставки вы обычно используете?")
+        else:
+            clauses.append("Какой способ доставки вы обычно используете?")
+    if "delivery_time" in topics and "shipping_cost" in topics:
+        clauses.append("Сколько займёт доставка и сколько она стоит?")
+    elif "delivery_time" in topics:
+        clauses.append("Сколько займёт доставка?")
+    elif "shipping_cost" in topics:
+        clauses.append("Сколько примерно стоит доставка?")
+
+    if "packaging" in topics and "transport_protection" in topics:
+        clauses.append(
+            "Кроме того, в какую упаковку вы обычно упаковываете товар "
+            "и насколько надёжно он защищён при перевозке?"
+        )
+    elif "packaging" in topics:
+        clauses.append("Кроме того, в какую упаковку вы обычно упаковываете товар?")
+    elif "transport_protection" in topics:
+        clauses.append(
+            "Кроме того, насколько надёжно товар защищён при перевозке и не повредится ли он?"
+        )
+
+    return _finalize_message_ru(" ".join(clauses))
+
+
+def _build_compressed_message_ru(topics: list[Topic], quantity: str | None) -> str:
+    """Дословное русское зеркало _build_compressed_message."""
+
+    price_part = f"цена при заказе {quantity} шт." if quantity else "цена"
+    core_items: list[str] = []
+    if "price" in topics:
+        core_items.append(price_part)
+    if "moq" in topics:
+        core_items.append("MOQ")
+    if "discount" in topics:
+        core_items.append("скидка при долгосрочном сотрудничестве")
+    if "production_time" in topics:
+        core_items.append("срок производства")
+    if "shipping" in topics:
+        core_items.append("способ доставки, сроки и стоимость")
+    if "shipping_to_kazakhstan" in topics:
+        core_items.append("возможность отправки в Казахстан")
+    if "shipping_method" in topics:
+        core_items.append("способ доставки")
+    if "delivery_time" in topics:
+        core_items.append("срок доставки")
+    if "shipping_cost" in topics:
+        core_items.append("стоимость доставки")
+
+    provide_items: list[str] = []
+    if "photos_video" in topics:
+        provide_items.append("реальные фото/видео")
+    if "packaging" in topics:
+        provide_items.append("тип упаковки")
+    if "carton_dimensions" in topics:
+        provide_items.append("размеры упаковки")
+    if "carton_weight" in topics:
+        provide_items.append("вес брутто")
+    if "pieces_per_carton" in topics:
+        provide_items.append("количество штук в коробке")
+    if "carton" in topics and not any(
+        topic in topics for topic in ("carton_dimensions", "carton_weight", "pieces_per_carton")
+    ):
+        provide_items.append("состояние внешней коробки")
+    if "transport_protection" in topics:
+        provide_items.append("защита при перевозке и риск повреждения")
+    if "material" in topics:
+        provide_items.append("материал")
+    if "weight" in topics and "carton_weight" not in topics:
+        provide_items.append("вес одной штуки")
+    if "colors_sizes" in topics:
+        provide_items.append("цвета/размеры")
+    if "sample" in topics:
+        provide_items.append("образец")
+    if "custom_logo" in topics:
+        provide_items.append("логотип на заказ")
+    if "neutral_packaging" in topics:
+        provide_items.append("нейтральная упаковка")
+    if "certificates" in topics:
+        provide_items.append("сертификаты и протоколы проверки")
+    if "warranty" in topics:
+        provide_items.append("порядок решения вопросов по качеству")
+
+    message = "Здравствуйте, я заинтересовался этим товаром."
+    if core_items:
+        message += f" Подтвердите, пожалуйста: {_join_ru_items(core_items)}."
+    if provide_items:
+        message += f" Можете подтвердить или предоставить {_join_ru_items(provide_items)}?"
+    return _finalize_message_ru(message)
+
+
+def _split_into_two_messages_ru(topics: list[Topic], quantity: str | None) -> list[str]:
+    """Дословное русское зеркало _split_into_two_messages."""
+
+    first_topics = [
+        topic
+        for topic in topics
+        if topic
+        in {
+            "price",
+            "moq",
+            "discount",
+            "photos_video",
+            "packaging",
+            "carton",
+            "carton_dimensions",
+            "carton_weight",
+            "pieces_per_carton",
+            "transport_protection",
+            "sample",
+        }
+    ]
+    second_topics = [topic for topic in topics if topic not in first_topics]
+    if not second_topics:
+        return [_build_compressed_message_ru(topics, quantity)]
+    return [
+        _build_compressed_message_ru(first_topics, quantity),
+        _build_compressed_message_ru(second_topics, None),
+    ]
+
+
+def _finalize_message_ru(message: str) -> str:
+    cleaned = re.sub(r"\s+", " ", message).strip()
+    if cleaned and not cleaned.endswith((".", "!", "?")):
+        cleaned += "."
+    return cleaned
+
+
+def _join_ru_items(items: list[str]) -> str:
+    unique = _unique_texts(items)
+    if len(unique) <= 1:
+        return unique[0] if unique else ""
+    return ", ".join(unique[:-1]) + " и " + unique[-1]

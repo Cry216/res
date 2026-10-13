@@ -523,7 +523,7 @@ def test_second_consecutive_failure_pushes_then_stays_silent(monkeypatch) -> Non
     assert second.error_notification_count == 1
     assert len(bot.messages) == 1
     assert "не смог проверить чат поставщика" in bot.messages[0]["text"]
-    assert "Техническая причина: reconnect_visible" in bot.messages[0]["text"]
+    assert "причина: reconnect_visible" in bot.messages[0]["text"]
 
     third = asyncio.run(service.run_once(bot=bot))
 

@@ -182,7 +182,7 @@ def test_product_url_still_reaches_first_message_service(monkeypatch) -> None:
         "https://detail.1688.com/offer/1050894560182.html"
         "?spm=a26352.13672862.offerlist.0"
     )
-    assert any("Заявка #999" in answer for answer in answers)
+    assert any("заявка #999" in answer for answer in answers)
 
 
 def test_new_with_ranking_url_is_rejected_and_no_task_is_created(monkeypatch) -> None:

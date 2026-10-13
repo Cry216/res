@@ -97,11 +97,9 @@ def format_1688_deal_brief(outcome: object, *, include_event_header: bool = True
         )
 
     task_id = _integer(getattr(outcome, "task_id", 0))
-    translation = _text(getattr(outcome, "translation_ru", None), limit=700) or "Пока нет данных"
-    change_summary = (
-        _text(getattr(outcome, "summary_ru", None), limit=500)
-        or _text(getattr(outcome, "reasoning_summary", None), limit=500)
-        or "Пока нет данных"
+    translation = _text(getattr(outcome, "translation_ru", None), limit=700)
+    change_summary = _text(getattr(outcome, "summary_ru", None), limit=500) or _text(
+        getattr(outcome, "reasoning_summary", None), limit=500
     )
     known_lines = _known_fact_lines(
         getattr(outcome, "known_facts", None),
@@ -109,8 +107,8 @@ def format_1688_deal_brief(outcome: object, *, include_event_header: bool = True
     )
     missing_lines = _missing_fact_lines(getattr(outcome, "missing_fields", None))
     risk_lines = _risk_lines(getattr(outcome, "risk_notes", None))
-    recommendation = _text(getattr(outcome, "recommended_next_step_ru", None), limit=500) or "Пока нет данных"
-    draft_zh = _text(getattr(outcome, "suggested_reply_zh", None), limit=800) or "Пока нет данных"
+    recommendation = _text(getattr(outcome, "recommended_next_step_ru", None), limit=500)
+    draft_zh = _text(getattr(outcome, "suggested_reply_zh", None), limit=800)
     exact_preview_ru = (
         _text(getattr(outcome, "draft_preview_ru", None), limit=800)
         if getattr(outcome, "draft_preview_status", None) == "persisted_exact"
@@ -127,28 +125,33 @@ def format_1688_deal_brief(outcome: object, *, include_event_header: bool = True
             recommendation=getattr(outcome, "recommended_next_step_ru", None),
         )
 
-    body = (
-        f"Поставщик ответил — заявка #{task_id}\n\n"
-        "Ответ поставщика на русском:\n"
-        f"{translation}\n\n"
-        "Что изменилось:\n"
-        f"{change_summary}\n\n"
-        "Известно:\n"
-        f"{known_lines}\n\n"
-        "Неизвестно / нужно дожать:\n"
-        f"{missing_lines}\n\n"
-        "Риски:\n"
-        f"{risk_lines}\n\n"
-        "Рекомендуемое действие:\n"
-        f"{recommendation}\n\n"
-        f"{draft_heading}\n"
-        f"{draft_ru}\n\n"
-        "Сообщение поставщику на китайском:\n"
-        f"{draft_zh}"
-    )
+    # UX-стандарт: пустых секций нет, эмодзи-словарь фиксирован.
+    sections: list[str] = []
+    if include_event_header:
+        sections.append(f"🔔 Поставщик ответил — заявка #{task_id}")
+    if translation:
+        sections.append("🌐 Ответ поставщика:\n" + translation)
+    if change_summary:
+        sections.append("🧠 Что изменилось:\n" + change_summary)
+    if known_lines:
+        sections.append("Что удалось узнать:\n" + known_lines)
+    if missing_lines:
+        sections.append("Что ещё нужно уточнить:\n" + missing_lines)
+    if risk_lines:
+        sections.append("⚠️ Риски:\n" + risk_lines)
+    if recommendation:
+        sections.append("Рекомендуемое действие:\n" + recommendation)
+    if draft_ru:
+        sections.append(f"{draft_heading}\n{draft_ru}")
+    if draft_zh:
+        sections.append("Следующее сообщение поставщику (кит.):\n" + draft_zh)
+    body = "\n\n".join(section for section in sections if section)
     read_only_note = _text(getattr(outcome, "read_only_note", None), limit=300)
     note = f"\n\n{read_only_note}" if read_only_note else ""
-    approval = f"{note}\n\nОтправить после проверки:\n/reply {task_id}"
+    approval = (
+        f"{note}\n\n⏸ Пока ничего не отправлено.\n"
+        f"▶️ Отправить после проверки: /reply {task_id}"
+    )
     return _fit_telegram(body, suffix=approval)
 
 
@@ -214,7 +217,7 @@ def _format_canonical_1688_deal_brief(
         if isinstance(item, Mapping) and _text(item.get("raw_text"), limit=1200)
     ]
     buyer_response_required = bool(state.get("buyer_response_required"))
-    recommendation = _text(state.get("recommendation"), limit=700) or "Пока нет данных"
+    recommendation = _text(state.get("recommendation"), limit=700)
     authoritative_draft_zh = _authoritative_draft_text(getattr(outcome, "suggested_reply_zh", None))
     if authoritative_draft_zh:
         draft_zh = authoritative_draft_zh
@@ -245,22 +248,21 @@ def _format_canonical_1688_deal_brief(
 
     sections = []
     if include_event_header:
-        sections.append(f"Поставщик ответил — заявка #{task_id}")
+        sections.append(f"🔔 Поставщик ответил — заявка #{task_id}")
     supplier_content_missing = not supplier_raw
     if supplier_content_missing:
         sections.append(
-            "Ответ поставщика:\nПока не прочитал ни одного сообщения поставщика — чат ещё не прочитан."
+            "💬 Сообщение поставщика: пока не прочитал ни одного сообщения — чат ещё не прочитан."
         )
-        sections.append("Перевод:\nПереводить пока нечего — нет принятого текста поставщика.")
     else:
         sections.extend(
             (
-            "Ответ поставщика:\n"
+            "💬 Сообщение поставщика (кит.):\n"
             + "\n".join(
                 f"{index}. 🇨🇳 {value}"
                 for index, value in enumerate(supplier_raw, start=1)
             ),
-            "Перевод:\n"
+            "🌐 Перевод:\n"
             + "\n".join(
                 f"{index}. 🇷🇺 {value}"
                 for index, value in enumerate(translations, start=1)
@@ -268,17 +270,18 @@ def _format_canonical_1688_deal_brief(
             )
         )
     if untranslated_count:
-        sections.append(f"Ожидают перевода: {_messages_plural_ru(untranslated_count)}")
-    sections.extend(
-        (
-        "Что удалось узнать:\n" + (
-            "\n".join(f"- {value}" for value in known_lines) if known_lines else "- Пока нет данных"
-        ),
-        "Что ещё нужно уточнить:\n" + (
+        sections.append(f"⚠️ Ожидают перевода: {_messages_plural_ru(untranslated_count)}.")
+    if known_lines:
+        sections.append(
+            "Что удалось узнать:\n"
+            + "\n".join(f"- {value}" for value in known_lines)
+        )
+    sections.append(
+        "Что ещё нужно уточнить:\n"
+        + (
             "\n".join(f"- {_canonical_requirement_label(value)}." for value in unresolved_keys)
             if unresolved_keys
             else "- Ничего по уже заданным вопросам."
-        ),
         )
     )
     if deferred_lines:
@@ -292,15 +295,15 @@ def _format_canonical_1688_deal_brief(
             + "\n".join(f"- {_canonical_requirement_label(value)}." for value in not_asked_keys)
         )
     if risk_values:
-        sections.append("Риски:\n" + "\n".join(f"- {value}" for value in risk_values))
+        sections.append("⚠️ Риски:\n" + "\n".join(f"- {value}" for value in risk_values))
     if supplier_questions:
         question_lines = "\n".join(f"- {value}" for value in supplier_questions)
         response_note = (
-            "Требуется ответ покупателя. Автоматический ответ не сформирован."
+            "Требуется твой ответ. Автоматический ответ не сформирован."
             if buyer_response_required
-            else "Ответ покупателя не требуется."
+            else "Твой ответ не требуется."
         )
-        sections.append(f"Вопрос поставщика:\n{question_lines}\n{response_note}")
+        sections.append(f"💬 Вопрос поставщика:\n{question_lines}\n{response_note}")
     waiting_owner_topics = supplier_question_topics_waiting_owner_data(canonical)
     if waiting_owner_topics:
         waiting_lines = "\n".join(
@@ -309,7 +312,8 @@ def _format_canonical_1688_deal_brief(
             for key in waiting_owner_topics
         )
         sections.append(f"Поставщик ждёт от тебя:\n{waiting_lines}")
-    sections.append("Моя рекомендация:\n" + recommendation)
+    if recommendation:
+        sections.append("Моя рекомендация:\n" + recommendation)
     if supplier_content_missing:
         sections.append(
             "Что дальше:\n"
@@ -329,31 +333,28 @@ def _format_canonical_1688_deal_brief(
                 != _normalized_supplier_text_key(draft_zh)
             ):
                 pending_russian = ""
-        translation_line = (
-            f"\n(перевод: «{pending_russian}»)" if pending_russian else ""
-        )
-        sections.extend(
-            (
-                draft_heading + "\n" + draft_ru,
-                "Следующее сообщение на китайском:\n" + draft_zh + translation_line,
-            )
-        )
+        if draft_ru:
+            sections.append(draft_heading + "\n" + draft_ru)
+        sections.append("✍️ Черновик ответа (кит.):\n" + draft_zh)
+        if pending_russian:
+            sections.append("🌐 Перевод черновика:\n" + pending_russian)
     elif bool(getattr(outcome, "draft_already_sent", False)):
         sections.append(
-            "Черновик поставщику:\n"
+            "✍️ Черновик поставщику:\n"
             "Этот вопрос уже отправлен — ожидаем ответа поставщика."
         )
     else:
         sections.append(
-            "Черновик поставщику:\n"
-            "Свежего черновика пока нет — выполните /check, "
+            "✍️ Черновик поставщику:\n"
+            "Свежего черновика пока нет — запусти /check, "
             "и я покажу черновик после обновления."
         )
     body = "\n\n".join(sections)
     read_only_note = _text(getattr(outcome, "read_only_note", None), limit=300)
     note = f"\n\n{read_only_note}" if read_only_note else ""
     approval = (
-        f"{note}\n\nОтправить после проверки:\n/reply {task_id}"
+        f"{note}\n\n⏸ Пока ничего не отправлено.\n"
+        f"▶️ Отправить после проверки: /reply {task_id}"
         if authoritative_draft_zh and not supplier_content_missing
         else note
     )
@@ -631,12 +632,13 @@ def _known_fact_lines(memory_facts: object, analysis_facts: object) -> str:
         lines.append(f"- {_fact_label_ru(field, value)}: {_fact_value_ru(field, value)}")
         if len(lines) >= 10:
             break
-    return "\n".join(lines) if lines else "- Пока нет данных"
+    # UX-стандарт: пустых секций нет — без данных возвращаем пустую строку.
+    return "\n".join(lines)
 
 
 def _missing_fact_lines(fields: object) -> str:
     rendered = _field_labels(fields, limit=10)
-    return "\n".join(f"- {label}" for label in rendered) if rendered else "- Пока нет данных"
+    return "\n".join(f"- {label}" for label in rendered)
 
 
 def _risk_lines(risks: object) -> str:
@@ -664,7 +666,7 @@ def _semantic_draft_explanation_ru(
 def _draft_explanation_ru(*, draft_zh: object, fields: object, recommendation: object) -> str:
     safe_draft = _text(draft_zh, limit=800)
     if not safe_draft:
-        return "Пока нет данных"
+        return ""
 
     detected = _draft_topic_labels_from_zh(safe_draft)
     if detected:
@@ -680,7 +682,8 @@ def _draft_explanation_ru(*, draft_zh: object, fields: object, recommendation: o
     safe_recommendation = _text(recommendation, limit=450)
     if safe_recommendation:
         return f"Черновик следует рекомендуемому действию: {safe_recommendation}"
-    return "Пока нет данных"
+    # UX-стандарт: пустых секций нет — без объяснения возвращаем пустую строку.
+    return ""
 
 
 def _draft_topic_labels_from_zh(draft: str) -> list[str]:

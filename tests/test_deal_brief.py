@@ -49,7 +49,7 @@ def test_deal_brief_uses_guarded_read_model_and_exact_approval_command() -> None
 
     text = format_1688_deal_brief(outcome)
 
-    assert text.startswith("Поставщик ответил — заявка #81")
+    assert text.startswith("🔔 Поставщик ответил — заявка #81")
     assert "- Цена за единицу: 43 CNY" in text
     assert "- Отправка на склад/карго в Китае: да" in text
     assert "- Размеры коробки" in text
@@ -68,12 +68,16 @@ def test_deal_brief_degrades_without_fabricating_missing_data() -> None:
 
     text = format_1688_deal_brief(outcome)
 
-    assert "Ответ поставщика на русском:\nПока нет данных" in text
-    assert "Что изменилось:\nПока нет данных" in text
-    assert "Известно:\n- Пока нет данных" in text
-    assert "Неизвестно / нужно дожать:\n- Пока нет данных" in text
-    assert "Смысл следующего сообщения:\nПока нет данных" in text
-    assert "Сообщение поставщику на китайском:\nПока нет данных" in text
+    # UX-стандарт: пустых секций и заглушек нет — без данных ничего не
+    # выдумывается, секции просто не показываются.
+    assert "🔔 Поставщик ответил — заявка #45" in text
+    assert "Пока нет данных" not in text
+    assert "Ответ поставщика" not in text
+    assert "Что изменилось" not in text
+    assert "Известно" not in text
+    assert "Неизвестно / нужно дожать" not in text
+    assert "Смысл следующего сообщения" not in text
+    assert "Следующее сообщение поставщику" not in text
     assert text.endswith("/reply 45")
 
 
@@ -166,7 +170,7 @@ def test_exact_supplier_reply_renders_known_facts_without_repeated_drafts() -> N
     assert "возможность прямой отправки в Казахстан" in text
     assert "точную цену" in text
     assert "срок производства/отправки" in text
-    assert f"Сообщение поставщику на китайском:\n{draft_zh}" in text
+    assert f"Следующее сообщение поставщику (кит.):\n{draft_zh}" in text
     assert "размер коробки" not in draft_ru
     assert "每箱" not in draft_zh
 
@@ -222,7 +226,7 @@ def test_canonical_brief_appends_draft_russian_translation() -> None:
 
     brief = format_1688_deal_brief(outcome)
 
-    assert f"Следующее сообщение на китайском:\n{_ZH_DRAFT}\n(перевод: «{_RU_DRAFT}»)" in brief
+    assert f"✍️ Черновик ответа (кит.):\n{_ZH_DRAFT}\n\n🌐 Перевод черновика:\n{_RU_DRAFT}" in brief
 
 
 def test_canonical_brief_skips_translation_after_draft_edit() -> None:

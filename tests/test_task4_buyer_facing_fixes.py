@@ -534,7 +534,10 @@ def test_problem_b_semantic_explanation_is_never_persisted_as_exact_preview() ->
         )
     )
 
-    assert result is True
+    assert result[0] is True
+    # UX-стандарт: перевод черновика запрещён этим тестом — метод вернул
+    # пустую строку, секцию перевода показывать не из чего.
+    assert result[1] == ""
     provenance = saved[0]["source_provenance"]
     assert provenance["global_origin"] == "canonical_negotiation"
     assert "draft_preview" not in provenance

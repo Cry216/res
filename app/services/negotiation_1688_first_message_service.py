@@ -110,6 +110,10 @@ class NegotiationFirstMessageService:
         _log_planner_decision(plan)
 
         planned_message_zh = "\n".join(plan.messages_to_send) if plan.messages_to_send else None
+        # UX-стандарт: статический русский перевод шаблона планировщика (без API)
+        # пишем в sent_message_ru; если шаблона нет — остаётся инструкция клиента.
+        first_contact_ru = "\n".join(plan.messages_to_send_ru) if plan.messages_to_send_ru else ""
+        first_contact_ru = first_contact_ru or safe_instruction
         initial_status = NegotiationTaskStatus.QUEUED if plan.send_allowed else NegotiationTaskStatus.NEEDS_REVIEW
         planner_block_reason = None if plan.send_allowed else _planner_block_reason(plan)
         task = await create_negotiation_task(
@@ -117,7 +121,7 @@ class NegotiationFirstMessageService:
             product_url=normalized_product_url,
             supplier_url=normalized_product_url,
             conditions=safe_instruction,
-            sent_message_ru=safe_instruction,
+            sent_message_ru=first_contact_ru,
             sent_message_zh=planned_message_zh,
             status=initial_status,
             last_error=planner_block_reason,
@@ -129,7 +133,7 @@ class NegotiationFirstMessageService:
                 telegram_user_id=telegram_id,
                 product_url=normalized_product_url,
                 supplier_chat_url=None,
-                sent_message_ru=safe_instruction,
+                sent_message_ru=first_contact_ru,
                 sent_message_zh=planned_message_zh,
                 status=NegotiationTaskStatus.NEEDS_REVIEW.value,
                 last_error=planner_block_reason,
@@ -159,7 +163,7 @@ class NegotiationFirstMessageService:
                 telegram_user_id=telegram_id,
                 product_url=normalized_product_url,
                 supplier_chat_url=None,
-                sent_message_ru=safe_instruction,
+                sent_message_ru=first_contact_ru,
                 sent_message_zh=planned_message_zh,
                 status=NegotiationTaskStatus.NEEDS_REVIEW.value,
                 last_error="pending_draft_save_failed",
@@ -179,7 +183,7 @@ class NegotiationFirstMessageService:
             telegram_user_id=telegram_id,
             product_url=normalized_product_url,
             supplier_chat_url=None,
-            sent_message_ru=safe_instruction,
+            sent_message_ru=first_contact_ru,
             sent_message_zh=planned_message_zh,
             status=NegotiationTaskStatus.NEEDS_REVIEW.value,
             last_error="approval_required",
