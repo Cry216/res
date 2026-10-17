@@ -12,13 +12,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from app.core.order_flags import ORDER_1688_BUYER_ORDER_LIST_URL
+from app.core.order_flags import (
+    ORDER_1688_BUYER_ORDER_LIST_URL,
+    get_order_scan_render_wait_seconds,
+)
 from app.services.browser_profile_lock import acquire_1688_browser_profile_lock
 from app.services.security.sanitizer import sanitize_error
 
@@ -32,7 +36,26 @@ _BODY_TEXT_POLL_INTERVAL_SECONDS = 0.5
 _BODY_TEXT_READY_MIN_LENGTH = 200
 
 # Fragments that indicate the order list content has rendered (any language).
-_ORDER_LIST_READY_MARKERS = ("订单", "My Orders", "order-number", "waitbuyerpay")
+# Readiness fires ONLY on a marker of the REAL rendered list (order-number
+# label, unpaid/shipped status word or a 15+ digit order id); a long skeleton
+# body is not readiness — it used to capture empty SPA shells.
+_ORDER_LIST_READY_MARKERS = (
+    "订单",
+    "My Orders",
+    "order-number",
+    "waitbuyerpay",
+    "订单号",
+    "等待付款",
+    "等待发货",
+    "Не оплачено",
+)
+_LONG_ORDER_ID_RE = re.compile(r"\d{15,}")
+
+# After the first marker the list may still be loading rows lazily; poll up
+# to this many extra times (while the text keeps growing) and never spend
+# more than this many extra seconds settling.
+_MARKER_SETTLE_EXTRA_POLLS = 2
+_MARKER_SETTLE_MAX_SECONDS = 3.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,9 +192,9 @@ def _sync_read_1688_order_list(
                 duration_seconds=_elapsed(),
             )
 
-        body_text_length = _poll_until_ready(
+        body_text_length, ready_marker = _poll_until_ready(
             driver,
-            timeout_seconds=max(5.0, float(open_timeout_seconds)),
+            timeout_seconds=float(get_order_scan_render_wait_seconds()),
             visible_debug=visible_debug,
         )
         current_url = _safe_driver_current_url(driver)
@@ -189,7 +212,7 @@ def _sync_read_1688_order_list(
                 duration_seconds=_elapsed(),
             )
 
-        if body_text_length < _BODY_TEXT_READY_MIN_LENGTH:
+        if not ready_marker or body_text_length < _BODY_TEXT_READY_MIN_LENGTH:
             screenshot_saved_path = _save_diagnostics_screenshot(driver)
             _dump_diagnostics_html(driver, suffix="empty")
             should_close = _read_only_browser_should_close(requested_close_after_read=False, success=False)
@@ -209,7 +232,7 @@ def _sync_read_1688_order_list(
         if success:
             should_close = _read_only_browser_should_close(requested_close_after_read=False, success=True)
             _visible_1688_log(
-                f"order_list_scan_result=ok html_chars={len(html)} body_chars={body_text_length}",
+                f"order_list_scan_result=ok html_chars={len(html)} body_chars={body_text_length} ready_marker={ready_marker}",
                 enabled=visible_debug,
             )
         else:
@@ -249,8 +272,54 @@ def _sync_read_1688_order_list(
                 logger.debug("order_list_scan_driver_quit_failed", exc_info=True)
 
 
-def _poll_until_ready(driver: Any, *, timeout_seconds: float, visible_debug: bool) -> int:
-    """Wait until the body text looks like a rendered order list (or timeout)."""
+def _find_ready_marker(body_text: str) -> str | None:
+    """Name of the first real-list marker found in body_text (None if absent)."""
+
+    if not body_text:
+        return None
+    for marker in _ORDER_LIST_READY_MARKERS:
+        if marker in body_text:
+            return marker
+    if _LONG_ORDER_ID_RE.search(body_text):
+        return "order-id-digits"
+    return None
+
+
+def _looks_like_rendered_order_list(body_text: str) -> bool:
+    """True only when body_text carries a marker of the REAL rendered list."""
+
+    return _find_ready_marker(body_text) is not None
+
+
+def _settle_growing_body_text(driver: Any, body_text: str, deadline: float) -> str:
+    """Give the list up to 2 extra polls (max +3s) to finish loading rows.
+
+    Stops as soon as an extra poll shows no growth (the list has loaded) or
+    the settle budget is exhausted; the shared poll deadline still applies.
+    """
+
+    settle_deadline = min(deadline, time.monotonic() + _MARKER_SETTLE_MAX_SECONDS)
+    for _ in range(_MARKER_SETTLE_EXTRA_POLLS):
+        if time.monotonic() >= settle_deadline:
+            break
+        time.sleep(_BODY_TEXT_POLL_INTERVAL_SECONDS)
+        next_text = _body_text(driver)
+        if len(next_text) <= len(body_text):
+            break
+        body_text = next_text
+    return body_text
+
+
+def _poll_until_ready(
+    driver: Any, *, timeout_seconds: float, visible_debug: bool
+) -> tuple[int, str]:
+    """Wait until the body text looks like a rendered order list (or timeout).
+
+    Returns ``(body_text_length, matched_marker)``; an empty marker means the
+    page never rendered a real order list (skeleton or blank) — the caller
+    must not treat the capture as ready.  A long body alone is NOT readiness:
+    the old ``len(body_text) > 2000`` loophole captured empty SPA skeletons.
+    """
 
     from app.browser.hello_1688 import _safe_document_ready_state, _visible_1688_log
 
@@ -263,15 +332,21 @@ def _poll_until_ready(driver: Any, *, timeout_seconds: float, visible_debug: boo
         except Exception:
             body_text = ""
         if ready_state == "complete" and len(body_text) >= _BODY_TEXT_READY_MIN_LENGTH:
-            if any(marker in body_text for marker in _ORDER_LIST_READY_MARKERS) or len(body_text) > 2000:
-                _visible_1688_log("order_list_scan_body_ready=true", enabled=visible_debug)
-                return len(body_text)
+            matched_marker = _find_ready_marker(body_text)
+            if matched_marker is not None:
+                body_text = _settle_growing_body_text(driver, body_text, deadline)
+                final_marker = _find_ready_marker(body_text) or matched_marker
+                _visible_1688_log(
+                    f"order_list_scan_body_ready=true marker={final_marker} body_chars={len(body_text)}",
+                    enabled=visible_debug,
+                )
+                return len(body_text), final_marker
         time.sleep(_BODY_TEXT_POLL_INTERVAL_SECONDS)
     _visible_1688_log(
         f"order_list_scan_body_ready=false body_chars={len(body_text)}",
         enabled=visible_debug,
     )
-    return len(body_text)
+    return len(body_text), ""
 
 
 def _body_text(driver: Any) -> str:

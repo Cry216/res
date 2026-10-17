@@ -27,6 +27,10 @@ DEFAULT_ORDER_SCAN_INTERVAL_MIN = 20
 DEFAULT_ORDER_MSG2_DELAY_MIN = 60
 DEFAULT_ORDER_MAX_PER_CYCLE = 6
 DEFAULT_ORDER_DAILY_CAP = 30
+# Render-wait budget for the order-list scanner: the buyer-order-list SPA
+# often paints real rows well past document ready, so the poller needs a
+# generous deadline instead of the short page-open timeout.
+DEFAULT_ORDER_SCAN_RENDER_WAIT_SECONDS = 45
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -66,6 +70,16 @@ def get_order_automsg_flags() -> OrderAutomsgFlags:
         initial_backlog_enabled=_env_bool("INITIAL_BACKLOG_ENABLED", True),
         quiet_hours=getenv("ORDER_QUIET_HOURS", "").strip(),
     )
+
+
+def get_order_scan_render_wait_seconds() -> int:
+    """ORDER_SCAN_RENDER_WAIT_SECONDS: timeout for the order-list render wait.
+
+    Re-read on every call like the other flags, so tests can monkeypatch the
+    environment and a process restart picks up .env.local changes.
+    """
+
+    return max(1, _env_int("ORDER_SCAN_RENDER_WAIT_SECONDS", DEFAULT_ORDER_SCAN_RENDER_WAIT_SECONDS))
 
 
 def parse_order_quiet_hours(raw: str | None) -> tuple[int, int] | None:
