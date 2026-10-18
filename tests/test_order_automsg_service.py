@@ -62,11 +62,6 @@ class FakeSender:
     def set_outcomes(self, outcomes: list[OrderSendOutcome]) -> None:
         self.outcomes = list(outcomes)
 
-    async def send_first_contact_message(
-        self, *, url: str, telegram_user_id: int, message_text: str
-    ) -> OrderSendOutcome:
-        return self._record(url=url, telegram_user_id=telegram_user_id, message_text=message_text)
-
     async def send_saved_chat_message(
         self, *, chat_url: str, telegram_user_id: int, message_text: str
     ) -> OrderSendOutcome:
@@ -182,17 +177,22 @@ SYNTHETIC_HTML = (Path(__file__).parent / "fixtures" / "order_list_synthetic_sam
     encoding="utf-8"
 )
 
-# Two fully structured orders (both with product + shop URLs) for the real-send
-# path: every candidate there is expected to be messageable.
+# Two fully structured orders (each with product + shop + CHAT links) for the
+# real-send path: every candidate there is messageable through the saved-chat
+# route using the chat URL carried by its order row.
 TWO_OFFER_HTML = (
     "<html><body>"
     "<div class='order-card'><span>订单编号: 1111222233334441</span>"
     "<a href='https://detail.1688.com/offer/700101.html'>товар 1</a>"
     "<a href='https://shop700101.1688.com/page/window?memberId=cnalichna'>поставщик 1</a>"
+    "<a href='https://air.1688.com/app/ctf-page/def_cbu_web_im/index.html?touid=cnalichna'"
+    " aria-label='поставщик 1'>чат 1</a>"
     "<span>等待买家付款</span></div>"
     "<div class='order-card'><span>订单编号: 1111222233334442</span>"
     "<a href='https://detail.1688.com/offer/700102.html'>товар 2</a>"
     "<a href='https://shop700102.1688.com/page/window?memberId=cnalichnb'>поставщик 2</a>"
+    "<a href='https://air.1688.com/app/ctf-page/def_cbu_web_im/index.html?touid=cnalichnb'"
+    " aria-label='поставщик 2'>чат 2</a>"
     "<span>等待买家付款</span></div>"
     "</body></html>"
 )
@@ -374,8 +374,12 @@ def test_real_send_marks_waiting_msg2_and_does_not_resend(
             assert result.msg1_failed == 0
             assert len(sender.calls) == 2
             assert all(call["message_text"] == MSG1_TEXT for call in sender.calls)
-            # The target URL comes from the order row itself (supplier binding).
-            assert all("detail.1688.com/offer/" in call["url"] for call in sender.calls)
+            # MSG1 goes through the saved-chat path with the chat URL from
+            # the order row (no composer is opened from the product page).
+            assert all(
+                str(call["url"]).startswith("https://air.1688.com/app/ctf-page/def_cbu_web_im/")
+                for call in sender.calls
+            )
 
             async with factory() as session:
                 jobs = await list_recent_jobs(telegram_user_id=USER_ID, limit=10, session=session)
@@ -509,11 +513,12 @@ def test_cycle_cap_limits_sends_per_cycle(
     _run(scenario())
 
 
-def test_order_without_target_url_is_marked_failed(
+def test_order_without_chat_url_is_marked_failed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, automsg_env: None
 ) -> None:
     monkeypatch.setenv("ORDER_AUTOMSG_DRY_RUN", "false")
-    # The aria-only order in the synthetic fixture has no product/shop URL.
+    # The aria-only order in the synthetic fixture has no supplier cell, hence
+    # no chat link — the saved-chat path cannot be used, so nothing is sent.
     aria_only_html = (
         "<html><body><div><span aria-label='订单号 5555666677778888'>订单信息</span>"
         "<span>等待买家付款</span></div></body></html>"
@@ -533,11 +538,72 @@ def test_order_without_target_url_is_marked_failed(
                 jobs = await list_recent_jobs(telegram_user_id=USER_ID, limit=10, session=session)
                 assert len(jobs) == 1
                 assert jobs[0].status == "failed"
-                assert jobs[0].last_error == "no_target_url"
+                assert jobs[0].last_error == "no_chat_url"
         finally:
             await engine.dispose()
 
     _run(scenario())
+
+
+def test_scanner_resolved_chat_urls_fill_missing_row_links(
+    tmp_path: Path, automsg_env: None
+) -> None:
+    """Chat URLs from the scanner's click fallback are persisted on the jobs."""
+
+    resolved_url = (
+        "https://air.1688.com/app/ctf-page/def_cbu_web_im/index.html?touid=cnalichnb"
+    )
+    html = TWO_OFFER_HTML.replace(
+        "<a href='https://air.1688.com/app/ctf-page/def_cbu_web_im/index.html"
+        "?touid=cnalichnb' aria-label='поставщик 2'>чат 2</a>",
+        "",
+    )
+    assert "cnalichnb' aria" not in html  # card 2 has no chat href anymore
+    scanner = FakeScanner(
+        OrderListReadResult(
+            success=True,
+            html=html,
+            final_result="ok",
+            resolved_chat_urls={"1111222233334442": resolved_url},
+        )
+    )
+    service, engine = _service(tmp_path, scanner)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    async def scenario() -> None:
+        try:
+            await _enable_user(engine)
+            result = await service.run_cycle_for_user(telegram_user_id=USER_ID, bot=None)
+            assert result.scanned is True
+            assert result.found_count == 2
+            async with factory() as session:
+                jobs = await list_recent_jobs(telegram_user_id=USER_ID, limit=10, session=session)
+                by_id = {job.order_id: job for job in jobs}
+                assert by_id["1111222233334441"].chat_url and "touid=cnalichna" in by_id[
+                    "1111222233334441"
+                ].chat_url
+                # The click fallback resolved card 2's chat URL in the scanner.
+                assert by_id["1111222233334442"].chat_url == resolved_url
+        finally:
+            await engine.dispose()
+
+    _run(scenario())
+
+
+def test_apply_resolved_chat_urls_fills_only_missing() -> None:
+    from app.services.order_automsg_service import _apply_resolved_chat_urls
+    from app.services.order_list_parser import ParsedOrderRow
+
+    rows = [
+        ParsedOrderRow(order_id="1111222233334441"),
+        ParsedOrderRow(order_id="1111222233334442", chat_url="keep-me"),
+    ]
+    filled = _apply_resolved_chat_urls(rows, {"1111222233334441": "url-a"})
+    assert filled[0].chat_url == "url-a"
+    assert filled[1].chat_url == "keep-me"
+    # No resolved map -> rows returned untouched.
+    again = _apply_resolved_chat_urls(rows, {})
+    assert again == rows
 
 
 def test_parser_empty_page_marks_parse_failed(

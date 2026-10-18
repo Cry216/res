@@ -2,6 +2,11 @@
 Chinese templates (MSG1 immediately, MSG2 after ORDER_MSG2_DELAY_MIN), and hand
 the conversation to the reply watcher via regular negotiation tasks.
 
+MSG1 goes through the EXISTING saved-chat UC path (send_saved_1688_chat_message_with_uc)
+using the chat URL extracted from the order list row (supplier cell hrefs, with
+a bounded click fallback in the scanner); no composer is opened from the product
+page and no new composer is written.
+
 Safety posture:
 - ORDER_AUTOMSG_ENABLED (default false) is the master switch;
 - ORDER_AUTOMSG_DRY_RUN (default true) makes every cycle read-only: found
@@ -89,11 +94,6 @@ class OrderSendOutcome:
 
 
 class OrderTemplateSender(Protocol):
-    async def send_first_contact_message(
-        self, *, url: str, telegram_user_id: int, message_text: str
-    ) -> OrderSendOutcome:
-        ...
-
     async def send_saved_chat_message(
         self, *, chat_url: str, telegram_user_id: int, message_text: str
     ) -> OrderSendOutcome:
@@ -126,32 +126,13 @@ class UcChatHeaderVerifier:
 
 
 class UcOrderTemplateSender:
-    """Real sender over the existing UC first-contact path (hello_1688).
+    """Real sender over the existing UC saved-chat path (hello_1688).
 
     Only invoked when the feature is explicitly enabled AND dry-run is off;
     the profile lock is re-acquired re-entrantly inside the same cycle task.
+    The saved-chat send already verifies the own-bubble, so no new composer
+    is written here.
     """
-
-    async def send_first_contact_message(
-        self, *, url: str, telegram_user_id: int, message_text: str
-    ) -> OrderSendOutcome:
-        from app.browser.hello_1688 import send_1688_message_with_uc
-
-        result = await send_1688_message_with_uc(
-            url=url,
-            user_id=telegram_user_id,
-            message_text=message_text,
-        )
-        return OrderSendOutcome(
-            success=bool(result.success and result.message_sent),
-            final_result=result.final_result,
-            error=result.error,
-            supplier_chat_url=result.supplier_chat_url,
-            outgoing_message_text=result.outgoing_message_text
-            or result.exact_outgoing_message_text,
-            needs_auth=bool(result.needs_auth),
-            browser_profile_busy=bool(result.browser_profile_busy),
-        )
 
     async def send_saved_chat_message(
         self, *, chat_url: str, telegram_user_id: int, message_text: str
@@ -205,11 +186,28 @@ def row_to_job_payload(row: Any) -> dict[str, Any]:
         "order_id": str(getattr(row, "order_id", "") or "").strip(),
         "supplier_name": getattr(row, "supplier_name", None),
         "supplier_touid": getattr(row, "supplier_touid", None),
+        "chat_url": getattr(row, "chat_url", None),
         "product_url": getattr(row, "product_url", None),
         "shop_url": getattr(row, "shop_url", None),
         "amount_text": getattr(row, "amount_text", None),
         "currency": getattr(row, "currency", None),
     }
+
+
+def _apply_resolved_chat_urls(rows: list[Any], resolved: dict[str, str]) -> list[Any]:
+    """Fill rows missing a chat link from the scanner's click-fallback results."""
+
+    if not resolved:
+        return rows
+    filled: list[Any] = []
+    for row in rows:
+        chat_url = str(getattr(row, "chat_url", "") or "").strip()
+        if not chat_url:
+            chat_url = str(resolved.get(str(getattr(row, "order_id", "") or ""), "") or "").strip()
+            if chat_url:
+                row = replace(row, chat_url=chat_url)
+        filled.append(row)
+    return filled
 
 
 def _supplier_key(job: Any) -> str:
@@ -452,6 +450,10 @@ class OrderAutomsgService:
         await asyncio.to_thread(self._store_html, html, flags.dry_run)
 
         rows = parse_order_list_html(html)
+        rows = _apply_resolved_chat_urls(
+            rows,
+            dict(getattr(read, "resolved_chat_urls", None) or {}),
+        )
         if not rows:
             logger.warning(
                 "order_automsg_parser_empty telegram_user_id=%s html_chars=%s",
@@ -521,12 +523,12 @@ class OrderAutomsgService:
             for job in dry_run_candidates:
                 logger.info(
                     "order_automsg_dry_run_msg1 telegram_user_id=%s job_id=%s order_id=%s "
-                    "supplier=%s target_url=%s",
+                    "supplier=%s chat_url=%s",
                     telegram_user_id,
                     job.id,
                     job.order_id,
                     job.supplier_name or "-",
-                    job.product_url or job.shop_url or "-",
+                    job.chat_url or "-",
                 )
             for job in due_jobs:
                 logger.info(
@@ -656,9 +658,11 @@ class OrderAutomsgService:
             flags=replace(flags, max_per_cycle=min(flags.max_per_cycle, budget)),
         )
         for job in candidates:
-            target_url = str(job.product_url or job.shop_url or "").strip()
-            if not target_url:
-                await self._claim_then_fail(job=job, error="no_target_url")
+            chat_url = str(getattr(job, "chat_url", "") or "").strip()
+            if not chat_url:
+                # Without the row's chat link the saved-chat send path cannot
+                # be used; never fall back to composing from the product page.
+                await self._claim_then_fail(job=job, error="no_chat_url")
                 result = replace(result, msg1_attempted=result.msg1_attempted + 1,
                                  msg1_failed=result.msg1_failed + 1)
                 continue
@@ -670,8 +674,8 @@ class OrderAutomsgService:
                 # Lost the race (another cycle already claimed this order).
                 continue
             result = replace(result, msg1_attempted=result.msg1_attempted + 1)
-            outcome = await self._sender.send_first_contact_message(
-                url=target_url,
+            outcome = await self._sender.send_saved_chat_message(
+                chat_url=chat_url,
                 telegram_user_id=telegram_user_id,
                 message_text=MSG1_TEXT,
             )
@@ -679,13 +683,13 @@ class OrderAutomsgService:
                 task_id = await self._create_task_for_order(
                     telegram_user_id=telegram_user_id,
                     job=job,
-                    target_url=target_url,
-                    chat_url=outcome.supplier_chat_url,
+                    target_url=str(job.product_url or job.shop_url or "").strip(),
+                    chat_url=outcome.supplier_chat_url or chat_url,
                 )
                 msg2_due_at = datetime.now(timezone.utc) + timedelta(minutes=flags.msg2_delay_min)
                 await self._confirm_msg1(
                     job_id=int(job.id),
-                    chat_url=outcome.supplier_chat_url,
+                    chat_url=outcome.supplier_chat_url or chat_url,
                     task_id=task_id,
                     msg2_due_at=msg2_due_at,
                 )
@@ -907,11 +911,12 @@ class OrderAutomsgService:
     ) -> int | None:
         """Regular NegotiationTask so the reply watcher owns the conversation."""
 
+        supplier_url = str(target_url or "").strip() or str(chat_url or "").strip()
         try:
             task = await self._create_negotiation_task(
                 telegram_id=telegram_user_id,
-                supplier_url=target_url,
-                product_url=str(job.product_url or target_url),
+                supplier_url=supplier_url,
+                product_url=str(job.product_url or supplier_url),
                 supplier_chat_url=chat_url,
                 conditions=MSG1_TEXT,
                 sent_message_ru=MSG1_RU_TEXT,

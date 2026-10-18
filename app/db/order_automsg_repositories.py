@@ -112,6 +112,7 @@ async def _insert_found_orders(
             order_id=order_id,
             supplier_name=_optional_text(row.get("supplier_name"), 255),
             supplier_touid=_optional_text(row.get("supplier_touid"), 128),
+            chat_url=_optional_text(row.get("chat_url")),
             product_url=_optional_text(row.get("product_url")),
             shop_url=_optional_text(row.get("shop_url")),
             amount_text=_optional_text(row.get("amount_text"), 64),

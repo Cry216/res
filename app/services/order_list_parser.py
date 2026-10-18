@@ -6,7 +6,9 @@ captured by a real dry-run scan on the server) as well as on a synthetic
 fixture.  Multiple strategies are tried because the production DOM may change:
 
 - structure: order cards found via offer links (detail.1688.com/offer/<id>.html),
-  walking up to the enclosing card container;
+  walking up to the enclosing card container; within a card the supplier-cell
+  anchors are classified into shop links and CHAT links (def_cbu_web_im /
+  touid= / memberId= hrefs), so each row carries the direct chat URL;
 - aria: order ids carried in aria-label attributes;
 - text: labelled order ids in the page text.
 
@@ -34,6 +36,7 @@ UNPAID_STATUS_MARKERS = (
     "Waiting for buyer payment",
     "Awaiting payment",
     "Не оплачено",
+    "Неоплачено",  # RU locale renders the unpaid status as one word
 )
 
 _ORDER_ID_LABEL_RE = re.compile(
@@ -48,14 +51,20 @@ _YUAN_RE = re.compile(r"([\d,]+(?:\.\d+)?)\s*元")
 
 _STRATEGY_PRIORITY = {"structure": 0, "aria": 1, "text": 2}
 
+# Chat-link detection inside an order card.  The supplier cell carries a blue
+# chat icon plus the name-link; their hrefs point at the 1688 IM route.
+_IM_ROUTE_MARKER = "def_cbu_web_im"
+
 
 @dataclass(frozen=True, slots=True)
 class ParsedOrderRow:
     order_id: str
     product_url: str | None = None
     shop_url: str | None = None
+    shop_name: str | None = None
     supplier_name: str | None = None
     supplier_touid: str | None = None
+    chat_url: str | None = None
     amount_text: str | None = None
     currency: str | None = None
     status_text: str | None = None
@@ -96,8 +105,10 @@ def _filled_count(row: ParsedOrderRow) -> int:
         for value in (
             row.product_url,
             row.shop_url,
+            row.shop_name,
             row.supplier_name,
             row.supplier_touid,
+            row.chat_url,
             row.amount_text,
             row.currency,
             row.status_text,
@@ -109,6 +120,57 @@ def _filled_count(row: ParsedOrderRow) -> int:
 def _clean_text(value: Any) -> str | None:
     text = re.sub(r"\s+", " ", str(value or "")).strip()
     return text or None
+
+
+def _anchor_label(anchor: Any) -> str | None:
+    """Displayed anchor text: aria-label, then title, then node text."""
+
+    get = getattr(anchor, "get", lambda *_: None)
+    return (
+        _clean_text(get("aria-label"))
+        or _clean_text(get("title"))
+        or _clean_text(anchor.get_text(" "))
+    )
+
+
+def _seller_id_from_href(href: str, *, keys: tuple[str, ...] = _SELLER_ID_KEYS) -> str | None:
+    """First non-empty seller id among the query keys (touid/memberId/loginId)."""
+
+    for key, value in parse_qsl(urlparse(href).query):
+        if key.casefold() in keys and value.strip():
+            return value.strip()
+    return None
+
+
+def _chat_candidate_rank(href: str) -> int | None:
+    """Chat-link likelihood of an href; None when it is not a chat link.
+
+    0 = IM route in the path (def_cbu_web_im), 1 = touid= query key,
+    2 = memberId= off a shop host (on shopN.1688.com it is the shop page).
+    """
+
+    lowered = str(href or "").casefold()
+    if not lowered:
+        return None
+    if _IM_ROUTE_MARKER in lowered:
+        return 0
+    parsed = urlparse(str(href))
+    keys = {key.casefold() for key, _ in parse_qsl(parsed.query)}
+    if "touid" in keys:
+        return 1
+    if "memberid" in keys and not _SHOP_HOST_RE.search(parsed.hostname or ""):
+        return 2
+    return None
+
+
+def _absolute_chat_url(href: str) -> str:
+    """Protocol-relative / origin-relative chat hrefs made absolute."""
+
+    if href.startswith("//"):
+        return f"https:{href}"
+    if href.startswith("/"):
+        return f"https://air.1688.com{href}"
+    return href
 
 
 def _first_status_marker(text: str) -> str | None:
@@ -159,16 +221,8 @@ def _shop_fields(href: str, anchor: Any) -> tuple[str | None, str | None, str | 
         ]
     )
     shop_url = urlunparse((parsed.scheme or "https", parsed.netloc, parsed.path, "", query, ""))
-    touid: str | None = None
-    for key, value in parse_qsl(parsed.query):
-        if key.casefold() in _SELLER_ID_KEYS and value.strip():
-            touid = value.strip()
-            break
-    supplier_name = (
-        _clean_text(getattr(anchor, "get", lambda *_: None)("aria-label"))
-        or _clean_text(getattr(anchor, "get", lambda *_: None)("title"))
-        or _clean_text(anchor.get_text(" "))
-    )
+    touid = _seller_id_from_href(href)
+    supplier_name = _anchor_label(anchor)
     return shop_url, supplier_name, touid
 
 
@@ -189,21 +243,41 @@ def _parse_structure(soup: Any) -> list[ParsedOrderRow]:
         currency: str | None = None
         status_text: str | None = None
         shop_url: str | None = None
+        shop_name: str | None = None
         supplier_name: str | None = None
         supplier_touid: str | None = None
+        chat_url: str | None = None
 
         if container is not None:
             container_text = container.get_text(" ")
             order_id = _order_id_from_text(container_text)
             amount_text, currency = _extract_amount(container_text)
             status_text = _first_status_marker(container_text)
+            # Classify the supplier-cell anchors: the best (lowest-ranked)
+            # chat href wins the chat link, the first shop href fills the
+            # shop fields; the chat name-link is the displayed supplier name.
+            chat_best: tuple[int, str, Any] | None = None
+            shop_first: tuple[str, Any] | None = None
             for sibling in container.find_all("a", href=True):
                 sibling_href = str(sibling.get("href") or "")
                 if _OFFER_HREF_RE.search(sibling_href):
                     continue
-                if _shop_href_ok(sibling_href):
-                    shop_url, supplier_name, supplier_touid = _shop_fields(sibling_href, sibling)
-                    break
+                rank = _chat_candidate_rank(sibling_href)
+                if rank is not None:
+                    if chat_best is None or rank < chat_best[0]:
+                        chat_best = (rank, sibling_href, sibling)
+                    continue
+                if shop_first is None and _shop_href_ok(sibling_href):
+                    shop_first = (sibling_href, sibling)
+
+            if chat_best is not None:
+                chat_url = _absolute_chat_url(chat_best[1])
+                supplier_name = _anchor_label(chat_best[2])
+                supplier_touid = _seller_id_from_href(chat_best[1])
+            if shop_first is not None:
+                shop_url, shop_name, shop_touid = _shop_fields(shop_first[0], shop_first[1])
+                supplier_name = supplier_name or shop_name
+                supplier_touid = supplier_touid or shop_touid
 
         if order_id is None:
             # Bare offer link without any order-id context cannot be tracked
@@ -217,8 +291,10 @@ def _parse_structure(soup: Any) -> list[ParsedOrderRow]:
                 order_id=order_id,
                 product_url=product_url,
                 shop_url=shop_url,
+                shop_name=shop_name,
                 supplier_name=supplier_name,
                 supplier_touid=supplier_touid,
+                chat_url=chat_url,
                 amount_text=amount_text,
                 currency=currency,
                 status_text=status_text,
@@ -303,6 +379,8 @@ def row_to_dict(row: ParsedOrderRow) -> dict[str, Any]:
         "supplier_touid": row.supplier_touid,
         "product_url": row.product_url,
         "shop_url": row.shop_url,
+        "shop_name": row.shop_name,
+        "chat_url": row.chat_url,
         "amount_text": row.amount_text,
         "currency": row.currency,
     }
