@@ -177,13 +177,103 @@ def test_chat_href_ranking_prefers_im_route_over_touid_only_anchor() -> None:
 
 
 def test_real_fixture_locks_parser_when_present() -> None:
+    """Production deep-DOM dump: 7 unpaid rows, each with nick + chat_url."""
+
     if not REAL_FIXTURE_PATH.exists():
         pytest.skip("real order-list fixture not captured yet (dry-run on server saves it)")
     rows = parse_order_list_html(REAL_FIXTURE_PATH.read_text(encoding="utf-8"))
-    assert len(rows) >= 1
-    for row in rows:
-        assert row.order_id
-        assert len(row.order_id) >= 10
+    assert len(rows) == 7
+    assert {row.source_strategy for row in rows} == {"shadow_row_span"}
+
+    # 7 unique order ids, 7 nicks (wang-wang -> touid), 7 chat urls, and the
+    # RU unpaid status text on every row.
+    by_id = {row.order_id: row for row in rows}
+    assert len(by_id) == 7
+    touids = {row.supplier_touid for row in rows}
+    assert len(touids) == 7
+    assert all(touid and touid.startswith("cnalichn") for touid in touids)
+    assert all(row.chat_url for row in rows)
+    assert all(row.status_text == "Неоплачено" for row in rows)
+
+    # chat_url is built from the nick: touid = cnalichn + URL-encoded nick.
+    # The ASCII-nick row locks the live-chat-confirmed form; the Chinese-nick
+    # row locks the percent-encoding.
+    ascii_row = by_id["5127874993035054206"]
+    assert ascii_row.supplier_touid == "cnalichnyifankezhiyi"
+    assert ascii_row.chat_url == (
+        "https://air.1688.com/app/ocms-fusion-components-1688/def_cbu_web_im/index.html"
+        "?touid=cnalichnyifankezhiyi"
+    )
+    chinese_row = by_id["5127368871034009014"]
+    assert chinese_row.supplier_touid == "cnalichn兢辉辅料"
+    assert chinese_row.chat_url == (
+        "https://air.1688.com/app/ocms-fusion-components-1688/def_cbu_web_im/index.html"
+        "?touid=cnalichn%E5%85%A2%E8%BE%89%E8%BE%85%E6%96%99"
+    )
+    assert chinese_row.amount_text == "69.40"
+    assert chinese_row.currency == "CNY"
+    assert chinese_row.product_url == "https://detail.1688.com/offer/1074809939849.html"
+    assert chinese_row.shop_url is not None
+    assert "shop3539911j319e2.1688.com" in chinese_row.shop_url
+    assert len(chinese_row.product_titles) == 2
+
+
+def test_shadow_row_span_keeps_rows_with_other_statuses_marked() -> None:
+    """Rows whose status is not unpaid stay in the result, status marked.
+
+    Filtering unpaid rows is the service's job, never the parser's.
+    """
+
+    html = (
+        "<html><body>"
+        "<template data-shadow-root='order-item'>"
+        "<span class='order-id'><copy-to-clipboard text='1111222233334444001'>"
+        "订单编号 1111222233334444001</copy-to-clipboard></span>"
+        "</template>"
+        "<template data-shadow-root='order-item-status'>"
+        "<div class='order-status waitbuyerpay'>等待买家付款</div>"
+        "</template>"
+        "<template data-shadow-root='order-item'>"
+        "<span class='order-id'><copy-to-clipboard text='1111222233334444002'>"
+        "订单编号 1111222233334444002</copy-to-clipboard></span>"
+        "</template>"
+        "<template data-shadow-root='order-item-status'>"
+        "<div class='order-status waitsellersend'>等待卖家发货</div>"
+        "</template>"
+        "</body></html>"
+    )
+    rows = parse_order_list_html(html)
+    assert len(rows) == 2
+    by_id = {row.order_id: row for row in rows}
+    assert by_id["1111222233334444001"].status_text == "等待买家付款"
+    assert by_id["1111222233334444002"].status_text == "等待卖家发货"
+
+
+def test_shadow_row_span_row_wins_over_plain_dom_row() -> None:
+    """The shadow span row (nick -> chat_url) beats a same-id plain-DOM row."""
+
+    shadow = (
+        "<template data-shadow-root='order-item'>"
+        "<span class='order-id'><copy-to-clipboard text='1111222233334444003'>"
+        "订单编号 1111222233334444003</copy-to-clipboard></span>"
+        "</template>"
+        "<template data-shadow-root='order-item-seller-info'>"
+        "<wang-wang nick='nicefactory' orderid='1111222233334444003'></wang-wang>"
+        "</template>"
+    )
+    plain = (
+        "<div class='order-card'>"
+        "<span>订单编号: 1111222233334444003 等待买家付款</span>"
+        "<a href='https://detail.1688.com/offer/700777.html'>товар</a>"
+        "</div>"
+    )
+    rows = parse_order_list_html(shadow + plain)
+    assert len(rows) == 1
+    assert rows[0].source_strategy == "shadow_row_span"
+    assert rows[0].chat_url == (
+        "https://air.1688.com/app/ocms-fusion-components-1688/def_cbu_web_im/index.html"
+        "?touid=cnalichnnicefactory"
+    )
 
 
 # --- Deep-DOM scanner tests (app/browser/order_list_1688) --------------------
