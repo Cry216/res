@@ -1,8 +1,9 @@
 """UC read-only scanner for the 1688 buyer order list ("Ожидает оплаты").
 
-Opens the buyer-order-list page in the client's own UC+Chrome profile, dumps
-the page HTML for parsing and diagnostics, and never touches the composer or
-any send path.  Browser lifecycle, profile identity and headless choices are
+Opens the buyer-order-list page in the client's own UC+Chrome profile, clicks
+the "pending payment" status tab (the SPA ignores tradeStatus=waitbuyerpay on
+a cold open and lands on the delivery tab), then dumps the page HTML for
+parsing and diagnostics.  It never touches the composer or any send path.  Browser lifecycle, profile identity and headless choices are
 reused from app/browser/hello_1688.py exactly like the read-only reply check.
 The caller (order automsg service) already holds the heavy-job guard; the
 profile lock is re-acquired re-entrantly inside the same asyncio task.
@@ -48,6 +49,7 @@ _ORDER_LIST_READY_MARKERS = (
     "等待付款",
     "等待发货",
     "Не оплачено",
+    "Неоплачено",  # RU locale renders the unpaid status as one word
 )
 _LONG_ORDER_ID_RE = re.compile(r"\d{15,}")
 
@@ -56,6 +58,25 @@ _LONG_ORDER_ID_RE = re.compile(r"\d{15,}")
 # more than this many extra seconds settling.
 _MARKER_SETTLE_EXTRA_POLLS = 2
 _MARKER_SETTLE_MAX_SECONDS = 3.0
+
+# The buyer-order-list SPA ignores tradeStatus=waitbuyerpay on a cold open and
+# lands on the delivery tab, so the scanner must CLICK the "pending payment"
+# status tab before waiting for rows.  The tab is matched by TEXT across
+# locales among links/tab elements — never by DOM position.
+_PENDING_PAYMENT_TAB_LABELS = (
+    "Ожидает оплаты",
+    "等待付款",
+    "待付款",
+    "Awaiting payment",
+)
+_TAB_CANDIDATE_SELECTORS = (
+    "a",
+    '[role="tab"]',
+    '[role="link"]',
+    '[class*="tab" i]',
+)
+_TAB_FIND_WAIT_SECONDS = 10.0
+_ACTIVE_TAB_CLASS_HINTS = ("active", "selected", "current")
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,6 +213,40 @@ def _sync_read_1688_order_list(
                 duration_seconds=_elapsed(),
             )
 
+        tab_click_status = _click_pending_payment_tab(
+            driver,
+            visible_debug=visible_debug,
+            find_timeout_seconds=min(
+                _TAB_FIND_WAIT_SECONDS,
+                max(1.0, float(get_order_scan_render_wait_seconds())),
+            ),
+        )
+        if tab_click_status == "not_found":
+            _save_diagnostics_screenshot(driver)
+            _dump_diagnostics_html(driver, suffix="tab_not_found")
+            try:
+                driver.get(_order_list_fallback_url())
+                _visible_1688_log(
+                    "order_list_scan_tab_fallback=reloaded_page1", enabled=visible_debug
+                )
+            except Exception as exc:
+                fallback_error = sanitize_error(exc) or exc.__class__.__name__
+                navigation_error = navigation_error or fallback_error
+                _visible_1688_log(
+                    f"order_list_scan_tab_fallback_error={fallback_error}",
+                    enabled=visible_debug,
+                )
+            # One retry on the freshly loaded page: the click stays the
+            # primary path, the page-1 navigation is only a reset.
+            tab_click_status = _click_pending_payment_tab(
+                driver,
+                visible_debug=visible_debug,
+                find_timeout_seconds=min(
+                    _TAB_FIND_WAIT_SECONDS,
+                    max(1.0, float(get_order_scan_render_wait_seconds())),
+                ),
+            )
+
         body_text_length, ready_marker = _poll_until_ready(
             driver,
             timeout_seconds=float(get_order_scan_render_wait_seconds()),
@@ -289,6 +344,181 @@ def _looks_like_rendered_order_list(body_text: str) -> bool:
     """True only when body_text carries a marker of the REAL rendered list."""
 
     return _find_ready_marker(body_text) is not None
+
+
+def _normalize_ws(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _matched_pending_payment_label(element: Any) -> str | None:
+    """Locale label whose text the element carries (None when it matches none)."""
+
+    try:
+        text = _normalize_ws(str(element.text or ""))
+    except Exception:
+        return None
+    if not text:
+        return None
+    lowered = text.casefold()
+    for label in _PENDING_PAYMENT_TAB_LABELS:
+        if label.casefold() in lowered:
+            return label
+    return None
+
+
+def _element_is_displayed(element: Any) -> bool:
+    """Best-effort visibility check (drivers without is_displayed pass)."""
+
+    is_displayed = getattr(element, "is_displayed", None)
+    if not callable(is_displayed):
+        return True
+    try:
+        return bool(is_displayed())
+    except Exception:
+        return True
+
+
+def _class_hint_active(class_attr: Any) -> bool:
+    lowered = str(class_attr or "").lower()
+    return any(hint in lowered for hint in _ACTIVE_TAB_CLASS_HINTS)
+
+
+def _tab_element_active(element: Any) -> bool:
+    """True when the element (or a close ancestor) looks like the active tab."""
+
+    try:
+        if str(element.get_attribute("aria-selected") or "").strip().lower() == "true":
+            return True
+    except Exception:
+        return False
+    node: Any = element
+    for _ in range(3):  # the element itself plus up to two ancestors
+        try:
+            if _class_hint_active(node.get_attribute("class")):
+                return True
+        except Exception:
+            return False
+        try:
+            node = node.find_element("xpath", "..")
+        except Exception:
+            return False
+    return False
+
+
+def _class_tokens_tablike(class_attr: Any) -> bool:
+    """True when a class token names a tab (not a "table"-like false hit)."""
+
+    for token in str(class_attr or "").lower().split():
+        if "tab" in token and "table" not in token:
+            return True
+    return False
+
+
+def _scan_for_pending_payment_tab(driver: Any) -> tuple[str, Any | None]:
+    """One text sweep over link/tab candidates for the pending-payment tab.
+
+    The shortest matching text wins so a tab item beats its own container;
+    ties keep the first candidate in selector order (anchors first).
+    """
+
+    best_key: tuple[int, int, int] | None = None
+    best_label, best_element = "", None
+    for selector_index, selector in enumerate(_TAB_CANDIDATE_SELECTORS):
+        try:
+            elements = driver.find_elements("css selector", selector)
+        except Exception:
+            continue
+        for element_index, element in enumerate(elements or []):
+            label = _matched_pending_payment_label(element)
+            if label is None or not _element_is_displayed(element):
+                continue
+            if selector.startswith("[class"):
+                try:
+                    class_attr = element.get_attribute("class")
+                except Exception:
+                    class_attr = ""
+                if not _class_tokens_tablike(class_attr):
+                    continue
+            try:
+                text_length = len(_normalize_ws(str(element.text or "")))
+            except Exception:
+                text_length = 0
+            key = (text_length, selector_index, element_index)
+            if best_key is None or key < best_key:
+                best_key, best_label, best_element = key, label, element
+    return best_label, best_element
+
+
+def _find_pending_payment_tab(
+    driver: Any, *, find_timeout_seconds: float, poll_interval_seconds: float
+) -> tuple[str, Any | None]:
+    """Poll until the pending-payment tab appears (or the budget is spent)."""
+
+    deadline = time.monotonic() + max(0.0, float(find_timeout_seconds))
+    while True:
+        label, element = _scan_for_pending_payment_tab(driver)
+        if element is not None:
+            return label, element
+        if time.monotonic() >= deadline:
+            return "", None
+        time.sleep(poll_interval_seconds)
+
+
+def _log_tab_click(status: str, marker: str, *, visible_debug: bool, reason: str = "") -> None:
+    from app.browser.hello_1688 import _visible_1688_log
+
+    line = f"order_list_scan_tab_click={status} marker={marker or 'none'}"
+    if reason:
+        line = f"{line} reason={reason}"
+    _visible_1688_log(line, enabled=visible_debug)
+
+
+def _click_pending_payment_tab(
+    driver: Any,
+    *,
+    visible_debug: bool,
+    find_timeout_seconds: float = _TAB_FIND_WAIT_SECONDS,
+    poll_interval_seconds: float = _BODY_TEXT_POLL_INTERVAL_SECONDS,
+) -> str:
+    """Click the "pending payment" status tab unless it is active already.
+
+    Returns ``ok`` / ``already_active`` / ``not_found`` and always emits the
+    categorical ``order_list_scan_tab_click=`` line; never raises — the caller
+    falls back to a page-1 navigation when the tab cannot be clicked.
+    """
+
+    label, element = _find_pending_payment_tab(
+        driver,
+        find_timeout_seconds=find_timeout_seconds,
+        poll_interval_seconds=poll_interval_seconds,
+    )
+    if element is None:
+        _log_tab_click("not_found", "", visible_debug=visible_debug, reason="tab_absent")
+        return "not_found"
+    if _tab_element_active(element):
+        _log_tab_click("already_active", label, visible_debug=visible_debug)
+        return "already_active"
+    try:
+        element.click()
+    except Exception as exc:
+        _log_tab_click(
+            "not_found",
+            label,
+            visible_debug=visible_debug,
+            reason=f"click_failed:{exc.__class__.__name__}",
+        )
+        return "not_found"
+    _log_tab_click("ok", label, visible_debug=visible_debug)
+    return "ok"
+
+
+def _order_list_fallback_url() -> str:
+    """Cold-open fallback URL: the order list pinned to page 1 (click is primary)."""
+
+    base = ORDER_1688_BUYER_ORDER_LIST_URL
+    if "page=" in base:
+        return base
+    return f"{base}&page=1"
 
 
 def _settle_growing_body_text(driver: Any, body_text: str, deadline: float) -> str:

@@ -6,7 +6,8 @@ the synthetic fixture and inline HTML.  Once the real fixture exists, the
 fixture test locks the parser onto production DOM automatically.
 
 The scanner's render-wait poller (app/browser/order_list_1688) is tested here
-too, against scripted fake drivers (no real browser is started).
+too, against scripted fake drivers (no real browser is started), together with
+the pending-payment status-tab click that runs before the poll.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -267,3 +269,247 @@ def test_order_scan_render_wait_seconds_flag(monkeypatch: pytest.MonkeyPatch) ->
 
     monkeypatch.setenv("ORDER_SCAN_RENDER_WAIT_SECONDS", "0")
     assert order_flags.get_order_scan_render_wait_seconds() == 1
+
+
+# --- Pending-payment status-tab click (app/browser/order_list_1688) ---------
+
+
+class _FakeTabElement:
+    """Fake tab/anchor element with class/aria attributes and a parent chain."""
+
+    def __init__(
+        self,
+        text: str,
+        *,
+        tag: str = "a",
+        cls: str = "",
+        aria_selected: str | None = None,
+        parent: "_FakeTabElement | None" = None,
+        displayed: bool = True,
+        on_click: Any = None,
+    ) -> None:
+        self._text = text
+        self.tag_name = tag
+        self._cls = cls
+        self._aria_selected = aria_selected
+        self._parent = parent
+        self._displayed = displayed
+        self._on_click = on_click
+        self.clicks = 0
+
+    @property
+    def text(self) -> str:
+        return self._text
+
+    def get_attribute(self, name: str) -> str | None:
+        if name == "class":
+            return self._cls
+        if name == "aria-selected":
+            return self._aria_selected
+        return None
+
+    def is_displayed(self) -> bool:
+        return self._displayed
+
+    def find_element(self, by: str, selector: str) -> "_FakeTabElement":
+        if by == "xpath" and selector == ".." and self._parent is not None:
+            return self._parent
+        raise LookupError("no such element")
+
+    def click(self) -> None:
+        self.clicks += 1
+        if self._on_click is not None:
+            self._on_click()
+
+
+class _TabbedFakeDriver(_ScriptedDriver):
+    """Scripted driver plus a tab DOM (selector -> elements) and a nav log."""
+
+    def __init__(
+        self,
+        pages: list[str],
+        tabs_by_selector: dict[str, list[_FakeTabElement]] | None = None,
+    ) -> None:
+        super().__init__(pages)
+        self._tabs_by_selector = tabs_by_selector or {}
+        self.navigated_urls: list[str] = []
+
+    def find_elements(self, by: str, selector: str) -> list[_FakeTabElement]:
+        if by == "css selector":
+            return list(self._tabs_by_selector.get(selector, []))
+        return []
+
+    def get(self, url: str) -> None:
+        self.navigated_urls.append(url)
+        super().get(url)
+
+    def save_screenshot(self, path: str) -> bool:
+        Path(path).write_bytes(b"\x89PNG\r\n\x1a\n")  # real driver writes the file
+        return True
+
+
+def _tab_driver(
+    tab: _FakeTabElement | None, pages: list[str] | None = None
+) -> _TabbedFakeDriver:
+    tabs = (
+        {}
+        if tab is None
+        else {"a": [tab], '[role="tab"]': [tab], '[class*="tab" i]': [tab]}
+    )
+    return _TabbedFakeDriver(pages or [_skeleton_text()], tabs)
+
+
+def _click_tab(driver: _TabbedFakeDriver) -> str:
+    from app.browser.order_list_1688 import _click_pending_payment_tab
+
+    return _click_pending_payment_tab(
+        driver,
+        visible_debug=False,
+        find_timeout_seconds=0.05,
+        poll_interval_seconds=0.01,
+    )
+
+
+@pytest.mark.parametrize(
+    "tab_text",
+    ["Ожидает оплаты 7", "Ожидает оплаты", "等待付款", "待付款 2", "Awaiting payment"],
+)
+def test_tab_click_found_and_clicked_across_locales(tab_text: str) -> None:
+    tab = _FakeTabElement(tab_text)
+    driver = _tab_driver(tab)
+
+    assert _click_tab(driver) == "ok"
+    assert tab.clicks == 1
+
+
+def test_tab_click_already_active_skips_click() -> None:
+    cases = (
+        _FakeTabElement("Ожидает оплаты 7", aria_selected="true"),
+        _FakeTabElement("Ожидает оплаты 7", cls="tab-item--active"),
+        _FakeTabElement("Ожидает оплаты", parent=_FakeTabElement("li", cls="selected")),
+    )
+    for tab in cases:
+        driver = _tab_driver(tab)
+        assert _click_tab(driver) == "already_active"
+        assert tab.clicks == 0
+
+
+def test_tab_click_not_found_without_raising() -> None:
+    driver = _tab_driver(None)
+
+    assert _click_tab(driver) == "not_found"
+
+
+def test_tab_click_prefers_tab_item_over_container_text() -> None:
+    container = _FakeTabElement(
+        "Все Ожидает оплаты 7 Ожидает отправки Доставка Возврат и Сервис Отзыв",
+        tag="div",
+        cls="order-tablist",
+    )
+    item = _FakeTabElement("Ожидает оплаты 7")
+    driver = _TabbedFakeDriver(
+        [_skeleton_text()],
+        {"a": [item], '[class*="tab" i]': [container]},
+    )
+
+    assert _click_tab(driver) == "ok"
+    assert item.clicks == 1
+    assert container.clicks == 0
+
+
+def test_tab_click_ignores_hidden_and_table_like_candidates() -> None:
+    hidden = _FakeTabElement("Ожидает оплаты", displayed=False)
+    table = _FakeTabElement("Ожидает оплаты", tag="div", cls="status-table")
+    driver = _TabbedFakeDriver(
+        [_skeleton_text()],
+        {"a": [hidden], '[class*="tab" i]': [table]},
+    )
+
+    assert _click_tab(driver) == "not_found"
+
+
+def test_order_list_fallback_url_pins_page1() -> None:
+    from app.browser.order_list_1688 import _order_list_fallback_url
+    from app.core.order_flags import ORDER_1688_BUYER_ORDER_LIST_URL
+
+    url = _order_list_fallback_url()
+    assert url.startswith(ORDER_1688_BUYER_ORDER_LIST_URL)
+    assert "page=1" in url
+
+
+def test_sync_read_clicks_pending_payment_tab_then_reads_orders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The scanner clicks the tab first; rows that appear after it are read."""
+
+    from app.browser import hello_1688, order_list_1688
+    from app.core.order_flags import ORDER_1688_BUYER_ORDER_LIST_URL
+
+    skeleton = _skeleton_text()
+    ready_text = skeleton + "订单号 512736871034009014 Неоплачено"
+    driver = _TabbedFakeDriver([skeleton])  # before the click: no order rows
+    tab = _FakeTabElement(
+        "Ожидает оплаты 7",
+        on_click=lambda: setattr(driver, "_pages", [ready_text]),
+    )
+    driver._tabs_by_selector = {
+        "a": [tab],
+        '[role="tab"]': [tab],
+        '[class*="tab" i]': [tab],
+    }
+    driver.page_source = "<html><body>订单号 512736871034009014 Неоплачено</body></html>"
+
+    startup = SimpleNamespace(failure=None, driver=driver)
+    monkeypatch.setattr(
+        hello_1688, "_start_uc_driver_with_startup_retry", lambda *args, **kwargs: startup
+    )
+    monkeypatch.setattr(order_list_1688, "ORDER_LIST_DIAGNOSTICS_DIR", tmp_path / "diag")
+    monkeypatch.setenv("ORDER_SCAN_RENDER_WAIT_SECONDS", "2")
+
+    result = order_list_1688._sync_read_1688_order_list(
+        profile_dir=str(tmp_path / "profile"),
+        open_timeout_seconds=60.0,
+        visible_debug_override=True,
+    )
+
+    assert result.success is True
+    assert result.final_result == "ok"
+    assert tab.clicks == 1
+    assert driver.navigated_urls == [ORDER_1688_BUYER_ORDER_LIST_URL]  # no fallback
+    out = capsys.readouterr().out
+    assert "order_list_scan_tab_click=ok marker=Ожидает оплаты" in out
+
+
+def test_sync_read_tab_not_found_falls_back_and_never_crashes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Missing tab: categorical log + diagnostics dump + page-1 fallback, no crash."""
+
+    from app.browser import hello_1688, order_list_1688
+    from app.browser.order_list_1688 import _order_list_fallback_url
+
+    skeleton = _skeleton_text()
+    driver = _TabbedFakeDriver([skeleton])  # no tab elements at all
+    driver.page_source = f"<html><body>{skeleton}</body></html>"
+
+    startup = SimpleNamespace(failure=None, driver=driver)
+    monkeypatch.setattr(
+        hello_1688, "_start_uc_driver_with_startup_retry", lambda *args, **kwargs: startup
+    )
+    monkeypatch.setattr(order_list_1688, "ORDER_LIST_DIAGNOSTICS_DIR", tmp_path / "diag")
+    monkeypatch.setenv("ORDER_SCAN_RENDER_WAIT_SECONDS", "1")
+
+    result = order_list_1688._sync_read_1688_order_list(
+        profile_dir=str(tmp_path / "profile"),
+        open_timeout_seconds=60.0,
+        visible_debug_override=True,
+    )
+
+    assert result.success is False
+    assert result.final_result == "order_list_not_loaded"  # honest, loop survived
+    assert driver.navigated_urls[-1] == _order_list_fallback_url()
+    assert "order_list_scan_tab_click=not_found" in capsys.readouterr().out
+
+    diagnostics_dir = tmp_path / "diag"
+    assert list(diagnostics_dir.glob("dump_tab_not_found_*.html")), "HTML dump missing"
+    assert list(diagnostics_dir.glob("*.png")), "diagnostics screenshot missing"
