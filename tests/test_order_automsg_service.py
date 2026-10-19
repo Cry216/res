@@ -943,7 +943,10 @@ def test_client_notifications_on_sends(
 def test_task_and_watch_created_after_msg1(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, automsg_env: None
 ) -> None:
+    """Opt-in mode (ORDER_AUTOMSG_WATCH_ENABLED=true): task + watcher attached."""
+
     monkeypatch.setenv("ORDER_AUTOMSG_DRY_RUN", "false")
+    monkeypatch.setenv("ORDER_AUTOMSG_WATCH_ENABLED", "true")
     scanner = FakeScanner(OrderListReadResult(success=True, html=TWO_OFFER_HTML, final_result="ok"))
     sender = FakeSender([_ok_send()])
     service, engine = _service(tmp_path, scanner, sender)
@@ -971,6 +974,42 @@ def test_task_and_watch_created_after_msg1(
             watch_calls = service._watch_enabler.calls  # type: ignore[attr-defined]
             assert len(watch_calls) == 2
             assert {call["task_id"] for call in watch_calls} == {job.task_id for job in jobs}
+        finally:
+            await engine.dispose()
+
+    _run(scenario())
+
+
+def test_watch_disabled_by_default_client_spec(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, automsg_env: None
+) -> None:
+    """Client spec 20.10: only MSG1 + MSG2 — no tasks, no watcher, no drafts.
+
+    MSG2 must still send (it never depended on the negotiation task), and the
+    job rows keep task_id=NULL.
+    """
+
+    monkeypatch.setenv("ORDER_AUTOMSG_DRY_RUN", "false")
+    scanner = FakeScanner(OrderListReadResult(success=True, html=TWO_OFFER_HTML, final_result="ok"))
+    sender = FakeSender([_ok_send()])
+    service, engine = _service(tmp_path, scanner, sender)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    async def scenario() -> None:
+        try:
+            await _enable_user(engine)
+            first = await service.run_cycle_for_user(telegram_user_id=USER_ID, bot=None)
+            assert first.msg1_sent == 2
+            await _make_msg2_due(engine)
+            result = await service.run_cycle_for_user(telegram_user_id=USER_ID, bot=None)
+            assert result.msg1_sent == 0  # MSG1 already delivered in the first cycle
+            assert result.msg2_sent == 2
+
+            async with factory() as session:
+                jobs = await list_recent_jobs(telegram_user_id=USER_ID, limit=10, session=session)
+                assert all(job.task_id is None for job in jobs)
+                assert all(job.status == "done" for job in jobs)
+            assert service._watch_enabler.calls == []  # type: ignore[attr-defined]
         finally:
             await engine.dispose()
 
@@ -1084,6 +1123,7 @@ def test_negotiation_task_chat_url_carries_offer_id(
     """
 
     monkeypatch.setenv("ORDER_AUTOMSG_DRY_RUN", "false")
+    monkeypatch.setenv("ORDER_AUTOMSG_WATCH_ENABLED", "true")
     scanner = FakeScanner(OrderListReadResult(success=True, html=TWO_OFFER_HTML, final_result="ok"))
     sender = FakeSender([_ok_send()])  # browser URL without offerId
     service, engine = _service(tmp_path, scanner, sender)
@@ -1120,6 +1160,7 @@ def test_negotiation_task_chat_url_keeps_existing_offer_id(
     """A chat URL that already pins an offerId is stored byte-identical."""
 
     monkeypatch.setenv("ORDER_AUTOMSG_DRY_RUN", "false")
+    monkeypatch.setenv("ORDER_AUTOMSG_WATCH_ENABLED", "true")
     pinned_url = "https://air.1688.com/app/ctf-page/def_cbu_web_im/index.html?offerId=700999"
     scanner = FakeScanner(OrderListReadResult(success=True, html=TWO_OFFER_HTML, final_result="ok"))
     sender = FakeSender([_ok_send(chat_url=pinned_url)])

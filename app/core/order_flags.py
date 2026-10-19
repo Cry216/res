@@ -57,6 +57,7 @@ class OrderAutomsgFlags:
     daily_cap: int
     initial_backlog_enabled: bool
     quiet_hours: str
+    watch_enabled: bool
 
 
 def get_order_automsg_flags() -> OrderAutomsgFlags:
@@ -69,6 +70,7 @@ def get_order_automsg_flags() -> OrderAutomsgFlags:
         daily_cap=max(1, _env_int("ORDER_DAILY_CAP", DEFAULT_ORDER_DAILY_CAP)),
         initial_backlog_enabled=_env_bool("INITIAL_BACKLOG_ENABLED", True),
         quiet_hours=getenv("ORDER_QUIET_HOURS", "").strip(),
+        watch_enabled=_env_bool("ORDER_AUTOMSG_WATCH_ENABLED", False),
     )
 
 

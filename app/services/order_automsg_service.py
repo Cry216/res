@@ -1,6 +1,8 @@
 """Order automsg worker: scan unpaid 1688 orders, send the two client-approved
-Chinese templates (MSG1 immediately, MSG2 after ORDER_MSG2_DELAY_MIN), and hand
-the conversation to the reply watcher via regular negotiation tasks.
+Chinese templates (MSG1 immediately, MSG2 after ORDER_MSG2_DELAY_MIN), and
+stop there — the client handles the rest of the chat himself.  Attaching the
+reply watcher (drafts, reply pushes) is opt-in via ORDER_AUTOMSG_WATCH_ENABLED
+(default OFF, client spec 20.10: nothing but the two scripted messages).
 
 MSG1 goes through the EXISTING saved-chat UC path (send_saved_1688_chat_message_with_uc)
 using the chat URL extracted from the order list row (supplier cell hrefs, with
@@ -710,12 +712,18 @@ class OrderAutomsgService:
                 message_text=MSG1_TEXT,
             )
             if outcome.success:
-                task_id = await self._create_task_for_order(
-                    telegram_user_id=telegram_user_id,
-                    job=job,
-                    target_url=str(job.product_url or job.shop_url or "").strip(),
-                    chat_url=outcome.supplier_chat_url or chat_url,
-                )
+                # Client spec 20.10: the bot's whole job is the two scripted
+                # messages; negotiation tasks + the reply watcher (drafts,
+                # reply pushes) are opt-in via ORDER_AUTOMSG_WATCH_ENABLED,
+                # default OFF — after MSG2 the client handles the chat himself.
+                task_id = None
+                if flags.watch_enabled:
+                    task_id = await self._create_task_for_order(
+                        telegram_user_id=telegram_user_id,
+                        job=job,
+                        target_url=str(job.product_url or job.shop_url or "").strip(),
+                        chat_url=outcome.supplier_chat_url or chat_url,
+                    )
                 msg2_due_at = datetime.now(timezone.utc) + timedelta(minutes=flags.msg2_delay_min)
                 await self._confirm_msg1(
                     job_id=int(job.id),
