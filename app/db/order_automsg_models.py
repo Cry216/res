@@ -44,6 +44,13 @@ class AutoOrderJob(Base):
     telegram_user_id: Mapped[int] = mapped_column(BigInteger, index=True, nullable=False)
     order_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     supplier_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # Authoritative Chinese shop name as shown in the 1688 chat header.  Rows
+    # created by the pre-f4002c7 backlog build carry a Russian display name in
+    # supplier_name (it was translated at creation); the repair script
+    # (scripts/maintenance/fix_automsg_supplier_names.py) fills this column
+    # for them from the mismatch journal.  New rows leave it NULL — the
+    # parser already stores the CN name in supplier_name.
+    supplier_name_cn: Mapped[str | None] = mapped_column(String(255), nullable=True)
     supplier_touid: Mapped[str | None] = mapped_column(String(128), nullable=True)
     chat_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     product_url: Mapped[str | None] = mapped_column(Text, nullable=True)

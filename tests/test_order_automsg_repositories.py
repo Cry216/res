@@ -22,7 +22,10 @@ from sqlalchemy import inspect
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.db.order_automsg_migration import apply_order_automsg_migration
+from app.db.order_automsg_migration import (
+    ORDER_AUTOMSG_SCHEMA_VERSION,
+    apply_order_automsg_migration,
+)
 from app.db.order_automsg_models import AutoOrderJob, Base
 from app.db.order_automsg_repositories import (
     claim_msg1,
@@ -98,6 +101,7 @@ def test_order_automsg_migration_creates_tables_and_is_idempotent(tmp_path: Path
                     "telegram_user_id",
                     "order_id",
                     "supplier_name",
+                    "supplier_name_cn",
                     "supplier_touid",
                     "chat_url",
                     "product_url",
@@ -115,6 +119,52 @@ def test_order_automsg_migration_creates_tables_and_is_idempotent(tmp_path: Path
                     "updated_at",
                 } <= job_columns
                 assert "uq_auto_order_jobs_user_order" in index_names
+
+                again = await apply_order_automsg_migration(engine)
+                assert again.status == "already_applied"
+            finally:
+                await engine.dispose()
+
+        _run(scenario())
+
+    run()
+
+
+def test_order_automsg_migration_upgrades_missing_supplier_name_cn(tmp_path: Path) -> None:
+    """A database created before the supplier_name_cn step upgrades in place."""
+
+    def run() -> None:
+        engine = _engine(tmp_path, "upgrade")
+
+        async def scenario() -> None:
+            try:
+                first = await apply_order_automsg_migration(engine)
+                assert first.status == "applied"
+
+                # Simulate the pre-20261020 database: keep the base version
+                # recorded, drop the new column and forget the step version.
+                async with engine.begin() as connection:
+                    await connection.exec_driver_sql(
+                        "ALTER TABLE auto_order_jobs DROP COLUMN supplier_name_cn"
+                    )
+                    await connection.exec_driver_sql(
+                        "DELETE FROM app_schema_migrations "
+                        f"WHERE version = '{ORDER_AUTOMSG_SCHEMA_VERSION}'"
+                    )
+
+                upgraded = await apply_order_automsg_migration(engine)
+                assert upgraded.status == "applied"
+
+                def _columns(sync_connection: Any) -> set[str]:
+                    inspector = inspect(sync_connection)
+                    return {
+                        str(column["name"])
+                        for column in inspector.get_columns("auto_order_jobs")
+                    }
+
+                async with engine.connect() as connection:
+                    columns = await connection.run_sync(_columns)
+                assert "supplier_name_cn" in columns
 
                 again = await apply_order_automsg_migration(engine)
                 assert again.status == "already_applied"

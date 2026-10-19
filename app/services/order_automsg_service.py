@@ -254,6 +254,36 @@ def _names_match(expected: str, actual: str) -> bool:
     return expected_key in actual_key or actual_key in expected_key
 
 
+def _expected_name_candidates(job: Any) -> list[str]:
+    """Supplier names the chat header may legitimately show for this job.
+
+    Rows created by the pre-f4002c7 backlog build carry a Russian display
+    name in supplier_name (it was translated at creation), while the chat
+    header shows the Chinese shop name — comparing only supplier_name made
+    every legacy job fail as supplier_name_mismatch before MSG2 (prod
+    incident 19.10).  The check therefore accepts, in order: supplier_name_cn
+    (authoritative CN name filled by the repair script), supplier_name (CN
+    for rows created by the current parser), and the touid suffix
+    (cnalichn<nick> -> nick).  Matching itself stays the lenient containment
+    of _names_match.
+    """
+
+    candidates: list[str] = []
+    for raw in (
+        getattr(job, "supplier_name_cn", None),
+        getattr(job, "supplier_name", None),
+    ):
+        value = str(raw or "").strip()
+        if value and value not in candidates:
+            candidates.append(value)
+    touid = str(getattr(job, "supplier_touid", "") or "").strip()
+    if touid:
+        suffix = supplier_display_name(touid).strip()
+        if suffix and suffix not in candidates:
+            candidates.append(suffix)
+    return candidates
+
+
 class OrderAutomsgService:
     def __init__(
         self,
@@ -807,10 +837,14 @@ class OrderAutomsgService:
                     sanitize_error(exc) or exc.__class__.__name__,
                 )
             expected_name = str(job.supplier_name or "").strip()
+            expected_candidates = _expected_name_candidates(job)
             if (
                 actual_name is not None
-                and expected_name
-                and not _names_match(expected_name, actual_name)
+                and expected_candidates
+                and not any(
+                    _names_match(candidate, actual_name)
+                    for candidate in expected_candidates
+                )
             ):
                 # The chat header does not match the order's supplier — treat
                 # this as a safety stop, never re-send from this job.
@@ -821,7 +855,7 @@ class OrderAutomsgService:
                 )
                 logger.warning(
                     "order_automsg_supplier_mismatch order_id=%s expected=%s actual=%s",
-                    telegram_user_id,
+                    job.order_id,
                     expected_name,
                     actual_name,
                 )

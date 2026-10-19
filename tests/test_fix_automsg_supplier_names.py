@@ -1,0 +1,292 @@
+"""fix_automsg_supplier_names repair script: journal backfill + reset.
+
+Loads scripts/maintenance/fix_automsg_supplier_names.py by path (same pattern
+as test_fix_automsg_chat_urls_repair_is_idempotent) and exercises the repair
+on a throwaway SQLite database: dry-run reports but writes nothing, apply
+backfills supplier_name_cn from the mismatch journal and resets the
+mismatch-failed jobs to waiting_msg2, and a second apply changes nothing
+(idempotent).
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session
+
+from app.db.order_automsg_models import AutoOrderJob, Base
+
+RU_MASK = "Нинбо Динчжэ Электронная Коммерция Лтд."
+CN_MASK = "宁波鼎哲道具有限公司"
+RU_FLOWERS = "Фуцзянь Цзинхуэй ООО"
+CN_FLOWERS = "福建兢辉环保科技有限公司"
+
+# Journal excerpt mimicking the prod log: the mismatch guard logged
+# telegram_user_id as order_id (the log-arg bug), expected carries the RU
+# name (with spaces), actual the CN header name.
+JOURNAL_TEXT = "\n".join(
+    [
+        "2026-10-19 21:14:03 order_automsg_supplier_mismatch order_id=1682256862 "
+        f"expected={RU_MASK} actual={CN_MASK}",
+        "2026-10-19 21:14:31 order_automsg_supplier_mismatch order_id=1682256862 "
+        f"expected={RU_FLOWERS} actual={CN_FLOWERS}",
+        "2026-10-19 21:15:02 unrelated line order_automsg_msg1_sent telegram_user_id=1",
+    ]
+) + "\n"
+
+
+def _load_script() -> Any:
+    script_path = (
+        Path(__file__).resolve().parents[1]
+        / "scripts"
+        / "maintenance"
+        / "fix_automsg_supplier_names.py"
+    )
+    spec = importlib.util.spec_from_file_location("fix_automsg_supplier_names", script_path)
+    assert spec is not None and spec.loader is not None
+    script = importlib.util.module_from_spec(spec)
+    # dataclasses (from __future__ import annotations) resolve their string
+    # annotations through sys.modules at class creation time.
+    sys.modules[spec.name] = script
+    spec.loader.exec_module(script)
+    return script
+
+
+def _utc(minutes_ago: int) -> datetime:
+    return datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)
+
+
+def _prepare_db(db_path: Path) -> None:
+    engine = create_engine(f"sqlite:///{db_path.as_posix()}")
+    with engine.begin() as connection:
+        Base.metadata.create_all(connection)
+    with Session(engine) as session:
+        session.add_all(
+            [
+                AutoOrderJob(  # mismatch-failed, journal knows the CN name -> reset
+                    telegram_user_id=1682256862,
+                    order_id="5127876037025145407",
+                    supplier_name=RU_MASK,
+                    supplier_touid="cnalichn宁波鼎哲道具有限公司",
+                    chat_url="https://air.1688.com/app/x/def_cbu_web_im/index.html?touid=cnalichnx",
+                    status="failed",
+                    last_error="supplier_name_mismatch",
+                    msg1_sent_at=_utc(180),
+                    msg2_due_at=_utc(120),
+                    msg2_sent_at=_utc(119),  # claim timestamp of the failed attempt
+                    attempts=2,
+                    task_id=29,
+                ),
+                AutoOrderJob(  # mismatch-failed, journal knows the CN name -> reset
+                    telegram_user_id=1682256862,
+                    order_id="5127368871034009014",
+                    supplier_name=RU_FLOWERS,
+                    supplier_touid="cnalichn兢辉辅料",
+                    chat_url="https://air.1688.com/app/x/def_cbu_web_im/index.html?touid=cnalichny",
+                    status="failed",
+                    last_error="supplier_name_mismatch",
+                    msg1_sent_at=_utc(170),
+                    msg2_due_at=_utc(110),
+                    msg2_sent_at=_utc(109),
+                    attempts=2,
+                    task_id=35,
+                ),
+                AutoOrderJob(  # waiting_msg2 without CN name: nothing to do here
+                    telegram_user_id=1682256862,
+                    order_id="5127546566039009014",
+                    supplier_name="Шуюэ Гармент Ко., Лтд.",
+                    supplier_touid="cnalichn舒月服装源头工厂",
+                    status="waiting_msg2",
+                    msg1_sent_at=_utc(160),
+                    attempts=1,
+                ),
+                AutoOrderJob(  # mismatch-failed, journal has no pair -> left failed
+                    telegram_user_id=1682256862,
+                    order_id="5127546530045045024",
+                    supplier_name="Совсем Неизвестный Поставщик ООО",
+                    supplier_touid="cnalichnнеизвестный",
+                    status="failed",
+                    last_error="supplier_name_mismatch",
+                    msg1_sent_at=_utc(150),
+                    attempts=2,
+                ),
+                AutoOrderJob(  # mismatch-failed but MSG1 never sent -> untouched
+                    telegram_user_id=1682256862,
+                    order_id="5127546602035009014",
+                    supplier_name="Иу Лошэн ООО",
+                    supplier_touid="cnalichn落生饰品厂",
+                    status="failed",
+                    last_error="supplier_name_mismatch",
+                    msg1_sent_at=None,
+                    attempts=2,
+                ),
+            ]
+        )
+        session.commit()
+    engine.dispose()
+
+
+def _load_jobs(db_path: Path) -> dict[str, Any]:
+    engine = create_engine(f"sqlite:///{db_path.as_posix()}")
+    try:
+        with Session(engine) as session:
+            jobs = session.execute(select(AutoOrderJob)).scalars().all()
+            rows = {str(job.order_id): job for job in jobs}
+            for job in jobs:
+                session.expunge(job)
+            return rows
+    finally:
+        engine.dispose()
+
+
+def test_repair_dry_run_reports_but_writes_nothing(tmp_path: Path) -> None:
+    script = _load_script()
+    journal = tmp_path / "journal.txt"
+    journal.write_text(JOURNAL_TEXT, encoding="utf-8")
+    db_path = tmp_path / "repair.db"
+    _prepare_db(db_path)
+
+    name_map = script.build_name_mapping(journal_paths=[journal])
+    summary = script.repair_database(db_path, apply=False, name_map=name_map)
+
+    assert summary.scanned == 5
+    assert [change.order_id for change in summary.backfilled] == [
+        "5127876037025145407",
+        "5127368871034009014",
+    ]
+    assert [reset.order_id for reset in summary.reset] == [
+        "5127876037025145407",
+        "5127368871034009014",
+    ]
+    assert [stuck.order_id for stuck in summary.failed_no_cn] == ["5127546530045045024"]
+    assert [stuck.order_id for stuck in summary.failed_no_msg1] == ["5127546602035009014"]
+
+    jobs = _load_jobs(db_path)
+    mask = jobs["5127876037025145407"]
+    assert mask.supplier_name_cn is None
+    assert mask.status == "failed"
+    assert mask.attempts == 2
+    assert mask.msg2_sent_at is not None
+
+
+def test_repair_apply_backfills_and_resets(tmp_path: Path) -> None:
+    script = _load_script()
+    journal = tmp_path / "journal.txt"
+    journal.write_text(JOURNAL_TEXT, encoding="utf-8")
+    db_path = tmp_path / "repair.db"
+    _prepare_db(db_path)
+
+    name_map = script.build_name_mapping(journal_paths=[journal])
+    summary = script.repair_database(db_path, apply=True, name_map=name_map)
+
+    assert summary.apply is True
+    assert len(summary.backfilled) == 2
+    assert len(summary.reset) == 2
+
+    jobs = _load_jobs(db_path)
+
+    mask = jobs["5127876037025145407"]
+    assert mask.supplier_name_cn == CN_MASK
+    assert mask.supplier_name == RU_MASK  # RU name never rewritten (additive only)
+    assert mask.status == "waiting_msg2"
+    assert mask.attempts == 1
+    assert mask.last_error is None
+    assert mask.msg2_sent_at is None
+    assert mask.msg1_sent_at is not None  # MSG1 history preserved
+    assert mask.msg2_due_at is not None
+
+    flowers = jobs["5127368871034009014"]
+    assert flowers.supplier_name_cn == CN_FLOWERS
+    assert flowers.status == "waiting_msg2"
+    assert flowers.attempts == 1
+    assert flowers.last_error is None
+    assert flowers.msg2_sent_at is None
+
+    # Rows outside the repair scope stay exactly as they were.
+    shuyue = jobs["5127546566039009014"]
+    assert shuyue.supplier_name_cn is None
+    assert shuyue.status == "waiting_msg2"
+    unknown = jobs["5127546530045045024"]
+    assert unknown.supplier_name_cn is None
+    assert unknown.status == "failed"
+    assert unknown.last_error == "supplier_name_mismatch"
+    no_msg1 = jobs["5127546602035009014"]
+    assert no_msg1.supplier_name_cn is None
+    assert no_msg1.status == "failed"
+
+
+def test_repair_apply_is_idempotent(tmp_path: Path) -> None:
+    script = _load_script()
+    journal = tmp_path / "journal.txt"
+    journal.write_text(JOURNAL_TEXT, encoding="utf-8")
+    db_path = tmp_path / "repair.db"
+    _prepare_db(db_path)
+
+    name_map = script.build_name_mapping(journal_paths=[journal])
+    first = script.repair_database(db_path, apply=True, name_map=name_map)
+    assert len(first.backfilled) == 2
+    assert len(first.reset) == 2
+
+    second = script.repair_database(db_path, apply=True, name_map=name_map)
+    assert second.backfilled == []
+    assert second.reset == []
+    assert second.already_cn == 2
+    assert [stuck.order_id for stuck in second.failed_no_cn] == ["5127546530045045024"]
+    assert [stuck.order_id for stuck in second.failed_no_msg1] == ["5127546602035009014"]
+
+
+def test_build_name_mapping_precedence_and_parsing(tmp_path: Path) -> None:
+    script = _load_script()
+    journal = tmp_path / "journal.txt"
+    journal.write_text(JOURNAL_TEXT, encoding="utf-8")
+
+    # Journal parsing: greedy expected (RU name with spaces), last actual key.
+    assert script.parse_journal(journal) == [
+        (RU_MASK, CN_MASK),
+        (RU_FLOWERS, CN_FLOWERS),
+    ]
+    try:
+        script.parse_journal(tmp_path / "missing.txt")
+        raise AssertionError("expected SystemExit for a missing journal file")
+    except SystemExit:
+        pass
+
+    map_file = tmp_path / "map.tsv"
+    map_file.write_text(f"{RU_FLOWERS}\t兢辉辅料\n# comment\n", encoding="utf-8")
+
+    # Explicit sources win over the journal: map-file over journal, pairs over everything.
+    mapping = script.build_name_mapping(
+        journal_paths=[journal],
+        map_file=map_file,
+        pairs=[f"{RU_MASK}=另一家店铺"],
+    )
+    assert mapping[RU_MASK] == "另一家店铺"
+    assert mapping[RU_FLOWERS] == "兢辉辅料"
+
+    # Lookup falls back to whitespace/case-insensitive keys.
+    assert mapping["  Нинбо   Динчжэ Электронная   Коммерция Лтд. "] == "另一家店铺"
+    assert "неизвестное имя" not in mapping
+
+
+def test_main_dry_run_end_to_end(tmp_path: Path, capsys: Any) -> None:
+    script = _load_script()
+    journal = tmp_path / "journal.txt"
+    journal.write_text(JOURNAL_TEXT, encoding="utf-8")
+    db_path = tmp_path / "repair.db"
+    _prepare_db(db_path)
+
+    exit_code = script.main(["--dry-run", "--db", str(db_path), "--journal", str(journal)])
+    assert exit_code == 0
+    output = capsys.readouterr().out
+    assert "DRY-RUN" in output
+    assert "backfilled=2" in output
+    assert "reset=2" in output
+
+    # Missing pairs -> explicit exit code, no DB access.
+    exit_code = script.main(["--dry-run", "--db", str(db_path)])
+    assert exit_code == 2

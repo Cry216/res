@@ -783,6 +783,139 @@ def test_supplier_name_mismatch_blocks_msg2(
     _run(scenario())
 
 
+async def _set_job_supplier_names(engine: Any, **fields: Any) -> None:
+    """Rewrite supplier identity columns of every job (legacy-row simulation)."""
+
+    from sqlalchemy import update
+
+    from app.db.order_automsg_models import AutoOrderJob
+
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as session:
+        await session.execute(update(AutoOrderJob).values(**fields))
+        await session.commit()
+
+
+def test_msg2_matches_supplier_name_cn_on_legacy_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, automsg_env: None
+) -> None:
+    """Pre-f4002c7 rows carry a RU supplier_name; supplier_name_cn decides.
+
+    Prod incident 19.10: every legacy job hard-failed as
+    supplier_name_mismatch because only supplier_name (RU translation) was
+    compared with the CN chat header.  With supplier_name_cn backfilled, MSG2
+    goes out; the touid suffix (a/b) deliberately does NOT match the header,
+    so only the CN column can carry the match.
+    """
+
+    monkeypatch.setenv("ORDER_AUTOMSG_DRY_RUN", "false")
+    scanner = FakeScanner(OrderListReadResult(success=True, html=TWO_OFFER_HTML, final_result="ok"))
+    sender = FakeSender([_ok_send()])
+    verifier = FakeHeaderVerifier("宁波鼎哲道具有限公司")
+    service, engine = _service(tmp_path, scanner, sender, verifier)
+
+    async def scenario() -> None:
+        try:
+            await _enable_user(engine)
+            await service.run_cycle_for_user(telegram_user_id=USER_ID, bot=None)
+            await _set_job_supplier_names(
+                engine,
+                supplier_name="Нинбо Динчжэ Электронная Коммерция Лтд.",
+                supplier_name_cn="宁波鼎哲道具有限公司",
+            )
+            await _make_msg2_due(engine)
+            result = await service.run_cycle_for_user(telegram_user_id=USER_ID, bot=None)
+            assert result.msg2_sent == 2
+            assert result.msg2_failed == 0
+
+            factory = async_sessionmaker(engine, expire_on_commit=False)
+            async with factory() as session:
+                jobs = await list_recent_jobs(telegram_user_id=USER_ID, limit=10, session=session)
+                assert all(job.status == "done" for job in jobs)
+                assert all(job.last_error is None for job in jobs)
+        finally:
+            await engine.dispose()
+
+    _run(scenario())
+
+
+def test_msg2_matches_touid_suffix_when_cn_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, automsg_env: None
+) -> None:
+    """Without supplier_name_cn the touid suffix (cnalichn<nick>) still matches."""
+
+    monkeypatch.setenv("ORDER_AUTOMSG_DRY_RUN", "false")
+    scanner = FakeScanner(OrderListReadResult(success=True, html=TWO_OFFER_HTML, final_result="ok"))
+    sender = FakeSender([_ok_send()])
+    verifier = FakeHeaderVerifier("宁波鼎哲道具有限公司")
+    service, engine = _service(tmp_path, scanner, sender, verifier)
+
+    async def scenario() -> None:
+        try:
+            await _enable_user(engine)
+            await service.run_cycle_for_user(telegram_user_id=USER_ID, bot=None)
+            await _set_job_supplier_names(
+                engine,
+                supplier_name="Нинбо Динчжэ Электронная Коммерция Лтд.",
+                supplier_name_cn=None,
+                supplier_touid="cnalichn宁波鼎哲道具有限公司",
+            )
+            await _make_msg2_due(engine)
+            result = await service.run_cycle_for_user(telegram_user_id=USER_ID, bot=None)
+            assert result.msg2_sent == 2
+            assert result.msg2_failed == 0
+        finally:
+            await engine.dispose()
+
+    _run(scenario())
+
+
+def test_supplier_mismatch_log_reports_order_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    automsg_env: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The mismatch journal line carries the real order_id (not telegram_user_id)."""
+
+    import logging as logging_module
+    import re as re_module
+
+    monkeypatch.setenv("ORDER_AUTOMSG_DRY_RUN", "false")
+    scanner = FakeScanner(OrderListReadResult(success=True, html=TWO_OFFER_HTML, final_result="ok"))
+    sender = FakeSender([_ok_send()])
+    verifier = FakeHeaderVerifier("совсем другой поставщик")
+    service, engine = _service(tmp_path, scanner, sender, verifier)
+
+    async def scenario() -> None:
+        try:
+            await _enable_user(engine)
+            await service.run_cycle_for_user(telegram_user_id=USER_ID, bot=None)
+            await _make_msg2_due(engine)
+            result = await service.run_cycle_for_user(telegram_user_id=USER_ID, bot=None)
+            assert result.msg2_sent == 0
+            assert result.msg2_failed == 2
+        finally:
+            await engine.dispose()
+
+    with caplog.at_level(logging_module.WARNING, logger="app.services.order_automsg_service"):
+        _run(scenario())
+
+    records = [
+        record
+        for record in caplog.records
+        if "order_automsg_supplier_mismatch" in record.getMessage()
+    ]
+    assert records, "expected supplier_mismatch journal lines"
+    reported_orders: set[str] = set()
+    for record in records:
+        match = re_module.search(r"order_id=(\S+)", record.getMessage())
+        assert match is not None
+        reported_orders.add(match.group(1))
+    assert reported_orders == {"1111222233334441", "1111222233334442"}
+    assert str(USER_ID) not in reported_orders
+
+
 def test_client_notifications_on_sends(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, automsg_env: None
 ) -> None:

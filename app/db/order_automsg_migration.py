@@ -3,7 +3,8 @@
 Explicit, idempotent SQLite migration for the unpaid-order automsg feature
 (same discipline as milestone_1a / burnin_hf4: startup stays read-only, schema
 changes run through this module).  Additive only: creates two new tables plus
-their indexes; no existing table is altered.  Run before restarting the bot:
+their indexes, then adds new nullable columns (ALTER TABLE ... ADD COLUMN) —
+no rename, no drop, no type change.  Run before restarting the bot:
 
     python -m app.db.order_automsg_migration
 """
@@ -21,7 +22,9 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from app.core.config import settings
 
 
-ORDER_AUTOMSG_SCHEMA_VERSION = "20261017_01_order_automsg_tables"
+ORDER_AUTOMSG_BASE_SCHEMA_VERSION = "20261017_01_order_automsg_tables"
+# Current schema version: the base tables plus every recorded additive step.
+ORDER_AUTOMSG_SCHEMA_VERSION = "20261020_01_order_automsg_supplier_name_cn"
 MIGRATION_TABLE = "app_schema_migrations"
 
 REQUIRED_AUTO_ORDER_JOB_COLUMNS = frozenset(
@@ -30,6 +33,7 @@ REQUIRED_AUTO_ORDER_JOB_COLUMNS = frozenset(
         "telegram_user_id",
         "order_id",
         "supplier_name",
+        "supplier_name_cn",
         "supplier_touid",
         "chat_url",
         "product_url",
@@ -104,6 +108,19 @@ CREATE TABLE IF NOT EXISTS order_automsg_user_settings (
 """
 
 
+# Additive column steps applied after the base tables exist.  Each step runs
+# at most once per database (recorded in app_schema_migrations) and only adds
+# a new nullable column — no rename, no drop, no type change.
+_ADDITIVE_COLUMN_STEPS: tuple[tuple[str, str, str, str], ...] = (
+    (
+        ORDER_AUTOMSG_SCHEMA_VERSION,
+        "auto_order_jobs",
+        "supplier_name_cn",
+        "ALTER TABLE auto_order_jobs ADD COLUMN supplier_name_cn VARCHAR(255)",
+    ),
+)
+
+
 class OrderAutomsgMigrationError(RuntimeError):
     """Raised when the explicit order-automsg migration cannot run safely."""
 
@@ -146,6 +163,19 @@ def _schema_problem(connection: Any) -> str | None:
     return None
 
 
+def _record_migration_step(connection: Any, version: str) -> None:
+    connection.execute(
+        text(
+            f"INSERT INTO {MIGRATION_TABLE} (version, applied_at) "
+            "VALUES (:version, :applied_at)"
+        ),
+        {
+            "version": version,
+            "applied_at": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+
+
 def _apply_sqlite_migration(connection: Any) -> str:
     connection.exec_driver_sql(
         f"""
@@ -155,35 +185,38 @@ def _apply_sqlite_migration(connection: Any) -> str:
         )
         """
     )
-    existing_version = connection.execute(
-        text(f"SELECT version FROM {MIGRATION_TABLE} WHERE version = :version"),
-        {"version": ORDER_AUTOMSG_SCHEMA_VERSION},
-    ).scalar_one_or_none()
-    if existing_version is not None:
-        problem = _schema_problem(connection)
-        if problem:
-            raise OrderAutomsgMigrationError(f"recorded_migration_is_incomplete: {problem}")
-        return "already_applied"
+    recorded_versions: set[str] = {
+        str(row)
+        for row in connection.execute(
+            text(f"SELECT version FROM {MIGRATION_TABLE}")
+        ).scalars()
+    }
+    applied_now = False
 
-    connection.exec_driver_sql(_SQLITE_AUTO_ORDER_JOBS_TABLE_SQL)
-    for index_sql in _SQLITE_AUTO_ORDER_JOBS_INDEX_SQL:
-        connection.exec_driver_sql(index_sql)
-    connection.exec_driver_sql(_SQLITE_ORDER_AUTOMSG_SETTINGS_TABLE_SQL)
+    if ORDER_AUTOMSG_BASE_SCHEMA_VERSION not in recorded_versions:
+        connection.exec_driver_sql(_SQLITE_AUTO_ORDER_JOBS_TABLE_SQL)
+        for index_sql in _SQLITE_AUTO_ORDER_JOBS_INDEX_SQL:
+            connection.exec_driver_sql(index_sql)
+        connection.exec_driver_sql(_SQLITE_ORDER_AUTOMSG_SETTINGS_TABLE_SQL)
+        _record_migration_step(connection, ORDER_AUTOMSG_BASE_SCHEMA_VERSION)
+        applied_now = True
+
+    for step_version, table_name, column_name, column_ddl in _ADDITIVE_COLUMN_STEPS:
+        if step_version in recorded_versions:
+            continue
+        if table_name not in set(inspect(connection).get_table_names()):
+            raise OrderAutomsgMigrationError(f"missing_table={table_name}")
+        if column_name not in _column_names(connection, table_name):
+            connection.exec_driver_sql(column_ddl)
+        _record_migration_step(connection, step_version)
+        applied_now = True
 
     problem = _schema_problem(connection)
     if problem:
-        raise OrderAutomsgMigrationError(f"migration_incomplete: {problem}")
-    connection.execute(
-        text(
-            f"INSERT INTO {MIGRATION_TABLE} (version, applied_at) "
-            "VALUES (:version, :applied_at)"
-        ),
-        {
-            "version": ORDER_AUTOMSG_SCHEMA_VERSION,
-            "applied_at": datetime.now(timezone.utc).isoformat(),
-        },
-    )
-    return "applied"
+        if applied_now:
+            raise OrderAutomsgMigrationError(f"migration_incomplete: {problem}")
+        raise OrderAutomsgMigrationError(f"recorded_migration_is_incomplete: {problem}")
+    return "applied" if applied_now else "already_applied"
 
 
 async def apply_order_automsg_migration(target_engine: AsyncEngine) -> OrderAutomsgMigrationResult:
