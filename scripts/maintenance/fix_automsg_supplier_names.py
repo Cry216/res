@@ -21,6 +21,15 @@ the DB on supplier_name (the logged order_id was wrongly the telegram_user_id
 be added or overridden with --pair "RU=CN" and/or --map-file (one
 "RU<TAB>CN" per line); explicit sources win over the journal.
 
+The logged actual= is a whole chat-header blob (unread-count badge + nick +
+"N分钟前" marker + glued duplicate), not a clean name.  The nick is therefore
+resolved per row: the touid suffix when it carries CJK AND is confirmed
+present in the header text (exactly the fact the MSG2 guard checks),
+otherwise the first CJK token of the header.  --fix-cn additionally
+re-resolves rows that already carry a supplier_name_cn and overwrites garbage
+(prod 20.10: five rows got the badge digit "2"/"6") without touching
+statuses or timers.
+
 For every auto_order_jobs row:
 - supplier_name_cn is backfilled when empty and supplier_name is known to the
   mapping (the stored supplier_name itself is never modified);
@@ -65,20 +74,71 @@ from sqlalchemy import create_engine, select  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
 
 from app.db.order_automsg_models import AutoOrderJob, AutoOrderJobStatus  # noqa: E402
+from app.services.supplier_display import supplier_display_name  # noqa: E402
 
 MISMATCH_ERROR = "supplier_name_mismatch"
 RESET_ATTEMPTS = 1
 
 # Journal line of the mismatch guard.  expected (RU display name, may contain
-# spaces) is matched lazily up to the FIRST " actual=" key; actual is the next
-# token after it (the CN header name, no spaces).  Nothing is anchored to the
-# end of line: journald/syslog wrapping and any trailing fields or suffixes
-# must not break the match (prod lesson 20.10: a strict end anchor matched 0
-# of the 7 journald lines).  The logged order_id is ignored: the pre-fix build
-# logged telegram_user_id there, so the join key is expected, not order_id.
+# spaces) is matched lazily up to the FIRST " actual=" key; actual captures
+# the WHOLE rest of the line — the raw chat-header blob (badge digits, nick,
+# "N分钟前" markers, glued duplicates) — and the nick is resolved from it per
+# row by resolve_cn_name (touid suffix verified in the header, else first CJK
+# token).  Nothing is anchored beyond that: journald/syslog suffixes must not
+# break the match (prod lesson 20.10: an end anchor matched 0 of 7 lines, and
+# a \S+ token capture grabbed the unread-count badge digit instead of the
+# nick).  The logged order_id is ignored: the pre-fix build logged
+# telegram_user_id there, so the join key is expected, not order_id.
 _MISMATCH_LINE_RE = re.compile(
-    r"order_automsg_supplier_mismatch\b.*?\bexpected=(.+?)\s+actual=(\S+)"
+    r"order_automsg_supplier_mismatch\b.*?\bexpected=(.+?)\s+actual=(.+)$"
 )
+
+
+# The header blob the guard logged as actual= is NOT a clean name: it mixes
+# the unread-count badge, the shop nick, a "N分钟前" marker and a glued
+# duplicate of the whole contact line (prod sample 20.10:
+# "6 宁波鼎哲道具有限公司 58分钟前 客服评价邀请 6宁波鼎哲道具有限公司58分钟前客服评价邀请").
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_MINUTES_AGO_RE = re.compile(r"^\d+分钟前$")
+
+
+def extract_nick_from_header(header: str) -> str | None:
+    """Best-effort shop nick from a chat-header blob.
+
+    The nick is the first token that carries CJK text, is not a pure badge
+    digit and is not a "N分钟前" marker; badge digits glued to the nick are
+    stripped.  Returns None when no such token exists.
+    """
+
+    for token in str(header or "").split():
+        if not token or token.isdigit() or _MINUTES_AGO_RE.match(token):
+            continue
+        if not _CJK_RE.search(token):
+            continue
+        nick = token.lstrip("0123456789")
+        if nick:
+            return nick
+    return None
+
+
+def resolve_cn_name(*, journal_actual: str, supplier_touid: str | None) -> tuple[str | None, str]:
+    """Authoritative CN nick for a row.
+
+    Preferred source: the touid suffix (cnalichn<nick> -> nick) when it
+    carries CJK AND is confirmed present in the logged header text — that is
+    exactly the fact the MSG2 guard verifies.  Fallback: the first CJK token
+    of the header (for latin logins like cnalichnyifankezhiyi).  Returns
+    (nick, source); (None, "unresolved") when neither works.
+    """
+
+    header = str(journal_actual or "").strip()
+    suffix = supplier_display_name(str(supplier_touid or "")).strip()
+    if suffix and _CJK_RE.search(suffix) and suffix in header:
+        return suffix, "touid_suffix_verified_in_header"
+    nick = extract_nick_from_header(header)
+    if nick:
+        return nick, "header_token"
+    return None, "unresolved"
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +148,22 @@ class JournalParse:
     lines: int
     matched: list[tuple[str, str]]
     first_unmatched: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class CnCorrection:
+    job_id: int
+    order_id: str
+    old_supplier_name_cn: str
+    new_supplier_name_cn: str
+    source: str
+
+
+@dataclass(frozen=True, slots=True)
+class UnresolvedRow:
+    job_id: int
+    order_id: str
+    header_sample: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,6 +191,8 @@ class RepairSummary:
     reset: list[JobReset] = field(default_factory=list)
     failed_no_cn: list[BackfillChange] = field(default_factory=list)
     failed_no_msg1: list[BackfillChange] = field(default_factory=list)
+    corrected: list[CnCorrection] = field(default_factory=list)
+    unresolved: list[UnresolvedRow] = field(default_factory=list)
 
 
 def _normalized_key(value: str) -> str:
@@ -273,8 +351,20 @@ def resolve_db_path(explicit: Path | None) -> Path:
     )
 
 
-def repair_database(db_path: Path, *, apply: bool, name_map: Mapping[str, str]) -> RepairSummary:
-    """Repair pass over auto_order_jobs; writes only when apply is True."""
+def repair_database(
+    db_path: Path,
+    *,
+    apply: bool,
+    name_map: Mapping[str, str],
+    fix_cn: bool = False,
+) -> RepairSummary:
+    """Repair pass over auto_order_jobs; writes only when apply is True.
+
+    fix_cn additionally re-resolves supplier_name_cn for rows that already
+    carry a value and overwrites it when the journal-derived nick differs
+    (prod 20.10: five rows got a badge digit instead of the nick).  Statuses
+    and timers are never touched by fix_cn.
+    """
 
     summary = RepairSummary(db_path=str(db_path), apply=apply)
     engine = create_engine(f"sqlite:///{db_path.as_posix()}", future=True)
@@ -294,22 +384,51 @@ def repair_database(db_path: Path, *, apply: bool, name_map: Mapping[str, str]) 
                     and str(job.last_error or "") == MISMATCH_ERROR
                 )
 
-                if cn_name:
-                    summary.already_cn += 1
-                else:
-                    mapped = _lookup(name_map, supplier_name)
-                    if mapped:
-                        cn_name = mapped
+                mapped_header = _lookup(name_map, supplier_name)
+                resolved: str | None = None
+                source = "unresolved"
+                if mapped_header is not None:
+                    resolved, source = resolve_cn_name(
+                        journal_actual=mapped_header,
+                        supplier_touid=job.supplier_touid,
+                    )
+
+                if not cn_name:
+                    if resolved:
+                        cn_name = resolved
                         summary.backfilled.append(
                             BackfillChange(
                                 job_id=int(job.id),
                                 order_id=str(job.order_id),
                                 supplier_name=supplier_name,
-                                supplier_name_cn=mapped,
+                                supplier_name_cn=resolved,
                             )
                         )
                         if apply:
-                            job.supplier_name_cn = mapped
+                            job.supplier_name_cn = resolved
+                    else:
+                        summary.unresolved.append(
+                            UnresolvedRow(
+                                job_id=int(job.id),
+                                order_id=str(job.order_id),
+                                header_sample=str(mapped_header or "")[:120],
+                            )
+                        )
+                elif fix_cn and resolved and resolved != cn_name:
+                    summary.corrected.append(
+                        CnCorrection(
+                            job_id=int(job.id),
+                            order_id=str(job.order_id),
+                            old_supplier_name_cn=cn_name,
+                            new_supplier_name_cn=resolved,
+                            source=source,
+                        )
+                    )
+                    cn_name = resolved
+                    if apply:
+                        job.supplier_name_cn = resolved
+                else:
+                    summary.already_cn += 1
 
                 if not is_mismatch_failed:
                     continue
@@ -341,7 +460,7 @@ def repair_database(db_path: Path, *, apply: bool, name_map: Mapping[str, str]) 
                     job.attempts = RESET_ATTEMPTS
                     job.last_error = None
                     job.msg2_sent_at = None
-            if apply and (summary.backfilled or summary.reset):
+            if apply and (summary.backfilled or summary.reset or summary.corrected):
                 session.commit()
     finally:
         engine.dispose()
@@ -354,6 +473,7 @@ def print_summary(summary: RepairSummary) -> None:
     print(
         f"scanned={summary.scanned} backfilled={len(summary.backfilled)} "
         f"already_cn={summary.already_cn} reset={len(summary.reset)} "
+        f"corrected={len(summary.corrected)} unresolved={len(summary.unresolved)} "
         f"failed_no_cn={len(summary.failed_no_cn)} "
         f"failed_no_msg1={len(summary.failed_no_msg1)}"
     )
@@ -370,6 +490,17 @@ def print_summary(summary: RepairSummary) -> None:
             f"(attempts=1, last_error=NULL, msg2_sent_at=NULL)\n"
             f"  supplier_name_cn: {reset.supplier_name_cn}"
         )
+    for correction in summary.corrected:
+        print(
+            f"corrected job id={correction.job_id} order_id={correction.order_id}\n"
+            f"  supplier_name_cn: {correction.old_supplier_name_cn} -> "
+            f"{correction.new_supplier_name_cn} ({correction.source})"
+        )
+    for unresolved in summary.unresolved:
+        print(
+            f"unresolved job id={unresolved.job_id} order_id={unresolved.order_id}\n"
+            f"  header sample: {unresolved.header_sample!r}"
+        )
     for stuck in summary.failed_no_cn:
         print(
             f"left failed (no CN candidate) job id={stuck.job_id} "
@@ -380,7 +511,14 @@ def print_summary(summary: RepairSummary) -> None:
             f"left failed (msg1_sent_at is NULL) job id={anomalous.job_id} "
             f"order_id={anomalous.order_id} supplier_name={anomalous.supplier_name}"
         )
-    if not (summary.backfilled or summary.reset or summary.failed_no_cn or summary.failed_no_msg1):
+    if not (
+        summary.backfilled
+        or summary.reset
+        or summary.corrected
+        or summary.unresolved
+        or summary.failed_no_cn
+        or summary.failed_no_msg1
+    ):
         print("nothing to do — all rows already consistent")
 
 
@@ -396,6 +534,12 @@ def main(argv: list[str] | None = None) -> int:
         "--dry-run",
         action="store_true",
         help="only print what would change (default behavior made explicit)",
+    )
+    parser.add_argument(
+        "--fix-cn",
+        action="store_true",
+        help="also re-resolve supplier_name_cn for rows that already carry a value "
+        "and overwrite garbage (statuses/timers are never touched)",
     )
     parser.add_argument(
         "--db",
@@ -441,7 +585,12 @@ def main(argv: list[str] | None = None) -> int:
     if not db_path.exists():
         print(f"database file not found: {db_path}")
         return 2
-    summary = repair_database(db_path, apply=bool(args.apply), name_map=name_map)
+    summary = repair_database(
+        db_path,
+        apply=bool(args.apply),
+        name_map=name_map,
+        fix_cn=bool(args.fix_cn),
+    )
     print_summary(summary)
     return 0
 

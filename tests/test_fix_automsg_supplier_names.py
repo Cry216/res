@@ -299,7 +299,12 @@ def test_parse_journal_tolerates_trailing_fields(tmp_path: Path) -> None:
 
     parsed = script.parse_journal(journal)
     assert parsed.lines == 2
-    assert parsed.matched == [(RU_MASK, CN_MASK), (RU_FLOWERS, CN_FLOWERS)]
+    # actual captures the whole rest of the line (raw header blob);
+    # nick resolution happens later, per row.
+    assert parsed.matched == [
+        (RU_MASK, CN_MASK),
+        (RU_FLOWERS, CN_FLOWERS + " [bot]"),
+    ]
     assert parsed.first_unmatched is None
 
 
@@ -316,6 +321,139 @@ def test_parse_journal_reports_unmatched_lines(tmp_path: Path, capsys: Any) -> N
     captured = capsys.readouterr()
     assert "matched=0" in captured.err
     assert "совсем не те строки" in captured.err
+
+
+def test_extract_nick_and_resolve_cn_name() -> None:
+    """Nick extraction from the prod header blob + touid-suffix preference."""
+
+    script = _load_script()
+
+    mask_header = (
+        "6 宁波鼎哲道具有限公司 58分钟前 客服评价邀请 "
+        "6宁波鼎哲道具有限公司58分钟前客服评价邀请"
+    )
+    shuyue_header = "2 舒月服装源头工厂 40分钟前 有的呢 2舒月服装源头工厂40分钟前有的呢"
+
+    assert script.extract_nick_from_header(mask_header) == "宁波鼎哲道具有限公司"
+    assert script.extract_nick_from_header(shuyue_header) == "舒月服装源头工厂"
+    assert script.extract_nick_from_header("兢辉辅料 5分钟前") == "兢辉辅料"
+    assert script.extract_nick_from_header("58分钟前 6") is None
+    assert script.extract_nick_from_header("") is None
+
+    nick, source = script.resolve_cn_name(
+        journal_actual=mask_header,
+        supplier_touid="cnalichn宁波鼎哲道具有限公司",
+    )
+    assert (nick, source) == ("宁波鼎哲道具有限公司", "touid_suffix_verified_in_header")
+
+    # Latin login (cnalichnyifankezhiyi): fall back to the header token.
+    nick, source = script.resolve_cn_name(
+        journal_actual=shuyue_header,
+        supplier_touid="cnalichnyifankezhiyi",
+    )
+    assert (nick, source) == ("舒月服装源头工厂", "header_token")
+
+    # Nothing resolvable.
+    nick, source = script.resolve_cn_name(
+        journal_actual="58分钟前",
+        supplier_touid="cnalichnyifankezhiyi",
+    )
+    assert (nick, source) == (None, "unresolved")
+
+
+def test_repair_fix_cn_corrects_badge_digit_garbage(tmp_path: Path) -> None:
+    """--fix-cn overwrites badge-digit cn values; statuses/timers untouched."""
+
+    script = _load_script()
+    journal = tmp_path / "journal.txt"
+    journal.write_text(
+        "\n".join(
+            [
+                "Oct 19 18:03:31 vds python[1]: order_automsg_supplier_mismatch "
+                f"order_id=1682256862 expected={RU_MASK} "
+                "actual=6 宁波鼎哲道具有限公司 58分钟前 客服评价邀请 "
+                "6宁波鼎哲道具有限公司58分钟前客服评价邀请",
+                "Oct 19 18:24:30 vds python[1]: order_automsg_supplier_mismatch "
+                f"order_id=1682256862 expected={RU_FLOWERS} "
+                "actual=兢辉辅料 5分钟前 好的",
+                "Oct 19 18:31:02 vds python[1]: order_automsg_supplier_mismatch "
+                "order_id=1682256862 expected=Швейная фабрика Cixi Yifanke "
+                "actual=2 慈溪易凡科服饰 40分钟前 有的 2慈溪易凡科服饰40分钟前有的",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    db_path = tmp_path / "repair.db"
+    engine = create_engine(f"sqlite:///{db_path.as_posix()}")
+    with engine.begin() as connection:
+        Base.metadata.create_all(connection)
+    with Session(engine) as session:
+        session.add_all(
+            [
+                AutoOrderJob(  # prod garbage: badge digit instead of the nick
+                    telegram_user_id=1682256862,
+                    order_id="5127876037025145407",
+                    supplier_name=RU_MASK,
+                    supplier_touid="cnalichn宁波鼎哲道具有限公司",
+                    status="waiting_msg2",
+                    msg1_sent_at=_utc(600),
+                    attempts=1,
+                    supplier_name_cn="6",
+                ),
+                AutoOrderJob(  # prod garbage on a latin-login row
+                    telegram_user_id=1682256862,
+                    order_id="5127874993035054206",
+                    supplier_name="Швейная фабрика Cixi Yifanke",
+                    supplier_touid="cnalichnyifankezhiyi",
+                    status="waiting_msg2",
+                    msg1_sent_at=_utc(590),
+                    attempts=1,
+                    supplier_name_cn="2",
+                ),
+                AutoOrderJob(  # already correct: touid suffix == journal nick
+                    telegram_user_id=1682256862,
+                    order_id="5127368871034009014",
+                    supplier_name=RU_FLOWERS,
+                    supplier_touid="cnalichn兢辉辅料",
+                    status="waiting_msg2",
+                    msg1_sent_at=_utc(580),
+                    attempts=1,
+                    supplier_name_cn="兢辉辅料",
+                ),
+            ]
+        )
+        session.commit()
+    engine.dispose()
+
+    name_map = script.build_name_mapping(journal_paths=[journal])
+    summary = script.repair_database(db_path, apply=True, name_map=name_map, fix_cn=True)
+
+    assert summary.scanned == 3
+    assert [c.order_id for c in summary.corrected] == [
+        "5127876037025145407",
+        "5127874993035054206",
+    ]
+    assert summary.corrected[0].new_supplier_name_cn == "宁波鼎哲道具有限公司"
+    assert summary.corrected[0].source == "touid_suffix_verified_in_header"
+    assert summary.corrected[1].new_supplier_name_cn == "慈溪易凡科服饰"
+    assert summary.corrected[1].source == "header_token"
+    assert summary.reset == []  # statuses/timers never touched by fix_cn
+
+    jobs = _load_jobs(db_path)
+    mask = jobs["5127876037025145407"]
+    assert mask.supplier_name_cn == "宁波鼎哲道具有限公司"
+    assert mask.status == "waiting_msg2"
+    assert mask.attempts == 1
+    yifanke = jobs["5127874993035054206"]
+    assert yifanke.supplier_name_cn == "慈溪易凡科服饰"
+    flowers = jobs["5127368871034009014"]
+    assert flowers.supplier_name_cn == "兢辉辅料"
+
+    # Idempotent: the second run corrects nothing.
+    again = script.repair_database(db_path, apply=True, name_map=name_map, fix_cn=True)
+    assert again.corrected == []
+    assert again.already_cn == 3
 
 
 def test_main_dry_run_end_to_end(tmp_path: Path, capsys: Any) -> None:
