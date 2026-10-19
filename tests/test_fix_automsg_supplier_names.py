@@ -339,6 +339,14 @@ def test_extract_nick_and_resolve_cn_name() -> None:
     assert script.extract_nick_from_header("兢辉辅料 5分钟前") == "兢辉辅料"
     assert script.extract_nick_from_header("58分钟前 6") is None
     assert script.extract_nick_from_header("") is None
+    # Prod 20.10 (Cixi Yifanke): hour markers split into two words — the bare
+    # '小时前' must be skipped, the nick after it wins.
+    assert (
+        script.extract_nick_from_header("2 小时前 慈溪易凡科服饰 客服评价邀请")
+        == "慈溪易凡科服饰"
+    )
+    assert script.extract_nick_from_header("2小时前") is None
+    assert script.extract_nick_from_header("刚刚") is None
 
     nick, source = script.resolve_cn_name(
         journal_actual=mask_header,
@@ -378,7 +386,7 @@ def test_repair_fix_cn_corrects_badge_digit_garbage(tmp_path: Path) -> None:
                 "actual=兢辉辅料 5分钟前 好的",
                 "Oct 19 18:31:02 vds python[1]: order_automsg_supplier_mismatch "
                 "order_id=1682256862 expected=Швейная фабрика Cixi Yifanke "
-                "actual=2 慈溪易凡科服饰 40分钟前 有的 2慈溪易凡科服饰40分钟前有的",
+                "actual=2 小时前 慈溪易凡科服饰 客服评价邀请 2慈溪易凡科服饰小时前客服评价邀请",
             ]
         )
         + "\n",

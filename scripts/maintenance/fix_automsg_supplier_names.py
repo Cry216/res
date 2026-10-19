@@ -99,23 +99,35 @@ _MISMATCH_LINE_RE = re.compile(
 # duplicate of the whole contact line (prod sample 20.10:
 # "6 宁波鼎哲道具有限公司 58分钟前 客服评价邀请 6宁波鼎哲道具有限公司58分钟前客服评价邀请").
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
-_MINUTES_AGO_RE = re.compile(r"^\d+分钟前$")
+_BARE_TIME_MARKERS = frozenset({"小时前", "分钟前", "天前", "刚刚"})
+_GLUED_TIME_MARKER_RE = re.compile(r"\d+(?:分钟|小时|天)前")
+
+
+def _is_time_marker(chunk: str) -> bool:
+    """'58分钟前'/'2小时前' glued forms — and bare '小时前' when the hour
+    count is a separate word ('2 小时前', prod sample of the Cixi Yifanke
+    row 20.10: the bare marker was picked as the 'nick')."""
+
+    if chunk in _BARE_TIME_MARKERS:
+        return True
+    return bool(_GLUED_TIME_MARKER_RE.fullmatch(chunk))
 
 
 def extract_nick_from_header(header: str) -> str | None:
     """Best-effort shop nick from a chat-header blob.
 
-    The nick is the first token that carries CJK text, is not a pure badge
-    digit and is not a "N分钟前" marker; badge digits glued to the nick are
-    stripped.  Returns None when no such token exists.
+    The nick is the first whitespace-separated piece that carries CJK text,
+    is not a pure badge digit and is not a time marker ("N分钟前" /
+    "N小时前" / bare "小时前"); badge digits glued to the nick are stripped.
+    Returns None when no such piece exists.
     """
 
-    for token in str(header or "").split():
-        if not token or token.isdigit() or _MINUTES_AGO_RE.match(token):
+    for chunk in str(header or "").split():
+        if not chunk or chunk.isdigit() or _is_time_marker(chunk):
             continue
-        if not _CJK_RE.search(token):
+        if not _CJK_RE.search(chunk):
             continue
-        nick = token.lstrip("0123456789")
+        nick = chunk.lstrip("0123456789")
         if nick:
             return nick
     return None
@@ -157,6 +169,7 @@ class CnCorrection:
     old_supplier_name_cn: str
     new_supplier_name_cn: str
     source: str
+    header_sample: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -422,6 +435,7 @@ def repair_database(
                             old_supplier_name_cn=cn_name,
                             new_supplier_name_cn=resolved,
                             source=source,
+                            header_sample=str(mapped_header or "")[:160],
                         )
                     )
                     cn_name = resolved
@@ -494,7 +508,8 @@ def print_summary(summary: RepairSummary) -> None:
         print(
             f"corrected job id={correction.job_id} order_id={correction.order_id}\n"
             f"  supplier_name_cn: {correction.old_supplier_name_cn} -> "
-            f"{correction.new_supplier_name_cn} ({correction.source})"
+            f"{correction.new_supplier_name_cn} ({correction.source})\n"
+            f"  header sample: {correction.header_sample!r}"
         )
     for unresolved in summary.unresolved:
         print(
