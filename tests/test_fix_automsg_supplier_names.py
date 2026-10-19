@@ -354,7 +354,15 @@ def test_extract_nick_and_resolve_cn_name() -> None:
     )
     assert (nick, source) == ("宁波鼎哲道具有限公司", "touid_suffix_verified_in_header")
 
-    # Latin login (cnalichnyifankezhiyi): fall back to the header token.
+    # Latin login shown verbatim in the header (prod id=2, Cixi Yifanke):
+    # the suffix branch wins even without CJK.
+    nick, source = script.resolve_cn_name(
+        journal_actual="2 yifankezhiyi 1小时前 有的 2yifankezhiyi1小时前有的",
+        supplier_touid="cnalichnyifankezhiyi",
+    )
+    assert (nick, source) == ("yifankezhiyi", "touid_suffix_verified_in_header")
+
+    # Latin touid whose suffix is NOT in the header: fall back to the header token.
     nick, source = script.resolve_cn_name(
         journal_actual=shuyue_header,
         supplier_touid="cnalichnyifankezhiyi",
@@ -386,7 +394,7 @@ def test_repair_fix_cn_corrects_badge_digit_garbage(tmp_path: Path) -> None:
                 "actual=兢辉辅料 5分钟前 好的",
                 "Oct 19 18:31:02 vds python[1]: order_automsg_supplier_mismatch "
                 "order_id=1682256862 expected=Швейная фабрика Cixi Yifanke "
-                "actual=2 小时前 慈溪易凡科服饰 客服评价邀请 2慈溪易凡科服饰小时前客服评价邀请",
+                "actual=2 yifankezhiyi 1小时前 有的 2yifankezhiyi1小时前有的",
             ]
         )
         + "\n",
@@ -444,8 +452,8 @@ def test_repair_fix_cn_corrects_badge_digit_garbage(tmp_path: Path) -> None:
     ]
     assert summary.corrected[0].new_supplier_name_cn == "宁波鼎哲道具有限公司"
     assert summary.corrected[0].source == "touid_suffix_verified_in_header"
-    assert summary.corrected[1].new_supplier_name_cn == "慈溪易凡科服饰"
-    assert summary.corrected[1].source == "header_token"
+    assert summary.corrected[1].new_supplier_name_cn == "yifankezhiyi"
+    assert summary.corrected[1].source == "touid_suffix_verified_in_header"
     assert summary.reset == []  # statuses/timers never touched by fix_cn
 
     jobs = _load_jobs(db_path)
@@ -454,7 +462,7 @@ def test_repair_fix_cn_corrects_badge_digit_garbage(tmp_path: Path) -> None:
     assert mask.status == "waiting_msg2"
     assert mask.attempts == 1
     yifanke = jobs["5127874993035054206"]
-    assert yifanke.supplier_name_cn == "慈溪易凡科服饰"
+    assert yifanke.supplier_name_cn == "yifankezhiyi"
     flowers = jobs["5127368871034009014"]
     assert flowers.supplier_name_cn == "兢辉辅料"
 

@@ -134,18 +134,21 @@ def extract_nick_from_header(header: str) -> str | None:
 
 
 def resolve_cn_name(*, journal_actual: str, supplier_touid: str | None) -> tuple[str | None, str]:
-    """Authoritative CN nick for a row.
+    """Authoritative nick for a row.
 
-    Preferred source: the touid suffix (cnalichn<nick> -> nick) when it
-    carries CJK AND is confirmed present in the logged header text — that is
-    exactly the fact the MSG2 guard verifies.  Fallback: the first CJK token
-    of the header (for latin logins like cnalichnyifankezhiyi).  Returns
-    (nick, source); (None, "unresolved") when neither works.
+    Preferred source: the touid suffix (cnalichn<nick> -> nick) when it is
+    confirmed present in the logged header text — that is exactly the fact
+    the MSG2 guard verifies.  Works for CJK nicks AND for latin display
+    names: some shops show their bare login in the chat header (prod id=2:
+    header '2 yifankezhiyi 1小时前 ...', touid cnalichnyifankezhiyi).
+    Fallback: the first CJK token of the header (rows whose touid suffix is
+    not shown verbatim).  Returns (nick, source); (None, "unresolved") when
+    neither works.
     """
 
     header = str(journal_actual or "").strip()
     suffix = supplier_display_name(str(supplier_touid or "")).strip()
-    if suffix and _CJK_RE.search(suffix) and suffix in header:
+    if suffix and suffix in header:
         return suffix, "touid_suffix_verified_in_header"
     nick = extract_nick_from_header(header)
     if nick:
