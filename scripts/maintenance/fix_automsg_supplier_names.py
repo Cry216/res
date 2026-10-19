@@ -70,12 +70,24 @@ MISMATCH_ERROR = "supplier_name_mismatch"
 RESET_ATTEMPTS = 1
 
 # Journal line of the mismatch guard.  expected (RU display name, may contain
-# spaces) is matched greedily up to the LAST " actual=" key; actual is the CN
-# header name (no spaces).  The logged order_id is ignored: the pre-fix build
+# spaces) is matched lazily up to the FIRST " actual=" key; actual is the next
+# token after it (the CN header name, no spaces).  Nothing is anchored to the
+# end of line: journald/syslog wrapping and any trailing fields or suffixes
+# must not break the match (prod lesson 20.10: a strict end anchor matched 0
+# of the 7 journald lines).  The logged order_id is ignored: the pre-fix build
 # logged telegram_user_id there, so the join key is expected, not order_id.
 _MISMATCH_LINE_RE = re.compile(
-    r"order_automsg_supplier_mismatch\b.*?\bexpected=(.*)\s+actual=(\S+)\s*$"
+    r"order_automsg_supplier_mismatch\b.*?\bexpected=(.+?)\s+actual=(\S+)"
 )
+
+
+@dataclass(frozen=True, slots=True)
+class JournalParse:
+    """Result of parsing one journal/log file (with diagnostics)."""
+
+    lines: int
+    matched: list[tuple[str, str]]
+    first_unmatched: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,10 +121,11 @@ def _normalized_key(value: str) -> str:
     return re.sub(r"\s+", "", str(value or "")).casefold()
 
 
-def parse_journal(path: Path) -> list[tuple[str, str]]:
+def parse_journal(path: Path) -> JournalParse:
     """Extract (expected, actual) pairs from a bot journal/log text file."""
 
-    pairs: list[tuple[str, str]] = []
+    matched: list[tuple[str, str]] = []
+    first_unmatched: str | None = None
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError as exc:
@@ -120,12 +133,18 @@ def parse_journal(path: Path) -> list[tuple[str, str]]:
     for line in lines:
         match = _MISMATCH_LINE_RE.search(line)
         if not match:
+            if first_unmatched is None and line.strip():
+                first_unmatched = line
             continue
         expected = str(match.group(1) or "").strip()
         actual = str(match.group(2) or "").strip()
         if expected and actual:
-            pairs.append((expected, actual))
-    return pairs
+            matched.append((expected, actual))
+    return JournalParse(
+        lines=len(lines),
+        matched=matched,
+        first_unmatched=first_unmatched,
+    )
 
 
 def parse_map_file(path: Path) -> list[tuple[str, str]]:
@@ -168,7 +187,19 @@ def build_name_mapping(
             mapping[expected] = actual
 
     for journal_path in journal_paths:
-        for expected, actual in parse_journal(journal_path):
+        parsed = parse_journal(journal_path)
+        print(
+            f"journal {journal_path}: lines={parsed.lines} "
+            f"matched={len(parsed.matched)}",
+            file=sys.stderr,
+        )
+        if parsed.lines and not parsed.matched and parsed.first_unmatched is not None:
+            sample = parsed.first_unmatched[:300]
+            print(
+                f"journal WARNING: 0 lines matched; first line repr: {sample!r}",
+                file=sys.stderr,
+            )
+        for expected, actual in parsed.matched:
             _add(expected, actual)
     if map_file is not None:
         for expected, actual in parse_map_file(map_file):

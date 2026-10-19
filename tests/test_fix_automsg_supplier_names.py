@@ -245,8 +245,8 @@ def test_build_name_mapping_precedence_and_parsing(tmp_path: Path) -> None:
     journal = tmp_path / "journal.txt"
     journal.write_text(JOURNAL_TEXT, encoding="utf-8")
 
-    # Journal parsing: greedy expected (RU name with spaces), last actual key.
-    assert script.parse_journal(journal) == [
+    # Journal parsing: lazy expected (RU name with spaces), first actual token.
+    assert script.parse_journal(journal).matched == [
         (RU_MASK, CN_MASK),
         (RU_FLOWERS, CN_FLOWERS),
     ]
@@ -271,6 +271,51 @@ def test_build_name_mapping_precedence_and_parsing(tmp_path: Path) -> None:
     # Lookup falls back to whitespace/case-insensitive keys.
     assert mapping["  Нинбо   Динчжэ Электронная   Коммерция Лтд. "] == "另一家店铺"
     assert "неизвестное имя" not in mapping
+
+
+def test_parse_journal_tolerates_trailing_fields(tmp_path: Path) -> None:
+    """Journald/syslog may append fields after the CN name; match must hold.
+
+    Prod lesson 20.10: the strict end anchor matched 0 of the 7 journald
+    lines, so the repair aborted with 'no name pairs' before doing anything.
+    """
+
+    script = _load_script()
+    journal = tmp_path / "journal.txt"
+    journal.write_text(
+        "\n".join(
+            [
+                "Oct 19 21:14:03 vds38209 python[4012]: 2026-10-19 21:14:03,123 WARNING "
+                "[app.services.order_automsg_service] order_automsg_supplier_mismatch "
+                f"order_id=1682256862 expected={RU_MASK} actual={CN_MASK}",
+                "Oct 19 21:14:31 vds38209 python[4012]: 2026-10-19 21:14:31,456 WARNING "
+                "[app.services.order_automsg_service] order_automsg_supplier_mismatch "
+                f"order_id=1682256862 expected={RU_FLOWERS} actual={CN_FLOWERS} [bot]",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    parsed = script.parse_journal(journal)
+    assert parsed.lines == 2
+    assert parsed.matched == [(RU_MASK, CN_MASK), (RU_FLOWERS, CN_FLOWERS)]
+    assert parsed.first_unmatched is None
+
+
+def test_parse_journal_reports_unmatched_lines(tmp_path: Path, capsys: Any) -> None:
+    """0 matched lines from a non-empty journal are reported with a repr sample."""
+
+    script = _load_script()
+    journal = tmp_path / "journal.txt"
+    journal.write_text("совсем не те строки\n", encoding="utf-8")
+
+    mapping = script.build_name_mapping(journal_paths=[journal])
+    assert len(mapping) == 0
+
+    captured = capsys.readouterr()
+    assert "matched=0" in captured.err
+    assert "совсем не те строки" in captured.err
 
 
 def test_main_dry_run_end_to_end(tmp_path: Path, capsys: Any) -> None:
