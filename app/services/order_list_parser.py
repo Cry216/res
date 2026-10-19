@@ -14,7 +14,9 @@ fixture.  Multiple strategies are tried because the production DOM may change:
   HTML into per-row spans [anchor[i], anchor[i+1]) and extracts every field
   from the span (order id, status, company name, short seller id, wang-wang
   nick, total, product titles); chat_url is built from the nick
-  (touid=cnalichn<nick>, URL-encoded);
+  (touid=cnalichn<nick>, URL-encoded) and gains &offerId=<offer id of the
+  row's product_url> (the reply watcher verifies the opened chat by offer
+  id, so a chat URL without it fails as wrong_offer_id);
 - structure: order cards found via offer links (detail.1688.com/offer/<id>.html),
   walking up to the enclosing card container; within a card the supplier-cell
   anchors are classified into shop links and CHAT links (def_cbu_web_im /
@@ -40,7 +42,12 @@ from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 from bs4 import BeautifulSoup
 from bs4.element import NavigableString, PreformattedString
 
-__all__ = ["ParsedOrderRow", "parse_order_list_html", "UNPAID_STATUS_MARKERS"]
+__all__ = [
+    "ParsedOrderRow",
+    "parse_order_list_html",
+    "UNPAID_STATUS_MARKERS",
+    "chat_url_with_offer_id",
+]
 
 
 UNPAID_STATUS_MARKERS = (
@@ -250,6 +257,66 @@ def _canonical_offer_url(offer_id: str) -> str:
     return f"https://detail.1688.com/offer/{offer_id}.html"
 
 
+# Offer-id query keys the 1688 chat/watch identity layer treats as an offer
+# (hello_1688._chat_url_matches_offer_id reads offerId/offerid there).
+_OFFER_ID_QUERY_KEYS = ("offerid", "offer_id")
+
+
+def _offer_id_from_product_url(product_url: str | None) -> str | None:
+    """Offer id of a product URL: /offer/<id>.html path, then offerId= query."""
+
+    raw = str(product_url or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return None
+    path_match = _OFFER_HREF_RE.search(parsed.path or "")
+    if path_match is not None:
+        return path_match.group(1)
+    for key, value in parse_qsl(parsed.query or ""):
+        if key.casefold() in _OFFER_ID_QUERY_KEYS and value.strip().isdigit():
+            return value.strip()
+    return None
+
+
+def chat_url_with_offer_id(chat_url: str | None, product_url: str | None) -> str | None:
+    """chat_url carrying &offerId=<offer id of product_url>.
+
+    The reply watcher verifies the opened chat by offer id
+    (hello_1688._saved_1688_chat_open_state -> _chat_url_matches_offer_id),
+    so a chat URL without an offer id always fails as wrong_offer_id when the
+    task carries a product URL.  Append the offer id only when BOTH hold: the
+    chat URL does not pin an offer id yet, and the product URL has one.
+    Otherwise chat_url is returned unchanged (None stays None; the helper is
+    idempotent, which the one-shot auto_order_jobs repair relies on).
+    """
+
+    url = str(chat_url or "").strip()
+    if not url:
+        return chat_url
+    offer_id = _offer_id_from_product_url(product_url)
+    if offer_id is None:
+        return url
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return url
+    if _OFFER_HREF_RE.search(parsed.path or ""):
+        return url
+    query_keys = {key.casefold() for key, _ in parse_qsl(parsed.query or "")}
+    if query_keys & set(_OFFER_ID_QUERY_KEYS):
+        return url
+    # urlunparse prepends the '?' itself, so an existing query only needs '&'.
+    new_query = (
+        f"{parsed.query}&offerId={quote(offer_id, safe='')}"
+        if parsed.query
+        else f"offerId={quote(offer_id, safe='')}"
+    )
+    return urlunparse(parsed._replace(query=new_query))
+
+
 def _shop_href_ok(href: str) -> bool:
     parsed = urlparse(href)
     host = (parsed.hostname or "").casefold()
@@ -358,7 +425,9 @@ def _parse_shadow_row_span_row(span: str) -> ParsedOrderRow | None:
     supplier_touid: str | None = None
     if nick:
         supplier_touid = f"cnalichn{nick}"
-        chat_url = _SHADOW_CHAT_URL_TEMPLATE.format(nick=quote(nick))
+        chat_url = chat_url_with_offer_id(
+            _SHADOW_CHAT_URL_TEMPLATE.format(nick=quote(nick)), product_url
+        )
 
     return ParsedOrderRow(
         order_id=order_id,
@@ -441,7 +510,9 @@ def _parse_structure(soup: Any) -> list[ParsedOrderRow]:
                     shop_first = (sibling_href, sibling)
 
             if chat_best is not None:
-                chat_url = _absolute_chat_url(chat_best[1])
+                chat_url = chat_url_with_offer_id(
+                    _absolute_chat_url(chat_best[1]), product_url
+                )
                 supplier_name = _anchor_label(chat_best[2])
                 supplier_touid = _seller_id_from_href(chat_best[1])
             if shop_first is not None:

@@ -126,9 +126,10 @@ def test_structure_strategy_extracts_chat_url_from_touid_href() -> None:
     rows = parse_order_list_html(html)
     assert len(rows) == 1
     row = rows[0]
+    # offerId appended from the row's product offer link (watcher identity).
     assert row.chat_url == (
         "https://air.1688.com/app/ctf-page/def_cbu_web_im/index.html"
-        "?touid=cnalichnshop&scene=order"
+        "?touid=cnalichnshop&scene=order&offerId=700777"
     )
     assert row.supplier_touid == "cnalichnshop"
     assert row.supplier_name == "若伦箱包工厂"  # the chat name-link is the display name
@@ -171,9 +172,76 @@ def test_chat_href_ranking_prefers_im_route_over_touid_only_anchor() -> None:
     )
     row = parse_order_list_html(html)[0]
     assert row.chat_url == (
-        "https://air.1688.com/app/ctf-page/def_cbu_web_im/index.html?touid=cnbest"
+        "https://air.1688.com/app/ctf-page/def_cbu_web_im/index.html?touid=cnbest&offerId=700777"
     )
     assert row.supplier_touid == "cnbest"
+
+
+def test_structure_chat_url_keeps_existing_offer_id_param() -> None:
+    """A chat href that already pins an offerId is never rewritten."""
+
+    html = (
+        "<html><body><div class='order-card'>"
+        "<span>订单编号: 421122334455667788 等待买家付款</span>"
+        "<a href='https://detail.1688.com/offer/700777.html'>товар</a>"
+        "<a href='https://air.1688.com/app/ctf-page/def_cbu_web_im/index.html"
+        "?touid=cnalichnshop&offerId=700999' aria-label='若伦箱包工厂'>若伦箱包工厂</a>"
+        "</div></body></html>"
+    )
+    row = parse_order_list_html(html)[0]
+    assert row.chat_url == (
+        "https://air.1688.com/app/ctf-page/def_cbu_web_im/index.html"
+        "?touid=cnalichnshop&offerId=700999"
+    )
+
+
+def test_shadow_chat_url_gains_offer_id_from_row_product_url() -> None:
+    """The nick-built chat_url pins &offerId of the row's product offer."""
+
+    html = (
+        "<html><body>"
+        "<template data-shadow-root='order-item'>"
+        "<span class='order-id'><copy-to-clipboard text='1111222233334444004'>"
+        "订单编号 1111222233334444004</copy-to-clipboard></span>"
+        "</template>"
+        "<template data-shadow-root='order-item-seller-info'>"
+        "<wang-wang nick='nicefactory' orderid='1111222233334444004'></wang-wang>"
+        "<a class='product-name' href='https://detail.1688.com/offer/700777.html'>товар</a>"
+        "</template>"
+        "</body></html>"
+    )
+    row = parse_order_list_html(html)[0]
+    assert row.product_url == "https://detail.1688.com/offer/700777.html"
+    assert row.chat_url == (
+        "https://air.1688.com/app/ocms-fusion-components-1688/def_cbu_web_im/index.html"
+        "?touid=cnalichnnicefactory&offerId=700777"
+    )
+
+
+def test_chat_url_with_offer_id_helper_is_idempotent_and_conservative() -> None:
+    """Append once, never duplicate, never invent an offer id."""
+
+    from app.services.order_list_parser import chat_url_with_offer_id
+
+    chat = "https://air.1688.com/app/x/def_cbu_web_im/index.html?touid=cnalichnabc"
+    product = "https://detail.1688.com/offer/700777.html"
+    once = chat_url_with_offer_id(chat, product)
+    assert once == chat + "&offerId=700777"
+    assert chat_url_with_offer_id(once, product) == once  # idempotent
+
+    # A chat URL that already pins an offerId stays byte-identical.
+    pinned = "https://air.1688.com/app/x/def_cbu_web_im/index.html?offerId=700999&touid=cn"
+    assert chat_url_with_offer_id(pinned, product) == pinned
+
+    # No offer in product_url -> unchanged; empty chat_url stays as-is.
+    assert chat_url_with_offer_id(chat, "https://detail.1688.com/category/x.html") == chat
+    assert chat_url_with_offer_id(None, product) is None
+    assert chat_url_with_offer_id("", product) == ""
+
+    # Query-form product URLs (offerId=...) also yield the offer id.
+    assert chat_url_with_offer_id(
+        chat, "https://detail.1688.com/item.htm?offerId=700777"
+    ) == chat + "&offerId=700777"
 
 
 def test_real_fixture_locks_parser_when_present() -> None:
@@ -195,20 +263,21 @@ def test_real_fixture_locks_parser_when_present() -> None:
     assert all(row.chat_url for row in rows)
     assert all(row.status_text == "Неоплачено" for row in rows)
 
-    # chat_url is built from the nick: touid = cnalichn + URL-encoded nick.
+    # chat_url is built from the nick: touid = cnalichn + URL-encoded nick,
+    # plus &offerId=<offer of the row's product_url> for the reply watcher.
     # The ASCII-nick row locks the live-chat-confirmed form; the Chinese-nick
     # row locks the percent-encoding.
     ascii_row = by_id["5127874993035054206"]
     assert ascii_row.supplier_touid == "cnalichnyifankezhiyi"
     assert ascii_row.chat_url == (
         "https://air.1688.com/app/ocms-fusion-components-1688/def_cbu_web_im/index.html"
-        "?touid=cnalichnyifankezhiyi"
+        "?touid=cnalichnyifankezhiyi&offerId=651882345790"
     )
     chinese_row = by_id["5127368871034009014"]
     assert chinese_row.supplier_touid == "cnalichn兢辉辅料"
     assert chinese_row.chat_url == (
         "https://air.1688.com/app/ocms-fusion-components-1688/def_cbu_web_im/index.html"
-        "?touid=cnalichn%E5%85%A2%E8%BE%89%E8%BE%85%E6%96%99"
+        "?touid=cnalichn%E5%85%A2%E8%BE%89%E8%BE%85%E6%96%99&offerId=1074809939849"
     )
     assert chinese_row.amount_text == "69.40"
     assert chinese_row.currency == "CNY"
@@ -619,7 +688,7 @@ def test_sync_read_skips_click_when_deep_text_already_shows_rows(
     rows = parse_order_list_html(result.html)
     assert len(rows) == 1
     assert rows[0].order_id == "512736871034009014"
-    assert rows[0].chat_url == FALLBACK_CHAT_URL.replace("cnalichnxyz", "cnalichnabc")
+    assert rows[0].chat_url == FALLBACK_CHAT_URL.replace("cnalichnxyz", "cnalichnabc") + "&offerId=700321"
     assert result.resolved_chat_urls == {}  # href present: no click fallback
 
     out = capsys.readouterr().out

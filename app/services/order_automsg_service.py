@@ -45,7 +45,7 @@ from app.db.repositories import create_negotiation_task
 from app.browser.order_list_1688 import OrderListReadResult, UcOrderListScanner
 from app.services.browser_profile_lock import acquire_1688_browser_profile_lock
 from app.services.heavy_job_guard import chrome_heavy_job_guard
-from app.services.order_list_parser import parse_order_list_html
+from app.services.order_list_parser import chat_url_with_offer_id, parse_order_list_html
 from app.services.security.sanitizer import sanitize_error
 from app.services.supplier_display import supplier_display_name
 
@@ -911,6 +911,12 @@ class OrderAutomsgService:
     ) -> int | None:
         """Regular NegotiationTask so the reply watcher owns the conversation."""
 
+        # The reply watcher verifies the opened chat by the offer id of the
+        # task's product_url (wrong_offer_id otherwise), so the saved chat URL
+        # must already pin that offer id — same normalization as the parser.
+        chat_url = chat_url_with_offer_id(
+            chat_url, str(getattr(job, "product_url", None) or "").strip()
+        )
         supplier_url = str(target_url or "").strip() or str(chat_url or "").strip()
         try:
             task = await self._create_negotiation_task(

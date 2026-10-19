@@ -939,3 +939,171 @@ def test_parse_order_quiet_hours() -> None:
     assert parse_order_quiet_hours("25-3") is None
     assert parse_order_quiet_hours("8-8") is None
     assert parse_order_quiet_hours("abc") is None
+
+
+def test_negotiation_task_chat_url_carries_offer_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, automsg_env: None
+) -> None:
+    """The task's supplier_chat_url pins the offerId the reply watcher needs.
+
+    The saved-chat send returns the browser URL without an offer id; the task
+    must still carry the row's product offer (wrong_offer_id otherwise).
+    """
+
+    monkeypatch.setenv("ORDER_AUTOMSG_DRY_RUN", "false")
+    scanner = FakeScanner(OrderListReadResult(success=True, html=TWO_OFFER_HTML, final_result="ok"))
+    sender = FakeSender([_ok_send()])  # browser URL without offerId
+    service, engine = _service(tmp_path, scanner, sender)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    async def scenario() -> None:
+        try:
+            await _enable_user(engine)
+            result = await service.run_cycle_for_user(telegram_user_id=USER_ID, bot=None)
+            assert result.msg1_sent == 2
+            async with factory() as session:
+                from sqlalchemy import select
+
+                from app.db.models import NegotiationTask
+
+                tasks = list((await session.execute(select(NegotiationTask))).scalars())
+                assert len(tasks) == 2
+                urls_by_product = {task.product_url: task.supplier_chat_url for task in tasks}
+                assert urls_by_product["https://detail.1688.com/offer/700101.html"] == (
+                    "https://air.1688.com/app/ctf-page/def_cbu_web_im/index.html?offerId=700101"
+                )
+                assert urls_by_product["https://detail.1688.com/offer/700102.html"] == (
+                    "https://air.1688.com/app/ctf-page/def_cbu_web_im/index.html?offerId=700102"
+                )
+        finally:
+            await engine.dispose()
+
+    _run(scenario())
+
+
+def test_negotiation_task_chat_url_keeps_existing_offer_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, automsg_env: None
+) -> None:
+    """A chat URL that already pins an offerId is stored byte-identical."""
+
+    monkeypatch.setenv("ORDER_AUTOMSG_DRY_RUN", "false")
+    pinned_url = "https://air.1688.com/app/ctf-page/def_cbu_web_im/index.html?offerId=700999"
+    scanner = FakeScanner(OrderListReadResult(success=True, html=TWO_OFFER_HTML, final_result="ok"))
+    sender = FakeSender([_ok_send(chat_url=pinned_url)])
+    service, engine = _service(tmp_path, scanner, sender)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    async def scenario() -> None:
+        try:
+            await _enable_user(engine)
+            result = await service.run_cycle_for_user(telegram_user_id=USER_ID, bot=None)
+            assert result.msg1_sent == 2
+            async with factory() as session:
+                from sqlalchemy import select
+
+                from app.db.models import NegotiationTask
+
+                tasks = list((await session.execute(select(NegotiationTask))).scalars())
+                assert len(tasks) == 2
+                assert all(task.supplier_chat_url == pinned_url for task in tasks)
+        finally:
+            await engine.dispose()
+
+    _run(scenario())
+
+
+def test_fix_automsg_chat_urls_repair_is_idempotent(tmp_path: Path) -> None:
+    """The one-shot auto_order_jobs repair appends the missing offerId once."""
+
+    import importlib.util
+    import sys
+
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import Session
+
+    from app.db.order_automsg_models import AutoOrderJob, Base
+
+    script_path = (
+        Path(__file__).resolve().parents[1]
+        / "scripts"
+        / "maintenance"
+        / "fix_automsg_chat_urls.py"
+    )
+    spec = importlib.util.spec_from_file_location("fix_automsg_chat_urls", script_path)
+    assert spec is not None and spec.loader is not None
+    script = importlib.util.module_from_spec(spec)
+    # dataclasses (from __future__ import annotations) resolve their string
+    # annotations through sys.modules at class creation time.
+    sys.modules[spec.name] = script
+    spec.loader.exec_module(script)
+
+    db_path = tmp_path / "repair.db"
+    engine = create_engine(f"sqlite:///{db_path.as_posix()}")
+    with engine.begin() as connection:
+        Base.metadata.create_all(connection)
+    chat_plain = "https://air.1688.com/app/x/def_cbu_web_im/index.html?touid=cnalichna"
+    chat_pinned = "https://air.1688.com/app/x/def_cbu_web_im/index.html?offerId=700102"
+    chat_no_offer = "https://air.1688.com/app/x/def_cbu_web_im/index.html?touid=cnalichnc"
+    with Session(engine) as session:
+        session.add_all(
+            [
+                AutoOrderJob(  # missing offerId -> must be repaired
+                    telegram_user_id=1,
+                    order_id="111",
+                    chat_url=chat_plain,
+                    product_url="https://detail.1688.com/offer/700101.html",
+                ),
+                AutoOrderJob(  # already pinned -> untouched
+                    telegram_user_id=1,
+                    order_id="222",
+                    chat_url=chat_pinned,
+                    product_url="https://detail.1688.com/offer/700102.html",
+                ),
+                AutoOrderJob(  # no offer in product_url -> untouched
+                    telegram_user_id=1,
+                    order_id="333",
+                    chat_url=chat_no_offer,
+                    product_url=None,
+                ),
+                AutoOrderJob(  # no chat_url -> nothing to repair
+                    telegram_user_id=1,
+                    order_id="444",
+                    chat_url=None,
+                    product_url="https://detail.1688.com/offer/700104.html",
+                ),
+            ]
+        )
+        session.commit()
+
+    def stored_chat_urls() -> dict[str, str | None]:
+        with Session(engine) as session:
+            return {
+                row.order_id: row.chat_url
+                for row in session.execute(select(AutoOrderJob)).scalars()
+            }
+
+    # Dry-run reports the same single change but writes nothing.
+    preview = script.repair_database(db_path, apply=False)
+    assert [change.job_id for change in preview.changed] == [1]
+    assert preview.changed[0].new_chat_url == chat_plain + "&offerId=700101"
+    assert stored_chat_urls()["111"] == chat_plain
+
+    # Apply: exactly one row changed, the repaired URL pins the offer.
+    applied = script.repair_database(db_path, apply=True)
+    assert [change.job_id for change in applied.changed] == [1]
+    assert applied.already_pinned == 1
+    assert applied.no_offer_in_product_url == 1
+    assert applied.no_chat_url == 1
+    assert stored_chat_urls()["111"] == chat_plain + "&offerId=700101"
+
+    # Idempotent: a second apply pass changes nothing.
+    again = script.repair_database(db_path, apply=True)
+    assert again.changed == []
+    assert again.already_pinned == 2  # job 222 pinned from the start, job 111 after repair
+    assert stored_chat_urls() == {
+        "111": chat_plain + "&offerId=700101",
+        "222": chat_pinned,
+        "333": chat_no_offer,
+        "444": None,
+    }
+    engine.dispose()
