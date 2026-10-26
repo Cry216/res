@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -52,6 +53,94 @@ _BUYER_WORKSPACE_ADDITIONAL_MARKERS = (
     "\u4e70\u5bb6\u4e2d\u5fc3",
     "\u6d88\u606f\u4e2d\u5fc3",
 )
+
+# Fresh-login cold verification reads the buyer workspace right after
+# driver.get(); the workspace is an SPA that keeps rendering after the load
+# event, so an immediate read often finds no connected evidence and stalls
+# every fresh /connect at workspace_verification_pending (prod 20.10).
+RENDER_WAIT_DEFAULT_SECONDS = 15.0
+RENDER_WAIT_MAX_SECONDS = 60.0
+RENDER_WAIT_POLL_SECONDS = 0.5
+
+
+def _render_wait_seconds() -> float:
+    """PRODUCTION_AUTH_RENDER_WAIT_SECONDS: bounded render wait (0 disables)."""
+
+    raw = str(getenv("PRODUCTION_AUTH_RENDER_WAIT_SECONDS", "") or "").strip()
+    if not raw:
+        return RENDER_WAIT_DEFAULT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        return RENDER_WAIT_DEFAULT_SECONDS
+    return max(0.0, min(RENDER_WAIT_MAX_SECONDS, value))
+
+
+def wait_for_workspace_render(
+    driver: Any,
+    *,
+    deadline_seconds: float,
+    poll_seconds: float = RENDER_WAIT_POLL_SECONDS,
+) -> dict[str, Any]:
+    """Wait (strictly bounded) until the verification page settles.
+
+    Settled = the URL held stable across two consecutive reads with
+    document.readyState 'complete' and a non-empty body.  Drivers without
+    execute_script (test doubles) settle immediately.  Never raises: on any
+    driver failure or deadline the normal evidence path runs with whatever
+    has rendered so far — the wait can only add information, never remove it.
+    """
+
+    diagnostics: dict[str, Any] = {
+        "wait_requested_seconds": deadline_seconds,
+        "wait_reads": 0,
+        "wait_outcome": "deadline",
+    }
+    if deadline_seconds <= 0:
+        diagnostics["wait_outcome"] = "disabled"
+        return diagnostics
+    execute_script = getattr(driver, "execute_script", None)
+    if not callable(execute_script):
+        diagnostics["wait_outcome"] = "unsupported_driver"
+        return diagnostics
+
+    deadline = time.monotonic() + deadline_seconds
+    last_url = ""
+    stable_reads = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return diagnostics
+        diagnostics["wait_reads"] = int(diagnostics["wait_reads"]) + 1
+        try:
+            url = str(getattr(driver, "current_url", "") or "")
+            ready_state = str(execute_script("return document.readyState") or "")
+            body_text = ""
+            try:
+                body_text = str(driver.find_element("tag name", "body").text or "")
+            except Exception:
+                body_text = ""
+        except Exception as exc:
+            diagnostics["wait_outcome"] = "driver_error"
+            diagnostics["wait_error"] = type(exc).__name__
+            return diagnostics
+        body_chars = len(body_text.strip())
+        diagnostics.update(
+            {
+                "last_url_host": (urlparse(url).netloc or "")[:80],
+                "last_ready_state": ready_state,
+                "last_body_chars": body_chars,
+            }
+        )
+        if url == last_url and ready_state == "complete" and body_chars > 0:
+            stable_reads += 1
+            if stable_reads >= 2:
+                diagnostics["wait_outcome"] = "settled"
+                return diagnostics
+        else:
+            stable_reads = 0
+        last_url = url
+        time.sleep(min(poll_seconds, max(0.05, remaining)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,6 +332,42 @@ class UcProductionAuthVerifier:
                     diagnostics_observer=inspection_diagnostics.update,
                 )
             result = classify_production_auth_evidence(identity, evidence)
+            if result.status != "connected":
+                # Fresh logins race the workspace SPA render: the first read
+                # can land before the buyer workspace has drawn anything, and
+                # an immediate "not connected" used to stall every fresh
+                # /connect at workspace_verification_pending (prod 20.10).
+                # Wait bounded, read the evidence a second time, and let a
+                # connected second read win; anything else keeps the first
+                # classification.  Connected first reads never wait, so
+                # already-verified flows keep their exact call footprint.
+                render_diagnostics = wait_for_workspace_render(
+                    session.driver,
+                    deadline_seconds=_render_wait_seconds(),
+                )
+                if observability_logger is not None:
+                    pending_observability.append(
+                        ("fresh_production_uc_render_wait", render_diagnostics)
+                    )
+                if render_diagnostics.get("wait_outcome") not in {
+                    "disabled",
+                    "driver_error",
+                    "unsupported_driver",
+                }:
+                    second_evidence = inspect_uc_auth_evidence(
+                        session.driver,
+                        diagnostics_observer=(
+                            inspection_diagnostics.update
+                            if observability_logger is not None
+                            else None
+                        ),
+                    )
+                    second_result = classify_production_auth_evidence(
+                        identity, second_evidence
+                    )
+                    if second_result.status == "connected":
+                        evidence = second_evidence
+                        result = second_result
             if observability_logger is not None:
                 try:
                     evidence_fields = production_auth_observability_fields(
