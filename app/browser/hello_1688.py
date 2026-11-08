@@ -12,6 +12,7 @@ import random
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import time
 from dataclasses import dataclass, replace
@@ -3468,8 +3469,13 @@ def _start_uc_driver_with_startup_retry(
             startup_kwargs=kwargs,
             environment=startup_environment,
         )
+        prev_socket_timeout = socket.getdefaulttimeout()
         try:
-            driver = session_factory.create_driver(identity, startup_kwargs=kwargs)
+            try:
+                socket.setdefaulttimeout(30.0)
+                driver = session_factory.create_driver(identity, startup_kwargs=kwargs)
+            finally:
+                socket.setdefaulttimeout(prev_socket_timeout)
         except asyncio.CancelledError as exc:
             constructor_elapsed_ms = _uc_startup_elapsed_ms(observation_started)
             attempt_records.append(

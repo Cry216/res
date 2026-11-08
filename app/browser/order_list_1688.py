@@ -470,11 +470,26 @@ class UcOrderListScanner:
                 user_data_dir=profile_path,
             )
         try:
-            return await asyncio.to_thread(
-                _sync_read_1688_order_list,
+            return await asyncio.wait_for(
+                asyncio.to_thread(
+                    _sync_read_1688_order_list,
+                    profile_path,
+                    self._open_timeout_seconds,
+                    self._visible_debug,
+                ),
+                timeout=max(90.0, float(self._open_timeout_seconds) + 30.0),
+            )
+        except (TimeoutError, asyncio.TimeoutError):
+            logger.warning(
+                "order_list_scan_timeout user_id=%s profile=%s",
+                telegram_user_id,
                 profile_path,
-                self._open_timeout_seconds,
-                self._visible_debug,
+            )
+            return OrderListReadResult(
+                success=False,
+                final_result="timeout",
+                error="order_list_scan_timeout",
+                user_data_dir=profile_path,
             )
         finally:
             lease.release()

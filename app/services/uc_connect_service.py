@@ -35,6 +35,7 @@ INTERACTIVE_CONNECT_LOCK_ORDER = (
     "browser_profile_lock",
 )
 _MAX_DISPLAY_WAIT_SECONDS = 30.0
+_MAX_PROFILE_LOCK_WAIT_SECONDS = 30.0
 _MAX_GRACEFUL_CLOSE_WAIT_SECONDS = 60.0
 _DEFERRED_CONTROLLER_TIMEOUT_SECONDS = 180.0
 _DEFERRED_CONTROLLER_CANCEL_GRACE_SECONDS = 1.0
@@ -152,6 +153,7 @@ class InteractiveChromeConnectOwner:
         poll_interval_seconds: float,
         display: str | None = None,
         display_wait_seconds: float | None = None,
+        profile_lock_wait_seconds: float | None = None,
         graceful_close_wait_seconds: float | None = None,
         observability_logger: InteractiveConnectObservabilityLogger | None = None,
         set_controlled_page: Callable[[Any | None], Awaitable[None]] | None = None,
@@ -267,11 +269,21 @@ class InteractiveChromeConnectOwner:
             published_controlled_page = page
             controlled_page_published = True
         try:
-            if _as_utc(self._clock()) >= expiry:
+            now = _as_utc(self._clock())
+            if now >= expiry:
                 return _outcome(identity, "timeout", "auth_session_expired")
+            configured_lock_wait = (
+                configured_interactive_1688_profile_lock_wait_seconds()
+                if profile_lock_wait_seconds is None
+                else profile_lock_wait_seconds
+            )
+            lock_wait_seconds = min(
+                _bounded_seconds(configured_lock_wait, maximum=_MAX_PROFILE_LOCK_WAIT_SECONDS),
+                max(0.0, (expiry - now).total_seconds()),
+            )
             profile_lease = await self._profile_lock_acquirer(
                 telegram_user_id=telegram_user_id,
-                wait_seconds=0,
+                wait_seconds=lock_wait_seconds,
             )
             if not profile_lease.acquired:
                 return _outcome(identity, "inconclusive", "browser_profile_busy")
@@ -1535,6 +1547,16 @@ def configured_interactive_1688_display_wait_seconds() -> float:
         return 0.0
     try:
         return _bounded_seconds(float(raw), maximum=_MAX_DISPLAY_WAIT_SECONDS)
+    except ValueError:
+        return 0.0
+
+
+def configured_interactive_1688_profile_lock_wait_seconds() -> float:
+    raw = getenv("SUPPLIER_1688_INTERACTIVE_PROFILE_LOCK_WAIT_SECONDS", "").strip()
+    if not raw:
+        return 0.0
+    try:
+        return _bounded_seconds(float(raw), maximum=_MAX_PROFILE_LOCK_WAIT_SECONDS)
     except ValueError:
         return 0.0
 

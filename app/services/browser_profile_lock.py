@@ -55,7 +55,7 @@ async def acquire_1688_browser_profile_lock(
     held = _held_keys.get()
     task = asyncio.current_task()
     owner = _owners.get(profile_key)
-    if profile_key in held and owner is not None and owner._task is task:
+    if profile_key in held and owner is not None and not owner._released and owner._task is task:
         owner._depth += 1
         return BrowserProfileLockLease(profile_key=profile_key, acquired=True, _owner=owner)
 
